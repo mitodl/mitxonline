@@ -25,8 +25,31 @@
 (*    downgrade and unenroll code never touches certificates.               *)
 (*  - Refund downgrades the verified r1 enrollment to audit and sets        *)
 (*    change_status "refunded" (program refund: unless paid separately).    *)
+(*  - generate_course_run_certificates only calls                           *)
+(*    process_course_run_grade_certificate (create AND delete) for a run    *)
+(*    that is self-paced or whose certificate_available_date has passed,    *)
+(*    and get_certificate_grade_eligible_runs stops visiting a run once     *)
+(*    that date is more than CERTIFICATE_CREATION_WINDOW_IN_DAYS old.       *)
+(*  - A course counts toward a program certificate through ANY run of it:   *)
+(*    an active enrollment with change_status NULL plus an unrevoked        *)
+(*    certificate in that run (_has_earned_program_cert). Deferral leaves   *)
+(*    the old run's enrollment inactive with change_status "deferred".      *)
+(*                                                                         *)
+(* Switches (all FALSE reproduces the original model):                     *)
+(*  HasAvailDate  runs have a certificate_available_date: grade syncs only  *)
+(*                touch certificates in the "open" phase, and not at all    *)
+(*                once the creation window has "closed".                    *)
+(*  SplitSync     the grade sync is two steps: fetch the edX grade, apply   *)
+(*                it later (the batch job iterates edX grades lazily).      *)
+(*  Elective      the program needs c1 and ANY ONE of c2 and a third free   *)
+(*                course c3 (an "any N of M" node).                         *)
+(*  HasDeferral   the learner can defer r1 to a second run rB of course c1. *)
+(* Un-revoking (Unrevoke1/UnrevokeP) is always modeled. A change of the     *)
+(* passing threshold is an edX regrade, i.e. EdxSet.                        *)
 (***************************************************************************)
 EXTENDS Naturals
+
+CONSTANTS HasAvailDate, SplitSync, Elective, HasDeferral
 
 VARIABLES
     st1, md1, cs1, paidRun,   \* r1 enrollment: state, mode, change_status, separate purchase
@@ -35,10 +58,16 @@ VARIABLES
     cert, revOnce,            \* r1 certificate: "none"|"issued"|"revoked"; revoked at some point
     st2, pass2,               \* r2 enrollment state, locally passing grade
     pst, pmd, paidP,          \* program enrollment state/mode, fulfilled program purchase
-    pcert, prevOnce           \* program certificate, revoked at some point
+    pcert, prevOnce,          \* program certificate, revoked at some point
+    ph,                       \* certificate-availability phase: "before" | "open" | "closed"
+    snap,                     \* edX grade fetched by a split sync, not yet applied
+    st3, pass3,               \* elective course c3 (free run): enrollment state, passing grade
+    stB, certB, dfr           \* second run rB of c1: enrollment state, certificate; deferred to it
+
+xv == <<ph, snap, st3, pass3, stB, certB, dfr>>
 
 vars == <<st1, md1, cs1, paidRun, edx, L, adm, cert, revOnce, st2, pass2,
-          pst, pmd, paidP, pcert, prevOnce>>
+          pst, pmd, paidP, pcert, prevOnce, xv>>
 
 Init ==
     /\ st1 = "none" /\ md1 = "audit" /\ cs1 = "none" /\ paidRun = FALSE
@@ -47,6 +76,9 @@ Init ==
     /\ st2 = "none" /\ pass2 = FALSE
     /\ pst = "none" /\ pmd = "audit" /\ paidP = FALSE
     /\ pcert = "none" /\ prevOnce = FALSE
+    /\ ph = (IF HasAvailDate THEN "before" ELSE "open")
+    /\ snap = "none" /\ st3 = "none" /\ pass3 = FALSE
+    /\ stB = "none" /\ certB = "none" /\ dfr = FALSE
 
 PaidActive1 == st1 = "active" /\ md1 = "verified"
 
@@ -108,14 +140,16 @@ EdxSet(v) ==
 
 \* generate_course_run_certificates for the learner in r1.
 Sync1 ==
-    /\ st1 # "none"
+    /\ ~SplitSync /\ st1 # "none" /\ ph # "closed"
     /\ LET L2 == IF adm /\ L # "none" THEN L ELSE edx
        IN /\ L' = L2
-          /\ IF L2 = "zero"
-               THEN cert' = IF cert = "issued" THEN "none" ELSE cert
-               ELSE IF cert = "none" /\ L2 = "pass" /\ PaidActive1
-                      THEN cert' = "issued"
-                      ELSE UNCHANGED cert
+          /\ IF ph # "open"
+               THEN UNCHANGED cert                       \* grade saved, certificate step skipped
+               ELSE IF L2 = "zero"
+                      THEN cert' = IF cert = "issued" THEN "none" ELSE cert
+                      ELSE IF cert = "none" /\ L2 = "pass" /\ PaidActive1
+                             THEN cert' = "issued"
+                             ELSE UNCHANGED cert
     /\ UNCHANGED <<st1, md1, cs1, paidRun, edx, adm, revOnce, st2, pass2, pst, pmd, paidP, pcert, prevOnce>>
 
 \* Local passing grade on the free run r2 (no certificate for it).
@@ -149,9 +183,11 @@ UnrevokeP ==
     /\ UNCHANGED <<st1, md1, cs1, paidRun, edx, L, adm, cert, revOnce, st2, pass2, pst, pmd, paidP>>
 
 \* _has_earned_program_cert, for P = {c1, c2}.
-Earned ==
-    /\ st1 = "active" /\ cs1 = "none" /\ cert = "issued"
-    /\ st2 = "active" /\ pass2
+C1Done == \/ (st1 = "active" /\ cs1 = "none" /\ cert = "issued")
+          \/ (stB = "active" /\ certB = "issued")
+C2Done == \/ (st2 = "active" /\ pass2)
+          \/ (Elective /\ st3 = "active" /\ pass3)
+Earned == C1Done /\ C2Done
 
 \* generate_program_certificate: active verified program enrollment, none existing.
 GenProgCert ==
@@ -159,7 +195,7 @@ GenProgCert ==
     /\ pcert' = "issued"
     /\ UNCHANGED <<st1, md1, cs1, paidRun, edx, L, adm, cert, revOnce, st2, pass2, pst, pmd, paidP, prevOnce>>
 
-Next ==
+OldNext ==
     \/ EnrollAudit1 \/ BuyRun1 \/ Unenroll1 \/ RefundRun1 \/ Enroll2 \/ Unenroll2
     \/ EnrollProgAudit \/ BuyProgram \/ RefundProgram
     \/ \E v \in {"zero", "fail", "pass"} : EdxSet(v)
@@ -167,16 +203,84 @@ Next ==
     \/ \E z, f \in BOOLEAN : Override1(z, f)
     \/ Revoke1 \/ Unrevoke1 \/ RevokeP \/ UnrevokeP \/ GenProgCert
 
+(* ------------------------------ extensions ----------------------------- *)
+
+OV == <<st1, md1, cs1, paidRun, edx, L, adm, cert, revOnce, st2, pass2,
+        pst, pmd, paidP, pcert, prevOnce>>
+
+\* The certificate date passes, then the creation window closes.
+Tick ==
+    /\ HasAvailDate /\ ph # "closed"
+    /\ ph' = IF ph = "before" THEN "open" ELSE "closed"
+    /\ UNCHANGED <<OV, snap, st3, pass3, stB, certB, dfr>>
+
+\* Split sync, step 1: the batch job reads the learner's grade from edX.
+FetchEdx ==
+    /\ SplitSync /\ st1 # "none" /\ snap' = edx
+    /\ UNCHANGED <<OV, ph, st3, pass3, stB, certB, dfr>>
+
+\* Split sync, step 2: ensure_course_run_grade + process_course_run_grade_certificate
+\* with the grade fetched earlier (the enrollment is read now).
+ApplySnap ==
+    /\ SplitSync /\ snap # "none" /\ st1 # "none" /\ ph # "closed"
+    /\ LET L2 == IF adm /\ L # "none" THEN L ELSE snap
+       IN /\ L' = L2
+          /\ IF ph # "open"
+               THEN UNCHANGED cert
+               ELSE IF L2 = "zero"
+                      THEN cert' = IF cert = "issued" THEN "none" ELSE cert
+                      ELSE IF cert = "none" /\ L2 = "pass" /\ PaidActive1
+                             THEN cert' = "issued"
+                             ELSE UNCHANGED cert
+    /\ snap' = "none"
+    /\ UNCHANGED <<st1, md1, cs1, paidRun, edx, adm, revOnce, st2, pass2, pst, pmd, paidP,
+                   pcert, prevOnce, ph, st3, pass3, stB, certB, dfr>>
+
+Enroll3 ==
+    /\ Elective /\ st3 # "active" /\ st3' = "active"
+    /\ UNCHANGED <<OV, ph, snap, pass3, stB, certB, dfr>>
+
+Unenroll3 ==
+    /\ Elective /\ st3 = "active" /\ st3' = "inactive"
+    /\ UNCHANGED <<OV, ph, snap, pass3, stB, certB, dfr>>
+
+Sync3(b) ==
+    /\ Elective /\ st3 # "none" /\ pass3' = b
+    /\ UNCHANGED <<OV, ph, snap, st3, stB, certB, dfr>>
+
+\* defer_enrollment: the active r1 enrollment is deactivated with change_status
+\* "deferred", the payment moves to rB, which is enrolled verified.
+DeferToB ==
+    /\ HasDeferral /\ st1 = "active" /\ stB = "none"
+    /\ st1' = "inactive" /\ cs1' = "deferred" /\ paidRun' = FALSE
+    /\ stB' = "active" /\ dfr' = TRUE
+    /\ UNCHANGED <<md1, edx, L, adm, cert, revOnce, st2, pass2, pst, pmd, paidP, pcert,
+                   prevOnce, ph, snap, st3, pass3, certB>>
+
+\* rB's certificate, issued for a passing learner (rB shares the edX grade).
+IssueB ==
+    /\ HasDeferral /\ stB = "active" /\ certB = "none" /\ edx = "pass"
+    /\ certB' = "issued"
+    /\ UNCHANGED <<OV, ph, snap, st3, pass3, stB, dfr>>
+
+Next ==
+    \/ (OldNext /\ UNCHANGED xv)
+    \/ Tick \/ FetchEdx \/ ApplySnap \/ Enroll3 \/ Unenroll3 \/ (\E b \in BOOLEAN : Sync3(b))
+    \/ DeferToB \/ IssueB
+
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ st1 \in {"none", "active", "inactive"} /\ md1 \in {"audit", "verified"}
-    /\ cs1 \in {"none", "refunded", "unenrolled"} /\ paidRun \in BOOLEAN
+    /\ cs1 \in {"none", "refunded", "unenrolled", "deferred"} /\ paidRun \in BOOLEAN
     /\ edx \in {"zero", "fail", "pass"} /\ L \in {"none", "zero", "fail", "pass"}
     /\ adm \in BOOLEAN /\ cert \in {"none", "issued", "revoked"} /\ revOnce \in BOOLEAN
     /\ st2 \in {"none", "active", "inactive"} /\ pass2 \in BOOLEAN
     /\ pst \in {"none", "active", "inactive"} /\ pmd \in {"audit", "verified"}
     /\ paidP \in BOOLEAN /\ pcert \in {"none", "issued", "revoked"} /\ prevOnce \in BOOLEAN
+    /\ ph \in {"before", "open", "closed"} /\ snap \in {"none", "zero", "fail", "pass"}
+    /\ st3 \in {"none", "active", "inactive"} /\ pass3 \in BOOLEAN
+    /\ stB \in {"none", "active", "inactive"} /\ certB \in {"none", "issued"} /\ dfr \in BOOLEAN
 
 \* C1: an issued course certificate belongs to a learner who still holds the
 \* verified track in that run (no certificate for a refunded seat).
@@ -190,7 +294,9 @@ InvRevokedNotReissued == revOnce => cert # "issued"
 
 \* C4: an issued program certificate is backed by the program's requirements:
 \* the c1 certificate is in force and c2 is passed.
-InvProgCertBacked == pcert = "issued" => (cert = "issued" /\ pass2)
+InvProgCertBacked ==
+    pcert = "issued" =>
+        ((cert = "issued" \/ certB = "issued") /\ (pass2 \/ (Elective /\ pass3)))
 
 \* C4b: revoking a course certificate does not propagate: no issued program
 \* certificate rests on a revoked course certificate.
@@ -204,4 +310,21 @@ InvProgRevokedNotReissued == prevOnce => pcert # "issued"
 
 \* A1: a revoked certificate is never destroyed by a grade sync.
 ActRevokedNotDeleted == [][cert = "revoked" => cert' # "none"]_vars
+
+\* C7: a learner who is verified and passing, in a run whose certificate window
+\* has closed, still has a certificate (a late upgrade or late grade is not
+\* silently stranded).
+InvLateVerifiedGetsCert ==
+    (ph = "closed" /\ L = "pass" /\ PaidActive1) => cert # "none"
+
+\* A2: a certificate is only created while edX still reports a pass (or an admin
+\* has set the grade), i.e. never from a stale fetched grade.
+ActNoCertFromStaleGrade ==
+    [][(cert = "none" /\ cert' = "issued") => (edx = "pass" \/ adm)]_vars
+
+\* C8: a learner who earned the c1 certificate and then defers does not lose that
+\* progress toward the program certificate.
+InvDeferralKeepsProgramEligibility ==
+    (dfr /\ cert = "issued" /\ pass2 /\ st2 = "active" /\ pst = "active"
+         /\ pmd = "verified" /\ pcert = "none") => Earned
 =============================================================================
