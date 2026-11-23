@@ -897,11 +897,11 @@ class CheckoutCallbackView(View):
         """
         Process a GET request to this endpoint.
 
-        Stripe redirects users back to the app for both successful and
-        canceled checkouts, after waiting up to 10 seconds for the webhook
-        that fulfills the order. If the order is still pending, ask Stripe
-        whether it was paid, and only report the order as fulfilled once it
-        is; otherwise go back to the dashboard.
+        Stripe CheckoutSessions created before the success and cancel routes
+        were added still return here, for both successful and canceled
+        checkouts. If the order is still pending, ask Stripe whether it was
+        paid, and only report the order as fulfilled once it is; otherwise go
+        back to the dashboard.
         """
 
         order_ref = request.session.pop("order_reference_number", None)
@@ -919,16 +919,17 @@ class CheckoutResultSuccessView(View):
     """
     Landing page for a user returning from a successful Stripe checkout.
 
-    Stripe sends the actual result of the transaction to the webhook
-    asynchronously, so landing here doesn't mean the order is fulfilled yet.
-    This redirects the user to the Learn dashboard with the order's current
-    state (or to the dashboard with a "payment is being processed" message if
-    they aren't logged in or have no order with this reference); it doesn't
-    touch the order.
+    Stripe waits up to 10 seconds for the checkout.session.completed webhook
+    that fulfills the order before redirecting here, so landing here doesn't
+    mean the order has been fulfilled. If the user's order is still pending,
+    this asks Stripe whether it was paid and fulfills it if so, then sends the
+    user to the Learn dashboard with the order's current state. Without a
+    matching order, the user goes to their dashboard with a message saying the
+    payment is being processed.
     """
 
     def get(self, request, reference_number):
-        """Redirect the user to the appropriate dashboard."""
+        """Fulfill the order if Stripe says it was paid, and redirect the user."""
 
         order = (
             Order.objects.filter(
@@ -939,15 +940,16 @@ class CheckoutResultSuccessView(View):
         )
 
         if order:
-            # The state logged here is the order_status sent to Learn, so this
-            # line shows whether the webhook fulfilled the order before the
-            # learner returned from Stripe.
+            # Logged before the order is checked with Stripe, so this line shows
+            # whether the webhook fulfilled the order before the learner
+            # returned from Stripe.
             log.info(
                 "CheckoutResultSuccessView: order=%s order_state=%s user=%s",
                 order.reference_number,
                 order.state,
                 request.user.id,
             )
+            order = api.resolve_returned_stripe_order(order)
             return _learn_dashboard_redirect(order, order_status=order.state)
 
         log.info(
