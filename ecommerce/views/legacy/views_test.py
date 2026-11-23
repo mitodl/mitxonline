@@ -5,6 +5,7 @@ import uuid
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import freezegun
@@ -2734,6 +2735,29 @@ def test_checkout_result_cancel_logged_out_logs_in(client):
     login_url = urlparse(resp.url)
     assert login_url.path == reverse("gateway-login")
     assert parse_qs(login_url.query)["next"] == [f"{cancel_url}?token=x"]
+
+
+def test_redeem_discount_retaxes_cart(user, user_drf_client, taxed_locale):
+    """Redeeming a coupon on the cart page re-taxes the cart on the discounted price."""
+
+    product = ProductFactory.create(price=Decimal("100.00"))
+    resp = user_drf_client.post(
+        reverse("checkout_api-add_to_cart"), data={"product_id": product.id}
+    )
+    assert resp.status_code == status.HTTP_200_OK
+    discount = UnlimitedUseDiscountFactory.create(
+        discount_type=DISCOUNT_TYPE_PERCENT_OFF, amount=Decimal(50)
+    )
+
+    resp = user_drf_client.post(
+        reverse("checkout_api-redeem_discount"), {"discount": discount.discount_code}
+    )
+    assert resp.json()["message"] == "Discount applied"
+
+    cart = user_drf_client.get(reverse("checkout_api-cart")).json()
+    assert Decimal(cart["discounted_price"]) == Decimal("50.00")
+    assert Decimal(cart["tax_amount"]) == Decimal("9.00")
+    assert Decimal(cart["grand_total"]) == Decimal("59.00")
 
 
 def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):
