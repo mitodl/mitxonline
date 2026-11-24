@@ -1679,14 +1679,20 @@ def _prepare_basket_for_b2b_enrollment(
     Returns:
         The prepared basket.
     """
-    from ecommerce.api import add_product_to_basket, establish_basket  # noqa: PLC0415
+    from ecommerce.api import (  # noqa: PLC0415
+        add_product_to_basket,
+        establish_basket,
+        lock_basket,
+    )
 
     # Establish and clear the basket. If the user doesn't have an edX username,
     # don't wait to create one.
     basket = establish_basket(request, no_delay=True)
     # Clearing the basket and adding the product is one change: if a hook
-    # refuses the product, the basket keeps what it had.
+    # refuses the product, the basket keeps what it had. Do it under the
+    # basket's lock, so a concurrent change to the basket can't land in between.
     with transaction.atomic():
+        lock_basket(basket)
         basket.basket_items.all().delete()
         basket.discounts.all().delete()
 
