@@ -2,6 +2,7 @@
 
 import logging
 from functools import partial
+from typing import Any
 
 import reversion
 from django.contrib import admin, messages
@@ -10,7 +11,7 @@ from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMix
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Q
-from django.http import HttpResponseRedirect
+from django.http import HttpRequest, HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
 from django.utils.html import format_html
@@ -267,6 +268,22 @@ class TaxRateAdmin(VersionAdmin):
             with reversion.create_revision():
                 tax_rate.delete()
                 reversion.set_user(request.user)
+
+    def delete_model(self, request: HttpRequest, obj: Any) -> None:
+        """
+        Delete the model and record a revision for that op correctly.
+
+        Skip deletion if the object is already deleted. If the object is deleted,
+        then ensure the user is set on the revision.
+        """
+
+        prior_version = self.get_queryset(request).filter(pk=obj.id)
+        if not prior_version.exists() or not prior_version.get().is_active:
+            return
+
+        with reversion.create_revision():
+            obj.delete()
+            reversion.set_user(request.user)
 
 
 @admin.register(Basket)
