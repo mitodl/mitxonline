@@ -15,10 +15,6 @@ class EdxApiUserUpdateError(Exception):
     """Exception updating the edX user via API"""
 
 
-class EdxApiUserDoesNotExistError(Exception):
-    """An edX user does not exist"""
-
-
 class EdxEnrollmentsJwtError(Exception):
     """A new enrollments JWT, requested after edX rejected the cached one, could not be got"""
 
