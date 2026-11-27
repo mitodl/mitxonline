@@ -5,6 +5,7 @@ Admin site bindings for profiles
 import contextlib
 
 from django.contrib import admin, messages
+from django.contrib.admin import helpers
 from django.contrib.admin.decorators import display
 from django.contrib.contenttypes.admin import GenericTabularInline
 from django.core.exceptions import PermissionDenied
@@ -30,7 +31,8 @@ from courses.api import (
 )
 from courses.forms import (
     ADMIN_ENROLL_RUN_SUFFIX,
-    PAID_RUN_AUDIT_BLOCKED_MESSAGE,
+    CONFIRM_PAID_AUDIT_FIELD,
+    PAID_RUN_AUDIT_WARNING,
     AdminEnrollUserInRunsForm,
     CourseRunEnrollmentAdminForm,
     ProgramAdminForm,
@@ -823,6 +825,14 @@ class RepairExhaustedFilter(admin.SimpleListFilter):
         return queryset
 
 
+#: POST field of the downgrade action's confirmation page: "include" downgrades
+#: the paid enrollments too, "skip" leaves them alone
+DOWNGRADE_PAID_CHOICE_FIELD = "paid_enrollments"
+DOWNGRADE_PAID_CONFIRMATION_TEMPLATE = (
+    "admin/courses/courserunenrollment/downgrade_paid_confirmation.html"
+)
+
+
 @admin.register(CourseRunEnrollment)
 class CourseRunEnrollmentAdmin(ModelAdminRunActionsForAllMixin, AuditableModelAdmin):
     """Admin for CourseRunEnrollment"""
@@ -872,6 +882,15 @@ class CourseRunEnrollmentAdmin(ModelAdminRunActionsForAllMixin, AuditableModelAd
     run_for_all_actions = ["retry_all_failed_edx_enrollment"]
     change_list_template = "admin/courses/courserunenrollment/change_list.html"
 
+    def get_fields(self, request, obj=None):
+        """Show the paid-to-audit confirmation only on a paid enrollment."""
+        fields = super().get_fields(request, obj)
+        if obj is None or not PaidCourseRun.fulfilled_paid_course_run_exists(
+            obj.user, obj.run
+        ):
+            fields = [field for field in fields if field != CONFIRM_PAID_AUDIT_FIELD]
+        return fields
+
     def get_urls(self):
         """Add the enroll-in-runs page to this admin's URLs."""
         custom = [
@@ -899,16 +918,20 @@ class CourseRunEnrollmentAdmin(ModelAdminRunActionsForAllMixin, AuditableModelAd
         if request.method == "POST" and form.is_valid():
             user = form.cleaned_data["user"]
             mode = EDX_ENROLLMENT_AUDIT_MODE
+            include_paid = form.cleaned_data["include_paid"]
             for run in form.cleaned_data["runs"]:
-                if CourseRunEnrollment.all_objects.filter(user=user, run=run).exclude(
-                    enrollment_mode=mode
-                ).exists() and PaidCourseRun.fulfilled_paid_course_run_exists(
-                    user, run
+                if (
+                    not include_paid
+                    and CourseRunEnrollment.all_objects.filter(user=user, run=run)
+                    .exclude(enrollment_mode=mode)
+                    .exists()
+                    and PaidCourseRun.fulfilled_paid_course_run_exists(user, run)
                 ):
                     self.message_user(
                         request,
-                        f"Skipped {run.courseware_id} for {user.email}: "
-                        f"{PAID_RUN_AUDIT_BLOCKED_MESSAGE}",
+                        f"Skipped {run.courseware_id} for {user.email}, who paid "
+                        f"for it. {PAID_RUN_AUDIT_WARNING} To move it to audit anyway, "
+                        f'tick "{form.fields["include_paid"].label}".',
                         messages.ERROR,
                     )
                     continue
@@ -1045,25 +1068,44 @@ class CourseRunEnrollmentAdmin(ModelAdminRunActionsForAllMixin, AuditableModelAd
         audit, locally and in edX. Runs in the background, since a large
         selection takes longer than a request may last. Inactive and
         non-verified enrollments are skipped.
+
+        If the selection includes enrollments the learner paid for, staff
+        first confirm whether to downgrade those too or skip them.
         """
 
         paid = queryset.filter(
             Exists(PaidCourseRun.fulfilled_for(OuterRef("user"), OuterRef("run")))
         )
         paid_ids = list(paid.values_list("id", flat=True))
-        if paid_ids:
+        choice = request.POST.get(DOWNGRADE_PAID_CHOICE_FIELD)
+        if paid_ids and choice not in ("include", "skip"):
+            # Ask first: the paid orders stay in place after a downgrade.
+            context = {
+                **self.admin_site.each_context(request),
+                "title": "Downgrade paid enrollments?",
+                "opts": self.model._meta,  # noqa: SLF001
+                "paid_enrollments": paid.select_related("user", "run"),
+                "unpaid_count": queryset.count() - len(paid_ids),
+                "warning": PAID_RUN_AUDIT_WARNING,
+                "choice_field": DOWNGRADE_PAID_CHOICE_FIELD,
+                "action_checkbox_name": helpers.ACTION_CHECKBOX_NAME,
+                "selected_ids": request.POST.getlist(helpers.ACTION_CHECKBOX_NAME),
+                "select_across": request.POST.get("select_across", "0"),
+            }
+            return TemplateResponse(
+                request, DOWNGRADE_PAID_CONFIRMATION_TEMPLATE, context
+            )
+        if choice == "skip" and paid_ids:
             self.message_user(
                 request,
-                f"Skipped {len(paid_ids)} enrollment(s) "
-                f"(IDs {', '.join(map(str, paid_ids))}): "
-                f"{PAID_RUN_AUDIT_BLOCKED_MESSAGE}",
-                messages.ERROR,
+                f"Skipped {len(paid_ids)} paid enrollment(s) "
+                f"(IDs {', '.join(map(str, paid_ids))}).",
+                messages.INFO,
             )
-        enrollment_ids = list(
-            queryset.exclude(id__in=paid_ids).values_list("id", flat=True)
-        )
+            queryset = queryset.exclude(id__in=paid_ids)
+        enrollment_ids = list(queryset.values_list("id", flat=True))
         if not enrollment_ids:
-            return
+            return None
         downgrade_enrollments.delay(enrollment_ids)
         self.message_user(
             request,
@@ -1072,6 +1114,7 @@ class CourseRunEnrollmentAdmin(ModelAdminRunActionsForAllMixin, AuditableModelAd
             "Refresh this page in a few minutes to see the result.",
             messages.SUCCESS,
         )
+        return None
 
     @admin.action(description="Undo verification from program entitlement")
     def undo_program_entitlement_verification(self, request, queryset):

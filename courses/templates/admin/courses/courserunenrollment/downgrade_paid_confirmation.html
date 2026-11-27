@@ -1,0 +1,37 @@
+{% extends "admin/base_site.html" %}
+{% load i18n admin_urls l10n %}
+
+{% block bodyclass %}{{ block.super }} app-{{ opts.app_label }} model-{{ opts.model_name }} delete-confirmation{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">{% translate 'Home' %}</a>
+  &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+  &rsaquo; <a href="{% url opts|admin_urlname:'changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+  &rsaquo; {{ title }}
+</div>
+{% endblock %}
+
+{% block content %}
+<p>The learners paid for these selected enrollments:</p>
+<ul>
+  {% for enrollment in paid_enrollments %}
+    <li>{{ enrollment.user.email }} in {{ enrollment.run.courseware_id }} (ID {{ enrollment.id|unlocalize }})</li>
+  {% endfor %}
+</ul>
+<p>{{ warning }}</p>
+<form method="post">{% csrf_token %}
+  <div>
+    {% for id in selected_ids %}
+      <input type="hidden" name="{{ action_checkbox_name }}" value="{{ id }}">
+    {% endfor %}
+    <input type="hidden" name="select_across" value="{{ select_across }}">
+    <input type="hidden" name="action" value="downgrade_enrollment">
+    <button type="submit" name="{{ choice_field }}" value="include">Downgrade all, including the paid ones</button>
+    {% if unpaid_count %}
+      <button type="submit" name="{{ choice_field }}" value="skip">Downgrade only the {{ unpaid_count }} unpaid</button>
+    {% endif %}
+    <a href="{% url opts|admin_urlname:'changelist' %}" class="button cancel-link">{% translate "No, take me back" %}</a>
+  </div>
+</form>
+{% endblock %}
