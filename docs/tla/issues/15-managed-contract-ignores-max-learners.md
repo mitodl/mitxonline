@@ -64,6 +64,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** Only one learner is added.
 **Actual (issue):** All three are members, so the limit is ignored.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. All 25 managed contracts have no learner cap, and no contract has more learners than `max_learners`, so the missing check cannot be hit with current data.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

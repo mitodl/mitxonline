@@ -58,6 +58,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** The approved discount is kept, or a clear notice is shown.
 **Actual (issue):** The discount disappears with no notice.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. 0 of 13,969 approved or auto-approved flexible price rows have a non-current tier or no tier. Not occurring in current data.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

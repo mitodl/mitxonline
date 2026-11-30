@@ -71,6 +71,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Why step 3 matters:** if you skip the refund, the same steps also end verified, but L1 did pay, so that result is correct. Only the refunded version shows free access.
 
 
+## Production data
+
+Read-only counts from production on 2026-11-24. 3,585 of 68,460 inactive run enrollments still have mode `verified` (the precondition for a free reactivation). I did not measure how many were later reactivated without payment.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

@@ -64,6 +64,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** The refunded seat is reused, so the number of codes stays at 2.
 **Actual (issue):** A third code is created. **Not tested.**
 
+## Production data
+
+Read-only counts from production on 2026-11-24. 63 capped code contracts could be affected. The comparison of codes against seats was not run, because discount counts are per product and not comparable to the seat cap, so this is not confirmed in production.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

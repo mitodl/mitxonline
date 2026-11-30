@@ -62,6 +62,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** L1 is unenrolled or left in a mode the run offers.
 **Actual (issue):** The enrollment mode is `audit`, which the run does not offer.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. 62 of 5,710 course runs have no audit mode (55 live), and 33 offer only the verified mode (28 live). Nearly every enrollment in the 28 live verified-only runs is active and verified (for example 157 of 166 in one run), so a refund that sets the mode to audit would leave learners in a mode their run does not offer. I did not count refunds that have already done this.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

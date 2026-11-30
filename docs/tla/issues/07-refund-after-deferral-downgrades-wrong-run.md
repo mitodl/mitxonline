@@ -68,6 +68,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** L1 has no verified seat after the refund.
 **Actual (issue):** B stays verified. Only A is downgraded.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. 875 `PaidCourseRun` rows point at a different run than their fulfilled order's line, which is what a deferral of a paid learner leaves behind. 1,113 enrollments have `change_status=deferred`. All 875 orders are fulfilled and none is refunded, so no learner has been hit yet. The exposure is real, but the count is approximate: the query compared each paid run against any line on its order and did not dedupe by order.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

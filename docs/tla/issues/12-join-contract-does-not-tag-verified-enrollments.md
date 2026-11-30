@@ -1,6 +1,6 @@
 # 12. Joining a contract does not tag already-verified enrollments
 
-**Status:** Confirmed
+**Status:** Design question
 **Model:** B2BContract.tla (`b2b`)
 **Properties:** ActNoLostRunEntitlement
 **Code:** `b2b` membership creation; `courses/api.py`
@@ -64,6 +64,12 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 
 **Expected:** Membership protects the seat.
 **Actual (issue):** R is downgraded to audit. Joining a contract alone does not grant verified, so confirm the rule before filing.
+
+## Production data
+
+Read-only counts from production on 2026-11-24. 1,684 active verified untagged enrollments are in runs that belong to some contract. Only 1 belongs to a user who is a member of a contract that includes the run. 9 audit refunded untagged enrollments are in contract runs, and none belongs to a member. By comparison 48,987 verified enrollments in contract runs are tagged.
+
+PR history: #3944 introduced the tag and #4079 deliberately allows buying a contract run as a public purchase, which stays untagged. #4114 upgrades audit enrollments when a learner joins a contract and skips verified ones on purpose. No PR or commit covers a refund after joining. Treat this as a design question: it is a bug only if refunded members should keep contract access.
 
 ## Caveat
 

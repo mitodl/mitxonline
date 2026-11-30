@@ -62,6 +62,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** The certificate is revoked or the refund is blocked.
 **Actual (issue):** The certificate is still valid.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. 14,751 of 401,348 unrevoked course certificates belong to an enrollment in audit mode, and 11 have no enrollment row. None has `change_status=refunded`. Certificates on audit enrollments may be legitimate, so this is weak evidence.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

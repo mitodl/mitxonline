@@ -67,6 +67,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** The program enrollment follows the contract rules for members.
 **Actual (issue):** The run is left alone, but the program enrollment is audit. Because L1 paid for the program, this may be correct. Confirm the rule before filing.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. Only 8 program enrollments have mode `audit` with `change_status=refunded`. None of those learners has a contract-tagged run enrollment in the program or belongs to any contract, so no occurrence was found. All 100 contracts are free (no price or a price of zero), so a contract member holds no paid seat to protect. A later change to an enrollment may have overwritten the refund trace.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

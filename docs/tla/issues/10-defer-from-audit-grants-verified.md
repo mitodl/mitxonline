@@ -61,6 +61,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** B is audit, or the deferral is refused.
 **Actual (issue):** B is verified with no order. Decide whether support deferrals from audit are allowed.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. 275,503 active, untagged, verified run enrollments have no fulfilled `PaidCourseRun`. Of those, 273,463 are in runs with no products (free or legacy), 274,090 were created in 2026, 68,180 belong to a user with a verified program enrollment, and 189 are in contract runs. About 2,000 are in runs that have a product and no paid order. Only 2 are `deferred` and have no paid program. The headline figure is mostly benign, and the 2,000 are the ones worth a closer look.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

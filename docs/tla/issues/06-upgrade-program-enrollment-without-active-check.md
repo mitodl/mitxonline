@@ -63,6 +63,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** The inactive enrollment is left alone.
 **Actual (issue):** The mode changes to `verified` while inactive. The scheduled job may filter inactive rows, so engineer help may be needed to call the function directly.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. 8 of 14,299 inactive program enrollments have mode `verified`. This is the state the issue describes. I did not check whether any of them was upgraded after becoming inactive.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

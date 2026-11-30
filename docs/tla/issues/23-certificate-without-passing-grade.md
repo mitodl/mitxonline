@@ -65,6 +65,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** The certificate is removed or revoked.
 **Actual (issue):** The certificate remains.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. Of 401,348 unrevoked course certificates, 26,722 have a grade that is not passed and 9 have no grade row. An admin forced pass would also look like this, so the count is an upper bound.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

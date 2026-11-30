@@ -1,6 +1,6 @@
 # 25. Each approved save creates another external discount
 
-**Status:** Confirmed
+**Status:** Valid in code; not occurring in production (the discount task cannot run)
 **Model:** FlexiblePricing.tla (`fp`)
 **Properties:** InvOneExternalDiscount
 **Code:** `flexiblepricing` approval save
@@ -45,6 +45,17 @@ The executable version is in `repro_test.py`.
 **Reproduced.** The external discount call ran twice for one approved request after an admin edit (the external call was mocked).
 
 Run on `main` at `a6b2430b` in the `web` container on 2026-11-23.
+
+## Production data
+
+Read-only checks on production on 2026-11-24.
+
+- The duplicate discounts cannot be counted from the database. They are created in the external Unified Ecommerce service.
+- The task cannot create any discount in production. `flexiblepricing/tasks.py` and `flexiblepricing/api.py` read `settings.UNIFIED_ECOMMERCE_API_KEY` and `settings.UNIFIED_ECOMMERCE_URL`. Pull request #3751 ("Support multiple payment gateways", 2026-08-05, first in release `2026.10.27.1`) removed both settings from `main/settings.py`. In a production pod, `hasattr(settings, ...)` is `False` for both.
+- `process_flexible_price_discount_task` catches `AttributeError` and only logs "Error processing flexible price discount", so every approval fails without any visible error. I found no such lines in the celery worker logs, but that pod had been up about 19 hours and only 1 approved row was updated in the last day (93 in the last 30 days), so the window may have had no saves.
+- Checkout pricing for approved learners uses the tier discount (`determine_courseware_flexible_price_discount`), which does not depend on these settings.
+
+So this issue is moot until the settings are restored. Open question for the owners: was removing the external discount path in #3751 intentional? If it was, the task and `api.py` calls are dead code. If it was not, financial assistance approvals have not been creating external discounts since that release was deployed. When the deploy date is known, compare it against the count of approved requests since then.
 
 ## Steps for QA
 

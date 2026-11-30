@@ -63,6 +63,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** The program certificate is revoked.
 **Actual (issue):** It is still valid.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. 1,746 of 13,003 unrevoked program certificates belong to a program enrollment in audit mode, and 4 have none. This is consistent with the issue, but a program enrollment can also be audit for other reasons.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

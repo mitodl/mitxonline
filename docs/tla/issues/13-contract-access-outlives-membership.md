@@ -64,6 +64,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** Decide the policy. This is the question.
 **Actual (issue):** The enrollment stays verified and tagged after membership is gone.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. 215 of 49,084 active contract-tagged enrollments belong to a user who is not a member of the tagging contract.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

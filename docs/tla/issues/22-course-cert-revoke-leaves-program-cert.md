@@ -62,6 +62,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** The program certificate is re-checked.
 **Actual (issue):** The program certificate is unchanged.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. 0 of 13,003 unrevoked program certificates belong to a user with a revoked course certificate and no active one in that program. There are 179 revoked course certificate pairs in total. Not occurring in current data.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.

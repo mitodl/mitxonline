@@ -65,6 +65,10 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 **Expected:** The run stays verified through the paid program.
 **Actual (issue):** The run drops to audit.
 
+## Production data
+
+Read-only counts from production on 2026-11-24. The exposure exists, because verified enrollments in runs that a paid program also covers are common. I did not measure how many run refunds have already hit a learner who also holds a paid program that includes the run.
+
 ## Caveat
 
 The model is an abstraction of the code. Confirm the trace in the source before changing behavior.
