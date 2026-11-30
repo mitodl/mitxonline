@@ -18,7 +18,10 @@ docs/source/commands/configure_tiers.rst.
 """
 
 import csv
+import sys
+from contextlib import nullcontext
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -59,7 +62,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--tier-info",
             type=Path,
-            help="Tiers to create in CSV format: threshold,discount type,discount amount",
+            help="Tiers to create in CSV format: threshold,discount type,discount amount (- reads stdin)",
         )
 
     def handle(self, *args, **kwargs):  # pylint: disable=unused-argument  # noqa: ARG002, C901, PLR0915
@@ -148,7 +151,12 @@ class Command(BaseCommand):
 
             self.stdout.write("Reading tier info from file...")
 
-            with Path(kwargs["tier_info"]).open(newline="") as tierfile:
+            tier_info = str(kwargs["tier_info"])
+            with (
+                nullcontext(sys.stdin)
+                if tier_info == "-"
+                else Path(tier_info).open(newline="")
+            ) as tierfile:
                 csvreader = csv.DictReader(
                     tierfile, fieldnames=("threshold", "type", "value")
                 )
@@ -162,7 +170,9 @@ class Command(BaseCommand):
                             "discount": {
                                 "discount_code": f"{discount_abbrev}-fa-tier{idx + 1}-{current_year}",
                                 "discount_type": row["type"],
-                                "amount": row["value"],
+                                # Decimal so the reuse check below matches
+                                # Discount.amount on a re-run.
+                                "amount": Decimal(row["value"]),
                             },
                         }
                     )

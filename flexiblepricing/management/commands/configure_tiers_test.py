@@ -156,24 +156,35 @@ def test_course_tier_setup(with_existing_records):
         assert existing_tier.current is False
 
 
-def test_course_tier_setup_from_tier_info_file(tmp_path):
+@pytest.mark.parametrize("from_stdin", [False, True])
+def test_course_tier_setup_from_tier_info(tmp_path, monkeypatch, from_stdin):
     """
-    Tiers and discounts come from the --tier-info CSV when one is given.
+    Tiers and discounts come from the --tier-info CSV, given as a path or as
+    "-" for stdin, and running it again reuses the discounts it created.
     """
     this_year = date.today().year  # noqa: DTZ011
     course = CourseFactory.create()
+    tiers_csv = "0,percent-off,60\n40000,percent-off,30\n"
     tier_info = tmp_path / "tiers.csv"
-    tier_info.write_text("0,percent-off,60\n40000,percent-off,30\n")
+    tier_info.write_text(tiers_csv)
 
-    call_command(
-        "configure_tiers",
-        "--course",
-        course.readable_id,
-        "--tier-info",
-        str(tier_info),
-        stdout=StringIO(),
+    for _ in range(2):
+        monkeypatch.setattr("sys.stdin", StringIO(tiers_csv))
+        call_command(
+            "configure_tiers",
+            "--course",
+            course.readable_id,
+            "--tier-info",
+            "-" if from_stdin else str(tier_info),
+            stdout=StringIO(),
+        )
+
+    assert (
+        Discount.objects.filter(
+            discount_code__startswith=f"{course.readable_id}-fa-tier"
+        ).count()
+        == 2
     )
-
     tiers = FlexiblePriceTier.objects.filter(
         courseware_object_id=course.id, current=True
     ).order_by("income_threshold_usd")
