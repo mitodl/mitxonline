@@ -51,8 +51,8 @@ class CalculatedTax:
     Attributes:
     - tax_rate (TaxRate|None): the rate applied, or None if the locale isn't taxed
     - tax_rate_version (Version|None): the version of the rate applied, for
-      records to point at; None if no tax is owed or the rate is unsaved
-    - rate (Decimal): the percentage applied (0 if no tax is owed)
+      records to point at; None if the locale isn't taxed or the rate is unsaved
+    - rate (Decimal): the percentage applied (0 if the locale isn't taxed)
     - taxable_amount (Decimal): the amount the tax was calculated on
     - tax_amount (Decimal): the tax owed, rounded to the cent
     - total (Decimal): taxable_amount plus tax_amount
@@ -142,6 +142,7 @@ def calculate_tax(amount: Decimal, tax_rate: TaxRate | None) -> CalculatedTax:
     - CalculatedTax: the rate applied, the tax, and the total
 
     Raises:
+    - TaxRate.DoesNotExist: if the saved rate has since been deactivated
     - TaxRateVersionError: if the saved rate has no saved version matching it
     """
 
