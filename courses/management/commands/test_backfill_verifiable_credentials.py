@@ -100,17 +100,16 @@ def test_force_keeps_existing_credential_when_page_not_eligible(
 def test_force_keeps_existing_credential_when_signing_fails(
     signer, make_certificate, mock_certificate_page
 ):
-    """--force reports the failure and doesn't delete a credential it couldn't replace"""
+    """--force fails the run and doesn't delete a credential it couldn't replace"""
     mock_certificate_page()
     certificate = make_certificate()
     signer.side_effect = RuntimeError("signer down")
 
-    output = _run(certificate, "--force")
+    with pytest.raises(CommandError, match="Failed to backfill 1 of 1"):
+        _run(certificate, "--force")
 
     certificate.refresh_from_db()
     assert certificate.verifiable_credential.credential_data["old"] is True
-    assert "Failed to backfill" in output
-    assert "Backfilled" not in output
 
 
 def test_force_creates_credential_when_certificate_has_none(
@@ -178,6 +177,46 @@ def test_unknown_uuid_fails(signer):
         )
 
     signer.assert_not_called()
+
+
+def test_failed_certificate_does_not_stop_the_rest_but_fails_the_run(
+    signer, mock_certificate_page, program_selection
+):
+    """Every certificate is attempted; if any fail, the command raises at the end"""
+    mock_certificate_page()
+
+    def fail_first(payload):
+        if signer.call_count == 1:
+            msg = "signer down"
+            raise RuntimeError(msg)
+        return _signed(payload)
+
+    signer.side_effect = fail_first
+
+    with pytest.raises(CommandError, match="Failed to backfill 1 of 2"):
+        _call(
+            "--type",
+            "program",
+            "--ids",
+            program_selection["program"].readable_id,
+            "--execute",
+        )
+
+    assert signer.call_count == 2
+    for certificate in program_selection["targets"]:
+        certificate.refresh_from_db()
+    credentials = [c.verifiable_credential for c in program_selection["targets"]]
+    assert sum(credential is not None for credential in credentials) == 1
+
+
+def test_dry_run_never_fails(signer, program_selection):
+    """A dry run lists certificates and exits cleanly"""
+    _call(
+        "--type",
+        "program",
+        "--ids",
+        program_selection["program"].readable_id,
+    )
 
 
 @pytest.fixture

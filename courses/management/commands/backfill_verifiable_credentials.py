@@ -138,7 +138,10 @@ class Command(BaseCommand):
                 course_run_id__in=course_run_ids
             )
 
+        failed = 0
+        total = 0
         for cert in certificates:
+            total += 1
             try:
                 if execute:
                     self.generate_credential_for_certificate(cert, force=force)
@@ -153,3 +156,9 @@ class Command(BaseCommand):
                 self.stderr.write(
                     self.style.ERROR(f"Failed to backfill certificate {cert}")
                 )
+                failed += 1
+
+        # Every certificate is attempted first; a non-zero exit then lets cron or k8s jobs see the failure
+        if failed:
+            msg = f"Failed to backfill {failed} of {total} certificates."
+            raise CommandError(msg)
