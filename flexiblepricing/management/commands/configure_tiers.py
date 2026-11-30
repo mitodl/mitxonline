@@ -18,8 +18,8 @@ docs/source/commands/configure_tiers.rst.
 """
 
 import csv
-from argparse import FileType
 from datetime import date, datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
@@ -58,7 +58,7 @@ class Command(BaseCommand):
         )
         parser.add_argument(
             "--tier-info",
-            type=FileType(mode="r"),
+            type=Path,
             help="Tiers to create in CSV format: threshold,discount type,discount amount",
         )
 
@@ -148,7 +148,7 @@ class Command(BaseCommand):
 
             self.stdout.write("Reading tier info from file...")
 
-            with kwargs["tier_info"] as tierfile:
+            with Path(kwargs["tier_info"]).open(newline="") as tierfile:
                 csvreader = csv.DictReader(
                     tierfile, fieldnames=("threshold", "type", "value")
                 )

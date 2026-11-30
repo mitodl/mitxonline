@@ -154,3 +154,38 @@ def test_course_tier_setup(with_existing_records):
             < datetime.now(tz=ZoneInfo(settings.TIME_ZONE))
         )
         assert existing_tier.current is False
+
+
+def test_course_tier_setup_from_tier_info_file(tmp_path):
+    """
+    Tiers and discounts come from the --tier-info CSV when one is given.
+    """
+    this_year = date.today().year  # noqa: DTZ011
+    course = CourseFactory.create()
+    tier_info = tmp_path / "tiers.csv"
+    tier_info.write_text("0,percent-off,60\n40000,percent-off,30\n")
+
+    call_command(
+        "configure_tiers",
+        "--course",
+        course.readable_id,
+        "--tier-info",
+        str(tier_info),
+        stdout=StringIO(),
+    )
+
+    tiers = FlexiblePriceTier.objects.filter(
+        courseware_object_id=course.id, current=True
+    ).order_by("income_threshold_usd")
+    assert [
+        (
+            tier.income_threshold_usd,
+            tier.discount.discount_code,
+            tier.discount.discount_type,
+            tier.discount.amount,
+        )
+        for tier in tiers
+    ] == [
+        (0, f"{course.readable_id}-fa-tier1-{this_year}", "percent-off", 60),
+        (40000, f"{course.readable_id}-fa-tier2-{this_year}", "percent-off", 30),
+    ]
