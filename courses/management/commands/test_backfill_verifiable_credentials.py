@@ -167,6 +167,19 @@ def test_ids_without_type_fails():
         )
 
 
+def test_unknown_uuid_fails(signer):
+    """A --uuid that matches no certificate fails instead of exiting cleanly"""
+    with pytest.raises(CommandError, match="No certificate found"):
+        call_command(
+            "backfill_verifiable_credentials",
+            "--uuid",
+            "00000000-0000-0000-0000-000000000000",
+            "--execute",
+        )
+
+    signer.assert_not_called()
+
+
 @pytest.fixture
 def program_selection():
     """Certificates for the program being backfilled, plus ones that must be left alone"""

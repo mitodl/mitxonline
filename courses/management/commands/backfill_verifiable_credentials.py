@@ -122,12 +122,8 @@ class Command(BaseCommand):
                     uuid=certificate_uuid
                 ).first()
             if not certificate:
-                self.stderr.write(
-                    self.style.ERROR(
-                        f"No certificate found with UUID {certificate_uuid}."
-                    )
-                )
-                return
+                msg = f"No certificate found with UUID {certificate_uuid}."
+                raise CommandError(msg)
             certificates = [certificate]
         elif courseware_type == "program":
             program_ids = Program.objects.filter(readable_id__in=ids).values_list(
