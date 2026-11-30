@@ -1291,6 +1291,19 @@ class Order(TimestampedModel):
         ]
 
     @property
+    def enrolled_paid_runs(self):
+        """
+        Return the CourseRuns whose enrollments this order's payment covers.
+
+        The order line stays fixed to the run bought at checkout, but the
+        PaidCourseRun moves to the new run on deferral, so both are included.
+        """
+        runs = {run.id: run for run in self.purchased_runs}
+        for paid_run in self.paid_course_runs.select_related("course_run"):
+            runs.setdefault(paid_run.course_run_id, paid_run.course_run)
+        return list(runs.values())
+
+    @property
     def purchased_programs(self):
         """Return a list of purchased Programs"""
 

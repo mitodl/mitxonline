@@ -1082,6 +1082,31 @@ def test_downgrade_learner_from_order_skips_unenrolled_learner(mocker, user):
     create_run_enrollments_mock.assert_not_called()
 
 
+def test_downgrade_learner_from_order_downgrades_deferred_to_run(mocker, user):
+    """
+    After a deferral the PaidCourseRun points at the new run while the order
+    line still points at the original, so the refund must downgrade both.
+    """
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    original = CourseRunEnrollmentFactory.create(user=user, active=True)
+    deferred = CourseRunEnrollmentFactory.create(
+        user=user, active=True, run__course=original.run.course
+    )
+    LineFactory.create(
+        order=order, purchased_object=original.run, product_version=version
+    )
+    PaidCourseRun.objects.create(user=user, course_run=deferred.run, order=order)
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    downgrade_learner_from_order(order_id=order.id)
+
+    _, kwargs = create_run_enrollments_mock.call_args
+    assert set(kwargs["runs"]) == {original.run, deferred.run}
+
+
 def test_order_purchased_programs(user):
     """Order.purchased_programs should return only the Program lines on the order."""
     program = ProgramFactory.create()
