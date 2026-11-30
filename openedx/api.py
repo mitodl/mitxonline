@@ -1525,6 +1525,15 @@ def retry_failed_edx_enrollments():
             enrollment.edx_emails_subscription = True
             enrollment.save_and_log(None)
             succeeded.append(enrollment)
+            log.info(
+                "Repaired edX enrollment: enrollment_id=%s user=%s run=%s "
+                "mode=%s edx_enrollment_retry_count=%d",
+                enrollment.id,
+                user.id,
+                course_run.courseware_id,
+                enrollment.enrollment_mode,
+                enrollment.edx_enrollment_retry_count,
+            )
     return succeeded
 
 

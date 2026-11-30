@@ -1025,7 +1025,9 @@ def test_fulfill_skip_receipt(
     mocker, fake, django_capture_on_commit_callbacks, skip_receipt, email_sent
 ):
     """Test that fulfill respects the skip_receipt flag for sending receipt email."""
-    mocker.patch("courses.api.create_run_enrollments", autospec=True)
+    mocker.patch(
+        "courses.api.create_run_enrollments", autospec=True, return_value=([], True)
+    )
     mock_send_receipt = mocker.patch(
         "ecommerce.tasks.send_ecommerce_order_receipt.delay"
     )
