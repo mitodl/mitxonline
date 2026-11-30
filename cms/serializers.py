@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import bleach
 from drf_spectacular.utils import extend_schema_field
 from mitol.common.utils.queryset import is_prefetched
 from rest_framework import serializers
@@ -10,6 +9,7 @@ from rest_framework import serializers
 from cms import models
 from cms.api import get_wagtail_img_src
 from cms.models import FlexiblePricingRequestForm, ProgramPage
+from cms.utils import strip_html
 from main.serializers import RichTextSerializer
 from main.utils import get_learn_product_url
 
@@ -38,24 +38,16 @@ class BaseCoursePageSerializer(serializers.ModelSerializer):
     @extend_schema_field(str)
     def get_description(self, instance):
         """Get cleaned description text."""
-        return bleach.clean(instance.description, tags={}, strip=True)
+        return strip_html(instance.description)
 
     def get_effort(self, instance) -> str | None:
         """Get cleaned effort text."""
-        return (
-            bleach.clean(instance.effort, tags={}, strip=True)
-            if instance.effort
-            else None
-        )
+        return strip_html(instance.effort) if instance.effort else None
 
     @extend_schema_field(str)
     def get_length(self, instance):
         """Get cleaned length text."""
-        return (
-            bleach.clean(instance.length, tags={}, strip=True)
-            if instance.length
-            else None
-        )
+        return strip_html(instance.length) if instance.length else None
 
     class Meta:
         model = models.CoursePage
@@ -114,10 +106,8 @@ class CoursePageSerializer(BaseCoursePageSerializer):
         return [
             {
                 "name": getattr(link.linked_instructor_page, "instructor_name", ""),
-                "description": bleach.clean(
-                    getattr(link.linked_instructor_page, "instructor_bio_short", ""),
-                    tags={},
-                    strip=True,
+                "description": strip_html(
+                    getattr(link.linked_instructor_page, "instructor_bio_short", "")
                 )
                 if getattr(link.linked_instructor_page, "instructor_bio_short", None)
                 else "",
@@ -165,7 +155,7 @@ class ProgramPageSerializer(serializers.ModelSerializer):
     def get_description(self, instance):
         """The description shown on the product page."""
         if instance.description:
-            return bleach.clean(instance.description, tags={}, strip=True)
+            return strip_html(instance.description)
         return ""
 
     @extend_schema_field(str)
