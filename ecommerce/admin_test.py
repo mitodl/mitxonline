@@ -13,6 +13,7 @@ from mitol.payment_gateway.constants import (
 )
 from mitol.payment_gateway.models import StripePaymentMethodType
 from reversion.models import Version
+from stripe import APIConnectionError, InvalidRequestError
 
 from courses.factories import CourseRunFactory
 from ecommerce.admin import DiscountAdmin
@@ -374,6 +375,13 @@ def test_discount_admin_locks_redemption_type_for_internal_discounts(
     assert ("redemption_type" in readonly) is locked
 
 
+@pytest.fixture(autouse=True)
+def _payment_method_types_disabled(settings):
+    """Keep the Stripe check off unless a test turns it on."""
+
+    settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = False
+
+
 def _stripe_payment_method_type_url(obj=None):
     """Return the admin add URL, or the change URL for the given object."""
 
@@ -503,3 +511,132 @@ def test_stripe_payment_method_type_admin_duplicate_name(client, admin_user):
     assert response.status_code == 200
     assert "name" in response.context["adminform"].form.errors
     assert StripePaymentMethodType.objects.filter(name="Card").count() == 1
+
+
+def test_stripe_payment_method_type_admin_changelist_malformed_data(client, admin_user):
+    """A row whose gateway_data isn't a JSON object shouldn't break the changelist."""
+
+    _login_admin(client, admin_user)
+    StripePaymentMethodType.objects.create(
+        name="Card",
+        gateway_data={"type": STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "id": "card"},
+    )
+    StripePaymentMethodType.objects.create(name="Broken", gateway_data=["cpmt_123"])
+
+    response = client.get(
+        reverse("admin:payment_gateway_stripepaymentmethodtype_changelist")
+    )
+
+    assert response.status_code == 200
+    content = response.content.decode()
+    assert "Broken" in content
+    assert "gateway_data must be a JSON object." in content
+    assert "card" in content
+
+
+@pytest.fixture
+def mock_stripe_gateway(mocker, settings):
+    """Turn the Stripe check on and mock the gateway it uses."""
+
+    settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = True
+    gateway = mocker.MagicMock()
+    gateway.prepare_checkout.return_value = {"payload": mocker.Mock(id="cs_test_1")}
+    mocker.patch(
+        "ecommerce.forms.PaymentGateway.get_gateway_class", return_value=gateway
+    )
+    return gateway
+
+
+def _post_default_method(client, stripe_type, stripe_id, *, is_default=True):
+    """Post a new payment method through the admin add form."""
+
+    data = {"name": "New method", "stripe_type": stripe_type, "stripe_id": stripe_id}
+    if is_default:
+        data["is_default"] = "on"
+
+    return client.post(_stripe_payment_method_type_url(), data)
+
+
+def test_stripe_payment_method_type_admin_default_checked_with_stripe(
+    client, admin_user, mock_stripe_gateway
+):
+    """Saving a default should try the resulting defaults with Stripe, then expire the session."""
+
+    _login_admin(client, admin_user)
+    existing = StripePaymentMethodType.objects.create(
+        name="PayPal",
+        gateway_data={"type": STRIPE_PAYMENT_METHOD_TYPE_CUSTOM, "id": "cpmt_123"},
+        is_default=True,
+    )
+    StripePaymentMethodType.objects.create(
+        name="Not default",
+        gateway_data={"type": STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "id": "link"},
+    )
+
+    response = _post_default_method(client, STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "card")
+
+    assert response.status_code == 302
+    assert StripePaymentMethodType.objects.filter(name="New method").exists()
+    sent = mock_stripe_gateway.prepare_checkout.call_args.kwargs["payment_method_types"]
+    assert [method.stripe_id for method in sent] == [existing.stripe_id, "card"]
+    mock_stripe_gateway.stripe_client.v1.checkout.sessions.expire.assert_called_once_with(
+        "cs_test_1"
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (
+            InvalidRequestError("Invalid allowed_payment_method_types[0]", None),
+            "Stripe rejected the default payment methods",
+        ),
+        (
+            APIConnectionError("Network down"),
+            "Couldn't check the default payment methods with Stripe",
+        ),
+    ],
+)
+def test_stripe_payment_method_type_admin_default_rejected(
+    client, admin_user, mock_stripe_gateway, error, message
+):
+    """If Stripe won't accept the defaults, the form should refuse the save."""
+
+    _login_admin(client, admin_user)
+    mock_stripe_gateway.prepare_checkout.side_effect = error
+
+    response = _post_default_method(client, STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "cards")
+
+    assert response.status_code == 200
+    errors = response.context["adminform"].form.non_field_errors()
+    assert any(message in error_text for error_text in errors)
+    assert not StripePaymentMethodType.objects.filter(name="New method").exists()
+
+
+@pytest.mark.parametrize(
+    ("enabled", "is_default", "stripe_type", "stripe_id"),
+    [
+        (False, True, STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "card"),
+        (True, False, STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "card"),
+        # Invalid data is left to model validation rather than sent to Stripe.
+        (True, True, STRIPE_PAYMENT_METHOD_TYPE_CUSTOM, "card"),
+    ],
+)
+def test_stripe_payment_method_type_admin_default_not_checked(  # noqa: PLR0913
+    client,
+    admin_user,
+    mock_stripe_gateway,
+    settings,
+    enabled,
+    is_default,
+    stripe_type,
+    stripe_id,
+):
+    """Stripe isn't called when the feature is off, the method isn't a default, or the data is invalid."""
+
+    settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = enabled
+    _login_admin(client, admin_user)
+
+    _post_default_method(client, stripe_type, stripe_id, is_default=is_default)
+
+    mock_stripe_gateway.prepare_checkout.assert_not_called()

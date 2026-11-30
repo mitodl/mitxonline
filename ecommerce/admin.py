@@ -653,9 +653,39 @@ class StripePaymentMethodTypeAdmin(admin.ModelAdmin):
         "name",
         "gateway",
         "is_default",
-        "stripe_type",
-        "stripe_id",
+        "display_stripe_type",
+        "display_stripe_id",
+        "problems",
     ]
     list_filter = [
         "is_default",
     ]
+
+    @staticmethod
+    def _gateway_data(obj):
+        """
+        Return the gateway data, or an empty dict if it isn't a JSON object.
+
+        The model's stripe_type/stripe_id properties raise TypeError on
+        non-object data, which would take down the whole changelist.
+        """
+
+        return obj.gateway_data if isinstance(obj.gateway_data, dict) else {}
+
+    @admin.display(description="Stripe type")
+    def display_stripe_type(self, obj):
+        """Return the Stripe type without failing on bad gateway data."""
+
+        return self._gateway_data(obj).get("type") or "-"
+
+    @admin.display(description="Stripe ID")
+    def display_stripe_id(self, obj):
+        """Return the Stripe ID without failing on bad gateway data."""
+
+        return self._gateway_data(obj).get("id") or "-"
+
+    @admin.display(description="Problems")
+    def problems(self, obj):
+        """Flag rows whose gateway data checkout would skip."""
+
+        return " ".join(obj.get_validation_errors()) or "-"
