@@ -1152,10 +1152,7 @@ def test_unenrollment_unenrolls_deferred_to_run(mocker, user):
     )
     PaidCourseRun.objects.create(user=user, course_run=deferred.run, order=order)
 
-    unenroll_mock = mocker.patch(
-        "ecommerce.api.deactivate_run_enrollment",
-        side_effect=lambda enrollment, *args, **kwargs: enrollment,
-    )
+    unenroll_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
     unenroll_learner_from_order(order_id=order.id)
 
     assert {call.args[0] for call in unenroll_mock.call_args_list} == {
