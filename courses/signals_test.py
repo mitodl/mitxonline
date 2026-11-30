@@ -325,3 +325,22 @@ def test_save_without_deadline_in_update_fields_skips_lookup(
     run.save(update_fields=["title"])
 
     mock_deadline_sync_task.assert_not_called()
+
+
+def test_revoking_course_certificate_revokes_program_certificate(
+    django_capture_on_commit_callbacks,
+):
+    """Revoking a required course certificate revokes the program certificate."""
+    program_cert = ProgramCertificateFactory.create()
+    program = program_cert.program
+    user = program_cert.user
+    course_run = CourseRunFactory.create()
+    course_cert = CourseRunCertificateFactory.create(user=user, course_run=course_run)
+    program.add_requirement(course_run.course)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        course_cert.is_revoked = True
+        course_cert.save()
+
+    program_cert.refresh_from_db()
+    assert program_cert.is_revoked is True

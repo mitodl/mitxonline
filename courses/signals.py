@@ -7,7 +7,10 @@ from django.db import transaction
 from django.db.models.signals import m2m_changed, post_save, pre_save
 from django.dispatch import receiver
 
-from courses.api import generate_multiple_programs_certificate
+from courses.api import (
+    generate_multiple_programs_certificate,
+    revoke_program_certificates_if_requirements_unmet,
+)
 from courses.models import (
     Course,
     CourseRun,
@@ -51,6 +54,20 @@ def handle_create_course_run_certificate(
         if programs:
             transaction.on_commit(
                 lambda: generate_multiple_programs_certificate(user, programs)
+            )
+
+    if instance.is_revoked:
+        user = instance.user
+        programs = list(
+            Program.objects.filter(all_requirements__course=instance.course_run.course)
+            .select_related()
+            .distinct()
+        )
+        if programs:
+            transaction.on_commit(
+                lambda: revoke_program_certificates_if_requirements_unmet(
+                    user, programs
+                )
             )
 
     transaction.on_commit(

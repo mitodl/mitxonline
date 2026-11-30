@@ -2271,6 +2271,49 @@ def generate_program_certificate_with_result(user, program, force_create=False):
     return ProgramCertificateResult(program_cert, created)
 
 
+def revoke_program_certificates_if_requirements_unmet(user, programs):
+    """
+    Revoke the user's program certificates for the given programs when the
+    program requirements are no longer met (e.g. a course certificate was
+    revoked). Programs that require a program whose certificate was revoked are
+    re-checked too.
+
+    Args:
+        user (User): a Django user.
+        programs (iterable of courses.models.Program): programs to re-check.
+
+    Returns:
+        list of ProgramCertificate: the certificates that were revoked.
+    """
+    revoked = []
+    pending = list(programs)
+    seen = set()
+    while pending:
+        program = pending.pop()
+        if program.id in seen:
+            continue
+        seen.add(program.id)
+        certificate = ProgramCertificate.all_objects.filter(
+            user=user, program=program, is_revoked=False
+        ).first()
+        if certificate is None or _has_earned_program_cert(user, program):
+            continue
+        certificate.is_revoked = True
+        certificate.save()
+        log.info(
+            "Revoked program certificate for [%s] in program [%s]: requirements no longer met.",
+            user.edx_username,
+            program.title,
+        )
+        revoked.append(certificate)
+        pending.extend(
+            Program.objects.filter(
+                all_requirements__required_program=program
+            ).distinct()
+        )
+    return revoked
+
+
 def generate_multiple_programs_certificate(user, programs):
     """
     Create a program certificate if the user has a course certificate
