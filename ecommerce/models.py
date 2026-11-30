@@ -1297,11 +1297,22 @@ class Order(TimestampedModel):
 
         The order line stays fixed to the run bought at checkout, but the
         PaidCourseRun moves to the new run on deferral, so both are included.
+        Runs also paid for by another fulfilled order are excluded so a refund
+        doesn't revoke a separately purchased seat.
         """
         runs = {run.id: run for run in self.purchased_runs}
         for paid_run in self.paid_course_runs.select_related("course_run"):
             runs.setdefault(paid_run.course_run_id, paid_run.course_run)
-        return list(runs.values())
+        still_paid_run_ids = set(
+            PaidCourseRun.objects.filter(
+                user_id=self.purchaser_id,
+                course_run_id__in=runs,
+                order__state=OrderStatus.FULFILLED,
+            )
+            .exclude(order_id=self.pk)
+            .values_list("course_run_id", flat=True)
+        )
+        return [run for run_id, run in runs.items() if run_id not in still_paid_run_ids]
 
     @property
     def purchased_programs(self):

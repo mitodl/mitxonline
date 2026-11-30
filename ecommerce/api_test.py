@@ -1107,6 +1107,63 @@ def test_downgrade_learner_from_order_downgrades_deferred_to_run(mocker, user):
     assert set(kwargs["runs"]) == {original.run, deferred.run}
 
 
+def test_downgrade_learner_from_order_skips_run_paid_by_other_order(mocker, user):
+    """
+    A deferred-to run that another fulfilled order also paid for must not be
+    downgraded when this order is refunded.
+    """
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    other_order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    original = CourseRunEnrollmentFactory.create(user=user, active=True)
+    deferred = CourseRunEnrollmentFactory.create(
+        user=user, active=True, run__course=original.run.course
+    )
+    LineFactory.create(
+        order=order, purchased_object=original.run, product_version=version
+    )
+    PaidCourseRun.objects.create(user=user, course_run=deferred.run, order=order)
+    PaidCourseRun.objects.create(user=user, course_run=deferred.run, order=other_order)
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    downgrade_learner_from_order(order_id=order.id)
+
+    _, kwargs = create_run_enrollments_mock.call_args
+    assert set(kwargs["runs"]) == {original.run}
+
+
+def test_unenrollment_unenrolls_deferred_to_run(mocker, user):
+    """
+    unenroll_learner_from_order should deactivate enrollments in both the run on
+    the order line and the run the PaidCourseRun was deferred to.
+    """
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    original = CourseRunEnrollmentFactory.create(user=user, active=True)
+    deferred = CourseRunEnrollmentFactory.create(
+        user=user, active=True, run__course=original.run.course
+    )
+    LineFactory.create(
+        order=order, purchased_object=original.run, product_version=version
+    )
+    PaidCourseRun.objects.create(user=user, course_run=deferred.run, order=order)
+
+    unenroll_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment",
+        side_effect=lambda enrollment, *args, **kwargs: enrollment,
+    )
+    unenroll_learner_from_order(order_id=order.id)
+
+    assert {call.args[0] for call in unenroll_mock.call_args_list} == {
+        original,
+        deferred,
+    }
+
+
 def test_order_purchased_programs(user):
     """Order.purchased_programs should return only the Program lines on the order."""
     program = ProgramFactory.create()
