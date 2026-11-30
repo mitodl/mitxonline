@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import logging
 import operator
 import re
@@ -83,6 +84,7 @@ from courses.requirement_tree import (
     RequirementResult,
     explain_requirement_tree,
     is_requirement_tree_satisfied,
+    programs_requiring,
 )
 from courses.serializers.base import get_thumbnail_url
 from courses.tasks import subscribe_edx_course_emails
@@ -2172,6 +2174,17 @@ def generate_program_certificate_with_result(user, program, force_create=False):
         newly created, and a ProgramCertificateSkipReason when the certificate
         is None.
     """
+    # Held from the eligibility check through the certificate write so a
+    # concurrent revocation can't slip between them.
+    with transaction.atomic():
+        _lock_user_for_program_certificates(user)
+        return _generate_program_certificate_locked(
+            user, program, force_create=force_create
+        )
+
+
+def _generate_program_certificate_locked(user, program, force_create=False):  # noqa: FBT002, PLR0911
+    """Body of generate_program_certificate_with_result; the caller holds the lock."""
     from hubspot_sync.task_helpers import sync_hubspot_user  # noqa: PLC0415
 
     if (
@@ -2271,12 +2284,22 @@ def generate_program_certificate_with_result(user, program, force_create=False):
     return ProgramCertificateResult(program_cert, created)
 
 
+def _lock_user_for_program_certificates(user):
+    """
+    Take a row lock on the user so certificate issuance and revocation for one
+    learner run one at a time. Must be called inside transaction.atomic().
+    """
+    type(user).objects.select_for_update().filter(pk=user.pk).first()
+
+
 def revoke_program_certificates_if_requirements_unmet(user, programs):
     """
-    Revoke the user's program certificates for the given programs when the
-    program requirements are no longer met (e.g. a course certificate was
-    revoked). Programs that require a program whose certificate was revoked are
-    re-checked too.
+    Revoke the user's program certificates for the given programs, and for every
+    program that requires one of them, when the program requirements are no
+    longer met (e.g. a course certificate was revoked).
+
+    Takes the same per-learner lock as certificate issuance, and revokes all of
+    the certificates in one transaction.
 
     Args:
         user (User): a Django user.
@@ -2285,32 +2308,37 @@ def revoke_program_certificates_if_requirements_unmet(user, programs):
     Returns:
         list of ProgramCertificate: the certificates that were revoked.
     """
+    program_ids = {program.id for program in programs}
+    if not program_ids:
+        return []
+    program_ids |= set(
+        itertools.chain.from_iterable(
+            programs_requiring(program_id) for program_id in list(program_ids)
+        )
+    )
     revoked = []
-    pending = list(programs)
-    seen = set()
-    while pending:
-        program = pending.pop()
-        if program.id in seen:
-            continue
-        seen.add(program.id)
-        certificate = ProgramCertificate.all_objects.filter(
-            user=user, program=program, is_revoked=False
-        ).first()
-        if certificate is None or _has_earned_program_cert(user, program):
-            continue
-        certificate.is_revoked = True
-        certificate.save()
-        log.info(
-            "Revoked program certificate for [%s] in program [%s]: requirements no longer met.",
-            user.edx_username,
-            program.title,
-        )
-        revoked.append(certificate)
-        pending.extend(
-            Program.objects.filter(
-                all_requirements__required_program=program
-            ).distinct()
-        )
+    with transaction.atomic():
+        _lock_user_for_program_certificates(user)
+        # A parent can be affected by a prerequisite revoked later in the pass,
+        # so repeat until a pass revokes nothing.
+        changed = True
+        while changed:
+            changed = False
+            certificates = ProgramCertificate.all_objects.filter(
+                user=user, program_id__in=program_ids, is_revoked=False
+            ).select_related("program")
+            for certificate in certificates:
+                if _has_earned_program_cert(user, certificate.program):
+                    continue
+                certificate.is_revoked = True
+                certificate.save()
+                log.info(
+                    "Revoked program certificate for [%s] in program [%s]: requirements no longer met.",
+                    user.edx_username,
+                    certificate.program.title,
+                )
+                revoked.append(certificate)
+                changed = True
     return revoked
 
 

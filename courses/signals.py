@@ -59,9 +59,9 @@ def handle_create_course_run_certificate(
     if instance.is_revoked:
         user = instance.user
         programs = list(
-            Program.objects.filter(all_requirements__course=instance.course_run.course)
-            .select_related()
-            .distinct()
+            Program.objects.filter(
+                all_requirements__course=instance.course_run.course, live=True
+            ).distinct()
         )
         if programs:
             transaction.on_commit(
@@ -90,9 +90,25 @@ def handle_create_program_certificate(
 ):
     """When a ProgramCertificate model is created."""
     _ = created
+    # robust=True so a broker failure on the HubSpot enqueue can't interrupt a
+    # revocation cascade.
     transaction.on_commit(
-        lambda: hubspot_tasks.sync_program_certificate_with_hubspot.delay(instance.id)
+        lambda: hubspot_tasks.sync_program_certificate_with_hubspot.delay(instance.id),
+        robust=True,
     )
+    if instance.is_revoked:
+        user = instance.user
+        programs = list(
+            Program.objects.filter(
+                all_requirements__required_program=instance.program, live=True
+            ).distinct()
+        )
+        if programs:
+            transaction.on_commit(
+                lambda: revoke_program_certificates_if_requirements_unmet(
+                    user, programs
+                )
+            )
 
 
 @receiver(post_save, sender=Course, dispatch_uid="course_post_save_fastly_purge")

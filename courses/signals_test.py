@@ -11,6 +11,7 @@ from mitol.common.utils.datetime import now_in_utc
 from courses.factories import (
     CourseFactory,
     CourseRunCertificateFactory,
+    CourseRunEnrollmentFactory,
     CourseRunFactory,
     ProgramCertificateFactory,
     ProgramFactory,
@@ -39,7 +40,7 @@ def mock_certificate_hubspot_sync_tasks(mocker):
 
 
 # pylint: disable=unused-argument
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback: callback())
+@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
 @patch("courses.signals.generate_multiple_programs_certificate", autospec=True)
 def test_create_course_certificate(generate_program_cert_mock, mock_on_commit, mocker):
     """
@@ -56,7 +57,7 @@ def test_create_course_certificate(generate_program_cert_mock, mock_on_commit, m
     generate_program_cert_mock.assert_called_once_with(user, [program])
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback: callback())
+@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
 @patch("courses.signals.generate_multiple_programs_certificate", autospec=True)
 def test_generate_program_certificate_if_not_live(
     generate_program_cert_mock, mock_on_commit, mocker
@@ -75,7 +76,7 @@ def test_generate_program_certificate_if_not_live(
 
 
 # pylint: disable=unused-argument
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback: callback())
+@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
 @patch("courses.signals.generate_multiple_programs_certificate", autospec=True)
 def test_generate_program_certificate_not_called(
     generate_program_cert_mock, mock_on_commit, mocker
@@ -92,7 +93,7 @@ def test_generate_program_certificate_not_called(
     generate_program_cert_mock.assert_not_called()
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback: callback())
+@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
 def test_sync_course_certificate_with_hubspot_on_save(
     mock_on_commit, mock_certificate_hubspot_sync_tasks
 ):
@@ -109,7 +110,7 @@ def test_sync_course_certificate_with_hubspot_on_save(
     sync_course_cert_mock.assert_called_with(cert.id)
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback: callback())
+@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
 def test_sync_program_certificate_with_hubspot_on_save(
     mock_on_commit, mock_certificate_hubspot_sync_tasks
 ):
@@ -133,7 +134,7 @@ def test_sync_program_certificate_with_hubspot_on_save(
 LEARN_SERVICE_ID = "test-learn-service-id"
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback: callback())
+@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
 @patch("cms.tasks.queue_fastly_surrogate_key_purge.delay")
 def test_purge_fastly_cache_on_course_save_update(
     mock_purge_delay, mock_on_commit, settings
@@ -156,7 +157,7 @@ def test_purge_fastly_cache_on_course_save_update(
     )
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback: callback())
+@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
 @patch("cms.tasks.queue_fastly_surrogate_key_purge.delay")
 def test_purge_fastly_cache_on_course_run_save(
     mock_purge_delay, mock_on_commit, settings
@@ -173,7 +174,7 @@ def test_purge_fastly_cache_on_course_run_save(
     )
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback: callback())
+@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
 @patch("cms.tasks.queue_fastly_surrogate_key_purge.delay")
 def test_purge_fastly_cache_on_program_save(mock_purge_delay, mock_on_commit, settings):
     """
@@ -335,6 +336,7 @@ def test_revoking_course_certificate_revokes_program_certificate(
     program = program_cert.program
     user = program_cert.user
     course_run = CourseRunFactory.create()
+    CourseRunEnrollmentFactory.create(user=user, run=course_run)
     course_cert = CourseRunCertificateFactory.create(user=user, course_run=course_run)
     program.add_requirement(course_run.course)
 
@@ -344,3 +346,47 @@ def test_revoking_course_certificate_revokes_program_certificate(
 
     program_cert.refresh_from_db()
     assert program_cert.is_revoked is True
+
+
+def test_revoking_elective_keeps_program_certificate_when_still_met(
+    django_capture_on_commit_callbacks,
+):
+    """Revoking one elective doesn't revoke the program cert if others suffice."""
+    program_cert = ProgramCertificateFactory.create()
+    program, user = program_cert.program, program_cert.user
+    certs = []
+    for _ in range(2):
+        run = CourseRunFactory.create()
+        CourseRunEnrollmentFactory.create(user=user, run=run)
+        certs.append(CourseRunCertificateFactory.create(user=user, course_run=run))
+        program.add_elective(run.course)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        certs[0].is_revoked = True
+        certs[0].save()
+
+    program_cert.refresh_from_db()
+    assert program_cert.is_revoked is False
+
+
+def test_revoking_course_certificate_cascades_to_parent_program(
+    django_capture_on_commit_callbacks,
+):
+    """A parent program certificate is revoked along with the nested one."""
+    child_cert = ProgramCertificateFactory.create()
+    child, user = child_cert.program, child_cert.user
+    parent_cert = ProgramCertificateFactory.create(user=user)
+    parent_cert.program.add_program_requirement(child)
+    run = CourseRunFactory.create()
+    CourseRunEnrollmentFactory.create(user=user, run=run)
+    course_cert = CourseRunCertificateFactory.create(user=user, course_run=run)
+    child.add_requirement(run.course)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        course_cert.is_revoked = True
+        course_cert.save()
+
+    child_cert.refresh_from_db()
+    parent_cert.refresh_from_db()
+    assert child_cert.is_revoked is True
+    assert parent_cert.is_revoked is True
