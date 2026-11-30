@@ -265,11 +265,14 @@ class TaxRate(SoftDeleteTimestampedModel, ValidateOnSaveMixin):
         )
 
     def clean(self):
-        """Ensure tax rate is greater than zero."""
+        """Ensure the tax rate isn't negative, and keep deleted_on in sync."""
 
-        if self.tax_rate < Decimal(0):
-            msg = f"Tax rate {self.tax_rate} must be above 0 for {self.locale}"
+        # tax_rate is None if it failed field validation; that error is reported.
+        if self.tax_rate is not None and self.tax_rate < Decimal(0):
+            msg = f"Tax rate {self.tax_rate} must not be negative for {self.locale}"
             raise ValidationError(msg)
+
+        super().clean()
 
 
 class Basket(TimestampedModel):

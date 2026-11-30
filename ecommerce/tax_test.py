@@ -246,6 +246,32 @@ def test_tax_rate_lower_bound():
         tax_rate.save()
 
 
+def test_tax_rate_missing_rate_is_validation_error():
+    """A missing rate fails validation cleanly instead of erroring in clean()."""
+
+    tax_rate = TaxRateFactory.build(country_code="JP", tax_rate=None)
+
+    with pytest.raises(ValidationError) as exc_info:
+        tax_rate.full_clean()
+
+    assert "tax_rate" in exc_info.value.message_dict
+
+
+def test_tax_rate_clean_syncs_deleted_on():
+    """Saving a change to is_active sets or clears deleted_on to match."""
+
+    tax_rate = TaxRateFactory.create(country_code="IN")
+    assert tax_rate.deleted_on is None
+
+    tax_rate.is_active = False
+    tax_rate.save()
+    assert tax_rate.deleted_on is not None
+
+    tax_rate.is_active = True
+    tax_rate.save()
+    assert tax_rate.deleted_on is None
+
+
 @pytest.mark.parametrize("in_revision", [True, False])
 def test_tax_rate_is_versioned(in_revision):
     """Every change to a rate records a version, inside a revision or not."""
