@@ -1973,9 +1973,10 @@ wheels = [
 
 [[package]]
 name = "mitol-django-google-sheets"
-version = "2025.6.13"
+version = "2026.10.29"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "certifi" },
     { name = "django" },
     { name = "django-stubs" },
     { name = "factory-boy" },
@@ -1986,14 +1987,14 @@ dependencies = [
     { name = "pygsheets" },
     { name = "pytz" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ce/c1/5a2398659d3ff1ec12ba22439e7966b33fbcab9b5100d542a20e7b4662cd/mitol_django_google_sheets-2025.6.13.tar.gz", hash = "sha256:c6a3cd4b2fc95f916b951552aa84b2b01c76d05b9e143d58cd9fd33e6291f7b6", size = 22038, upload-time = "2025-06-13T21:35:11.211Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1a/2b/9b499b457cac9a5fabf337933da5030f550c4cfcb672cd3756b6bab1a89a/mitol_django_google_sheets-2026.10.29.tar.gz", hash = "sha256:65605c88b3e712949255e491c698e0d4994dad2b2614b30854025594b3fb6494", size = 22722, upload-time = "2026-10-29T17:18:44.764Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a7/99/146d493365e067d6590455f76df1b7460221c026c8979d661832fa634491/mitol_django_google_sheets-2025.6.13-py3-none-any.whl", hash = "sha256:c8c050732d3f5a5a86f5670050030061e9beea499707a7481c7a906601d2a2ec", size = 33559, upload-time = "2025-06-13T21:35:10.131Z" },
+    { url = "https://files.pythonhosted.org/packages/59/6e/84cf5afcaa947c72a6f675a9aa5690204f32e5e5e70a67fcd6f68815a4f7/mitol_django_google_sheets-2026.10.29-py3-none-any.whl", hash = "sha256:3a574590a415c9dd34cdfc609d9b3d90cef920c500f7ff61d30a3c1b161befb7", size = 33973, upload-time = "2026-10-29T17:18:43.464Z" },
 ]
 
 [[package]]
 name = "mitol-django-google-sheets-deferrals"
-version = "2025.3.17"
+version = "2026.10.30"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "django" },
@@ -2002,14 +2003,14 @@ dependencies = [
     { name = "mitol-django-google-sheets" },
     { name = "pluggy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3c/cd/c42e28a3ea5f5297d0f57ec9221ff25f72051cfcafeb3c11713d06a02ed8/mitol_django_google_sheets_deferrals-2025.3.17.tar.gz", hash = "sha256:cffd148437c4290b9115965d195a5b9eded48b8d424d14b51a7cfcfbe0cedc02", size = 7821, upload-time = "2025-03-17T19:48:07.411Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b3/15/0c9e5f629839295d6a82e7f9d6b241f4ac1ebb3be9ba3bc4d146a8174bec/mitol_django_google_sheets_deferrals-2026.10.30.tar.gz", hash = "sha256:1fc84ea040a428f5f1943f4f91d53603fa6e4a27684780e7988dd130749142df", size = 8566, upload-time = "2026-10-30T12:55:10.566Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/81/29/dc98ad7ac916b70bbd82f87055a62ba20da81dd992eb32e83351e4a25a3d/mitol_django_google_sheets_deferrals-2025.3.17-py3-none-any.whl", hash = "sha256:5256a43ae606d72c1c5a90c230af3e55b5fb4c7c6184de9a68f597d6ea7c2f28", size = 14138, upload-time = "2025-03-17T19:48:06.318Z" },
+    { url = "https://files.pythonhosted.org/packages/34/1c/5303c57a67decea05036a509a3b7ddc1f5c1d92a637b41f819d2bd63a70a/mitol_django_google_sheets_deferrals-2026.10.30-py3-none-any.whl", hash = "sha256:75d32feaa3f14a11fca2c1a28fb655b0b73fec76643f6db4988ca8ae52d55c69", size = 14609, upload-time = "2026-10-30T12:55:09.441Z" },
 ]
 
 [[package]]
 name = "mitol-django-google-sheets-refunds"
-version = "2025.6.13"
+version = "2026.10.30"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "django" },
@@ -2018,9 +2019,9 @@ dependencies = [
     { name = "mitol-django-google-sheets" },
     { name = "pluggy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/31/67/2c1d2b5860dcf8f23e72dcffb9d451b34f3bd75654f3885c9d4a660ce53c/mitol_django_google_sheets_refunds-2025.6.13.tar.gz", hash = "sha256:77192dbcf9663bc4295679f0092058cc1ea3630a0244234f59e2075f1c6da078", size = 8168, upload-time = "2025-06-13T21:45:49.278Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0a/a9/65ba41accbd4ba83d331f176acaec93334a83fee07ea94f4cba27f0eced3/mitol_django_google_sheets_refunds-2026.10.30.tar.gz", hash = "sha256:ab57653fed34032ea69dd0fe7f7198347732066a4385b23dbfda6f8cb23e70e7", size = 8913, upload-time = "2026-10-30T12:55:28.116Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0c/96/f2a9f651f9055e5104a12e91e4bc01982be57b8116d054bb2c771b39b45b/mitol_django_google_sheets_refunds-2025.6.13-py3-none-any.whl", hash = "sha256:28a504396a681d10b03d9f58f142dd93a96c9cb987240faff333b318c4dd43fe", size = 14786, upload-time = "2025-06-13T21:45:48.145Z" },
+    { url = "https://files.pythonhosted.org/packages/72/b4/e8a2b9bd1a9c524b326413314cd26aece4095ec0d47d0f183c1cfa9787df/mitol_django_google_sheets_refunds-2026.10.30-py3-none-any.whl", hash = "sha256:6eb5ab66ab26f53691391eee0af626c712b1b9c575cc22e2bfe0331fc9587373", size = 15260, upload-time = "2026-10-30T12:55:27.055Z" },
 ]
 
 [[package]]
@@ -2084,17 +2085,18 @@ wheels = [
 
 [[package]]
 name = "mitol-django-olposthog"
-version = "2026.3.6"
+version = "2026.10.30"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "certifi" },
     { name = "django" },
     { name = "django-stubs" },
     { name = "mitol-django-common" },
     { name = "posthog" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f4/5f/3e9a4ea3b699d803858440b10c0cff2981ae92c1975ca56ec462733740e0/mitol_django_olposthog-2026.3.6.tar.gz", hash = "sha256:6c03275b8ffa4a57fc533ddc9619262db4ce79a1970b3bd6dcb639c45a7494fc", size = 5624, upload-time = "2026-03-06T15:17:13.498Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/dd/cc/5d4f1ef72af59a189347601e0da59412657c2741cc6a6bc10b2932c87ccb/mitol_django_olposthog-2026.10.30.tar.gz", hash = "sha256:73d1b76e89e79ba7eb6e59d7ee0d2b7006cb20866f76a6d5bfe0e7d3a968aa2f", size = 6260, upload-time = "2026-10-30T12:55:07.038Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ae/28/bb08ac8a36b5e4258866f04a9781461d3cc62d2ebda477b83c5b565ced21/mitol_django_olposthog-2026.3.6-py3-none-any.whl", hash = "sha256:9aaf4bcd396eb803a2e4130ad5892bed03ba50f56b211657a08da242cb15ba21", size = 9065, upload-time = "2026-03-06T15:17:12.759Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/f8/78ea521f08078a4af9be348c67043fc7137f77d7ef6cbf8ad1212561f2ee/mitol_django_olposthog-2026.10.30-py3-none-any.whl", hash = "sha256:de7be77e8ae318fb2c6b2a1bf4269c1973bb87739f216c58ea25af1eee3d193f", size = 9489, upload-time = "2026-10-30T12:55:05.701Z" },
 ]
 
 [[package]]
@@ -2325,13 +2327,13 @@ requires-dist = [
     { name = "mitol-django-apigateway", specifier = "==2026.11.24" },
     { name = "mitol-django-common", specifier = "==2026.10.29" },
     { name = "mitol-django-geoip", specifier = ">=2026.11.13" },
-    { name = "mitol-django-google-sheets", specifier = ">=2025.6.13,<2026" },
-    { name = "mitol-django-google-sheets-deferrals", specifier = ">=2025.3.17,<2026" },
-    { name = "mitol-django-google-sheets-refunds", specifier = ">=2025.6.13,<2026" },
+    { name = "mitol-django-google-sheets", specifier = ">=2026.10.29,<2027" },
+    { name = "mitol-django-google-sheets-deferrals", specifier = ">=2026.10.30,<2027" },
+    { name = "mitol-django-google-sheets-refunds", specifier = ">=2026.10.30,<2027" },
     { name = "mitol-django-hubspot-api", specifier = "==2026.10.30" },
     { name = "mitol-django-mail", specifier = "==2026.10.30" },
     { name = "mitol-django-observability", specifier = ">=2026.8.19" },
-    { name = "mitol-django-olposthog", specifier = ">=2026.3.6,<2027" },
+    { name = "mitol-django-olposthog", specifier = ">=2026.10.30,<2027" },
     { name = "mitol-django-openedx", specifier = "==2026.4.29" },
     { name = "mitol-django-payment-gateway", specifier = "==2026.8.5" },
     { name = "mitol-django-scim", specifier = "==2026.11.13" },
