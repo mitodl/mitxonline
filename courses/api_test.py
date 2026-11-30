@@ -15,6 +15,7 @@ import faker
 import pytest
 import responses
 import reversion
+from dateutil.relativedelta import relativedelta
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import DatabaseError, IntegrityError, connection
@@ -46,12 +47,13 @@ from compliance.exceptions import (
     ExportComplianceError,
 )
 from compliance.factories import ExportComplianceLogFactory
-from compliance.models import ExportComplianceDecision
+from compliance.models import ExportComplianceDecision, ExportComplianceLog
 from courses.api import (
     VERIFIABLE_CREDENTIAL_STATUS_DISABLED,
     VERIFIABLE_CREDENTIAL_STATUS_DISABLED_NO_CRITERIA,
     VERIFIABLE_CREDENTIAL_STATUS_ENABLED,
     VERIFIABLE_CREDENTIAL_STATUS_NO_CRITERIA,
+    ProgramCertificateSkipReason,
     _has_earned_program_cert,
     check_course_modes,
     check_enrollment_eligibility,
@@ -63,10 +65,12 @@ from courses.api import (
     defer_enrollment,
     downgrade_learner,
     downgrade_program_enrollment_and_verified_runs,
+    explain_program_requirements,
     generate_course_run_certificates,
     generate_missing_program_certificates,
     generate_openedx_course_url,
     generate_program_certificate,
+    generate_program_certificate_with_result,
     get_audit_program_enrollments_for_upgrade,
     get_certificate_grade_eligible_runs,
     get_eligible_program_certificate_candidates,
@@ -2253,6 +2257,58 @@ def test_defer_enrollment_blocked_by_prior_decline(settings, mocker, course):
     assert existing_enrollment.change_status is None
     audit_enrollment.refresh_from_db()
     assert audit_enrollment.active is True
+
+
+@pytest.mark.parametrize("approval_active", [True, False])
+def test_defer_enrollment_with_manual_approval_and_later_decline(
+    settings, mocker, course, approval_active
+):
+    """An unexpired manual approval lets a deferral past a decline; an expired one doesn't."""
+    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
+    settings.EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS = 12
+    from_run, to_run = CourseRunFactory.create_batch(2, course=course)
+    existing_enrollment = CourseRunEnrollmentFactory.create(
+        run=from_run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+    )
+    user = existing_enrollment.user
+    approved_on = now_in_utc() - (
+        timedelta(days=30) if approval_active else relativedelta(months=13)
+    )
+    approval = ExportComplianceLogFactory.create(
+        user=user,
+        decision=ExportComplianceDecision.MANUALLY_APPROVED,
+        approved_by=UserFactory.create(),
+        approved_on=approved_on,
+    )
+    # The admin action approves the declined row in place, so it keeps its
+    # original created_on, and a decline logged after that is still DECLINED.
+    decline = ExportComplianceLogFactory.create(
+        user=user, decision=ExportComplianceDecision.DECLINED
+    )
+    ExportComplianceLog.objects.filter(pk=approval.pk).update(
+        created_on=approved_on - timedelta(days=10)
+    )
+    ExportComplianceLog.objects.filter(pk=decline.pk).update(
+        created_on=approved_on - timedelta(days=5)
+    )
+    patched_verify = mocker.patch("courses.api.verify_user_with_exports")
+    mocker.patch("courses.api.enroll_in_edx_course_runs")
+    mocker.patch("courses.api.mail_api.send_course_run_enrollment_email")
+    mocker.patch("courses.tasks.subscribe_edx_course_emails.delay")
+
+    if approval_active:
+        _, to_enrollment = defer_enrollment(
+            user, from_run.courseware_id, to_run.courseware_id, force=True
+        )
+        assert to_enrollment.run == to_run
+    else:
+        with pytest.raises(ExportComplianceError):
+            defer_enrollment(
+                user, from_run.courseware_id, to_run.courseware_id, force=True
+            )
+        existing_enrollment.refresh_from_db()
+        assert existing_enrollment.active is True
+    patched_verify.assert_not_called()
 
 
 @pytest.mark.parametrize("active", [True, False])
@@ -6830,3 +6886,190 @@ class TestUndoProgramCourseRunVerification:
             undo_program_course_run_verification(enrollment)
 
         mock_edx.assert_not_called()
+
+
+@pytest.fixture
+def core_and_electives_program():
+    """A program needing courses 0 and 1, and at least 1 of courses 2 and 3."""
+    program = ProgramFactory.create()
+    courses = CourseFactory.create_batch(4)
+    root = program.requirements_root
+    core = root.add_child(
+        node_type=ProgramRequirementNodeType.OPERATOR,
+        operator=ProgramRequirement.Operator.ALL_OF,
+        title="Core",
+    )
+    electives = root.add_child(
+        node_type=ProgramRequirementNodeType.OPERATOR,
+        operator=ProgramRequirement.Operator.MIN_NUMBER_OF,
+        operator_value=1,
+        title="Electives",
+        elective_flag=True,
+    )
+    for course in courses[:2]:
+        core.add_child(node_type=ProgramRequirementNodeType.COURSE, course=course)
+    for course in courses[2:]:
+        electives.add_child(node_type=ProgramRequirementNodeType.COURSE, course=course)
+    return program, courses
+
+
+def _details_by_course(result):
+    return {
+        leaf.label.split(" ")[0]: leaf.detail
+        for group in result.children
+        for leaf in group.children
+    }
+
+
+def test_explain_program_requirements_gives_each_unmet_course_a_reason(
+    user, core_and_electives_program
+):
+    """Each unmet course says why it doesn't count, and the result matches eligibility"""
+    program, courses = core_and_electives_program
+    # Course 0: passed with a certificate.
+    passed_run = CourseRunFactory.create(course=courses[0])
+    CourseRunEnrollmentFactory.create(user=user, run=passed_run)
+    CourseRunCertificateFactory.create(user=user, course_run=passed_run)
+    # Course 1: has a certificate, but the enrollment was deferred.
+    deferred_run = CourseRunFactory.create(course=courses[1])
+    CourseRunEnrollmentFactory.create(
+        user=user, run=deferred_run, change_status=ENROLL_CHANGE_STATUS_DEFERRED
+    )
+    CourseRunCertificateFactory.create(user=user, course_run=deferred_run)
+    # Course 2: passing grade in a run that offers verified, with no certificate.
+    graded_run = CourseRunFactory.create(course=courses[2])
+    CourseRunEnrollmentFactory.create(user=user, run=graded_run)
+    CourseRunGradeFactory.create(user=user, course_run=graded_run, passed=True)
+    # Course 3: not enrolled.
+
+    result = explain_program_requirements(user, program)
+
+    assert result.satisfied is False
+    assert result.satisfied is _has_earned_program_cert(user, program)
+    assert [group.satisfied for group in result.children] == [False, False]
+    details = _details_by_course(result)
+    assert details[courses[0].readable_id] == ""
+    assert details[courses[1].readable_id] == (
+        f'enrollment in {deferred_run.courseware_id} is marked "deferred" '
+        "(active), so it doesn't count"
+    )
+    assert details[courses[2].readable_id] == (
+        f"passed {graded_run.courseware_id}, but it offers the verified track, "
+        "so a course certificate is needed"
+    )
+    assert details[courses[3].readable_id] == "not enrolled in any run"
+
+
+def test_explain_program_requirements_other_course_reasons(
+    user, core_and_electives_program
+):
+    """Revoked certificates, inactive enrollments and missing grades are each reported"""
+    program, courses = core_and_electives_program
+    revoked_run = CourseRunFactory.create(course=courses[0])
+    CourseRunEnrollmentFactory.create(user=user, run=revoked_run)
+    CourseRunCertificateFactory.create(
+        user=user, course_run=revoked_run, is_revoked=True
+    )
+    inactive_run = CourseRunFactory.create(course=courses[1])
+    CourseRunEnrollmentFactory.create(user=user, run=inactive_run, active=False)
+    ungraded_run = CourseRunFactory.create(course=courses[2])
+    CourseRunEnrollmentFactory.create(user=user, run=ungraded_run)
+    # An audit-only run counts on a passing grade alone.
+    audit_mode = EnrollmentModeFactory.create(mode_slug=EDX_ENROLLMENT_AUDIT_MODE)
+    audit_run = CourseRunFactory.create(
+        course=courses[3], enrollment_modes=[audit_mode]
+    )
+    CourseRunEnrollmentFactory.create(user=user, run=audit_run)
+    CourseRunGradeFactory.create(user=user, course_run=audit_run, passed=True)
+
+    result = explain_program_requirements(user, program)
+
+    assert result.satisfied is False
+    assert _has_earned_program_cert(user, program) is False
+    assert [group.satisfied for group in result.children] == [False, True]
+    details = _details_by_course(result)
+    assert details[courses[0].readable_id] == (
+        f"certificate in {revoked_run.courseware_id} is revoked"
+    )
+    assert details[courses[1].readable_id] == (
+        f"enrollment in {inactive_run.courseware_id} is inactive"
+    )
+    assert details[courses[2].readable_id] == (
+        f"enrolled in {ungraded_run.courseware_id} with no course certificate "
+        "or passing grade"
+    )
+    assert details[courses[3].readable_id] == ""
+
+
+def test_explain_program_requirements_required_programs(user):
+    """A paid required program needs its certificate; an unpaid one shows its own tree"""
+    # ProgramFactory's default verified mode requires payment.
+    paid_program = ProgramFactory.create()
+    unpaid_program = ProgramFactory.create(
+        enrollment_modes=[
+            EnrollmentModeFactory.create(mode_slug=EDX_ENROLLMENT_AUDIT_MODE)
+        ]
+    )
+    unpaid_course = CourseFactory.create()
+    unpaid_program.add_requirement(unpaid_course)
+    program = ProgramFactory.create()
+    program.add_program_requirement(paid_program)
+    program.add_program_requirement(unpaid_program)
+
+    result = explain_program_requirements(user, program)
+
+    assert result.satisfied is False
+    assert _has_earned_program_cert(user, program) is False
+    paid_result, unpaid_result = result.children[0].children
+    assert paid_result.satisfied is False
+    assert paid_result.detail == "no program certificate"
+    assert unpaid_result.satisfied is False
+    assert [leaf.label for leaf in unpaid_result.unmet_leaves()] == [
+        f"{unpaid_course.readable_id} {unpaid_course.title}"
+    ]
+
+    ProgramCertificateFactory.create(user=user, program=paid_program)
+    paid_result = explain_program_requirements(user, program).children[0].children[0]
+    assert paid_result.satisfied is True
+
+
+def test_explain_program_requirements_without_requirements(user):
+    """A program with no requirements root has nothing to explain"""
+    program = ProgramFactory.create()
+    program.all_requirements.all().delete()
+
+    assert explain_program_requirements(user, program) is None
+
+
+def test_generate_program_certificate_with_result_skip_reasons(
+    user, core_and_electives_program, mocker
+):
+    """Each reason for not returning a certificate is reported"""
+    mocker.patch("hubspot_sync.task_helpers.sync_hubspot_user")
+    program, _ = core_and_electives_program
+
+    result = generate_program_certificate_with_result(user, program)
+    assert result == (
+        None,
+        False,
+        ProgramCertificateSkipReason.NO_VERIFIED_ENROLLMENT,
+    )
+
+    ProgramEnrollmentFactory.create(
+        user=user, program=program, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+    )
+    result = generate_program_certificate_with_result(user, program)
+    assert result == (None, False, ProgramCertificateSkipReason.REQUIREMENTS_NOT_MET)
+
+    program.certificates_disabled = True
+    program.save()
+    result = generate_program_certificate_with_result(user, program, force_create=True)
+    assert result == (
+        None,
+        False,
+        ProgramCertificateSkipReason.CERTIFICATES_DISABLED,
+    )
+    assert generate_program_certificate(user, program, force_create=True) == (
+        None,
+        False,
+    )
