@@ -74,6 +74,7 @@ from ecommerce.api import (
     get_checkout_success_url,
     log_stripe_event,
     process_cybersource_payment_response,
+    process_stripe_checkout_async_payment_failed,
     process_stripe_checkout_completed,
     process_stripe_checkout_expired,
     process_stripe_refund_updated,
@@ -3132,6 +3133,70 @@ def test_process_stripe_checkout_expired(bootstrapped_verified_program):
     assert updated_order
     assert updated_order.id == order_line.order.id
     assert updated_order.state == OrderStatus.CANCELED
+
+
+def test_process_stripe_checkout_completed_already_fulfilled(
+    mocker, bootstrapped_verified_program
+):
+    """A second paid event for a fulfilled order (e.g. async_payment_succeeded) is a no-op."""
+
+    *_, cr_product = bootstrapped_verified_program
+
+    product_version = Version.objects.get_for_object(cr_product).get()
+    order_line = LineFactory.create(
+        product_version=product_version,
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        order__state=OrderStatus.FULFILLED,
+    )
+    mocker.patch(
+        "ecommerce.api._get_stripe_checkout_session_v1",
+        side_effect=lambda: MockedCheckoutSessionClient(
+            STRIPE_CHECKOUT_SESSION_STATUS_COMPLETE,
+            STRIPE_PAYMENT_STATUS_PAID,
+            STRIPE_PAYMENT_INTENT_STATUS_SUCCEEDED,
+            "",
+            order_line.order.reference_number,
+        ),
+    )
+    mocked_fulfill = mocker.patch("ecommerce.api.fulfill_completed_order")
+
+    event = _configure_checkout_session_object(order_line)
+    event.type = "checkout.session.async_payment_succeeded"
+
+    updated_order = process_stripe_checkout_completed(event)
+
+    mocked_fulfill.assert_not_called()
+    assert updated_order.state == OrderStatus.FULFILLED
+
+
+@pytest.mark.parametrize(
+    ("starting_state", "expected_state"),
+    [
+        (OrderStatus.PENDING, OrderStatus.ERRORED),
+        (OrderStatus.FULFILLED, OrderStatus.FULFILLED),
+    ],
+)
+def test_process_stripe_checkout_async_payment_failed(
+    bootstrapped_verified_program, starting_state, expected_state
+):
+    """A failed delayed payment should error a pending order and leave others alone."""
+
+    *_, cr_product = bootstrapped_verified_program
+
+    product_version = Version.objects.get_for_object(cr_product).get()
+    order_line = LineFactory.create(
+        product_version=product_version,
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        order__state=starting_state,
+    )
+
+    event = _configure_checkout_session_object(order_line, was_successful=False)
+    event.type = "checkout.session.async_payment_failed"
+
+    updated_order = process_stripe_checkout_async_payment_failed(event)
+
+    assert updated_order.id == order_line.order.id
+    assert updated_order.state == expected_state
 
 
 @pytest.mark.parametrize("test_type", ["empty", "completed", "cancelled"])

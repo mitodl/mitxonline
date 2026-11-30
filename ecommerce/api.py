@@ -2349,12 +2349,66 @@ def process_stripe_checkout_completed(event):
             status_obj["status"],
             status_obj["action_reason"],
         )
+    elif order.state != OrderStatus.PENDING:
+        # completed and async_payment_succeeded can both see a paid session,
+        # so whichever arrives second has nothing to do.
+        log.info(
+            "process_stripe_checkout_completed: session %s for order %s is paid, but the order is already %s",
+            session_id,
+            order_reference_number,
+            order.state,
+        )
     else:
         basket = Basket.objects.filter(user=order.purchaser).first()
 
         fulfill_completed_order(order, event.to_dict(for_json=True), basket)
 
         order.refresh_from_db()
+
+    return order
+
+
+def process_stripe_checkout_async_payment_failed(event):
+    """
+    Process the checkout async payment failed event.
+
+    Delayed payment methods complete the checkout session before the payment
+    clears. If the payment then fails, the session won't expire, so the
+    pending order is marked as errored here.
+    """
+
+    checkout_session = process_stripe_checkout_session_event(event)
+
+    order_reference_number = checkout_session.client_reference_id
+    session_id = checkout_session.id
+
+    order = Order.objects.filter(reference_number=order_reference_number).first()
+    StripeEventLog.objects.filter(event_id=event.id).update(related_order=order)
+
+    if not order:
+        log.error(
+            "process_stripe_checkout_async_payment_failed: session %s for order %s has no matching order",
+            session_id,
+            order_reference_number,
+        )
+        return False
+
+    if order.state != OrderStatus.PENDING:
+        log.warning(
+            "process_stripe_checkout_async_payment_failed: session %s for order %s failed, but the order is already %s",
+            session_id,
+            order_reference_number,
+            order.state,
+        )
+        return order
+
+    log.info(
+        "process_stripe_checkout_async_payment_failed: delayed payment for session %s (order %s) failed",
+        session_id,
+        order_reference_number,
+    )
+    order.get_object_flow().errored(api_response_data=event.to_dict(for_json=True))
+    order.refresh_from_db()
 
     return order
 
