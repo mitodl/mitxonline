@@ -152,7 +152,7 @@ class Command(BaseCommand):
                         )
                     )
                 time.sleep(sleep)
-            except Exception:  # noqa: BLE001, PERF203
+            except Exception:  # noqa: BLE001
                 self.stderr.write(
                     self.style.ERROR(f"Failed to backfill certificate {cert}")
                 )
