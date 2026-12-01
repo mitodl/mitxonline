@@ -4,7 +4,13 @@ import pytest
 from edx_api.course_runs.exceptions import CourseRunAPIError
 from requests import HTTPError, Request, Response
 
-from openedx.models import CLONE_ERROR_BODY_MAX_LENGTH, describe_clone_error
+from courses.factories import CourseRunFactory
+from openedx.constants import COURSE_RUN_CLONE_STATUS_FAILED
+from openedx.models import (
+    CLONE_ERROR_BODY_MAX_LENGTH,
+    CourseRunClone,
+    describe_clone_error,
+)
 
 STUDIO_ERROR_PAGE = "<!doctype html><title>Studio Server Error | Studio</title>"
 
@@ -43,6 +49,31 @@ def test_describe_clone_error_drops_the_response_body():
 
     assert (
         describe_clone_error(exc)
+        == "CourseRunAPIError: edX returned HTTP 500 Internal Server Error for POST /api/v1/course_runs/clone/"
+    )
+
+
+@pytest.mark.django_db
+def test_mark_error_stores_the_summary_not_the_error_page():
+    """A run whose clone hit a Studio 500 records the summary, not the HTML."""
+    clone = CourseRunClone.objects.create(
+        course_run=CourseRunFactory.create(),
+        source_courseware_id="course-v1:MITx+BASE+1T2099",
+    )
+    exc = _clone_api_error(
+        _response(
+            500,
+            "Internal Server Error",
+            url="https://studio.example.com/api/v1/course_runs/clone/",
+        )
+    )
+
+    clone.mark_error(exc, final=True)
+
+    clone.refresh_from_db()
+    assert clone.status == COURSE_RUN_CLONE_STATUS_FAILED
+    assert (
+        clone.error
         == "CourseRunAPIError: edX returned HTTP 500 Internal Server Error for POST /api/v1/course_runs/clone/"
     )
 
