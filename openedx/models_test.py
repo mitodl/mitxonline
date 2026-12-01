@@ -92,6 +92,11 @@ def test_mark_error_stores_the_summary_not_the_error_page():
         ("Course run already exists.", "text/plain", "Course run already exists."),
         ("Course run already exists.", None, "Course run already exists."),
         (
+            "x" * CLONE_ERROR_BODY_MAX_LENGTH,
+            "text/plain",
+            "x" * CLONE_ERROR_BODY_MAX_LENGTH,
+        ),
+        (
             LONG_JSON,
             "application/json",
             f"{LONG_JSON[:CLONE_ERROR_BODY_MAX_LENGTH]}…",
