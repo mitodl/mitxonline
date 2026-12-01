@@ -79,8 +79,9 @@ def describe_clone_error(exc: Exception) -> str:
     Args:
     - exc (Exception): what the attempt raised
     Returns:
-    - str: the exception type and, for an HTTP failure, the status, the call
-      and the start of any body that isn't HTML
+    - str: the exception type and, for an HTTP failure, the status and its
+      reason, the method and path when the response has its request, and the
+      start of any body that isn't HTML
     """
 
     response = getattr(exc, "response", None)
