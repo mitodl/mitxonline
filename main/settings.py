@@ -777,6 +777,24 @@ LOGGING["handlers"]["mail_admins"] = {
 }
 LOGGING["loggers"]["django.request"]["handlers"].append("mail_admins")
 
+# django.template logs every failed template variable lookup at DEBUG with a full
+# traceback. Wagtail and Django admin templates rely on missing variables
+# rendering as empty, so letting this logger inherit DJANGO_LOG_LEVEL=DEBUG
+# floods the console. With DEBUG=True, structlog's rich traceback formatter also
+# renders every frame's locals, which slows each request to a crawl. Keep it
+# quiet by default; set DJANGO_TEMPLATE_LOG_LEVEL=DEBUG to see these lookups.
+# Applied in main.apps.RootConfig.ready(), because mitol-django-observability
+# re-runs dictConfig in its own ready() and resets any django.* child logger
+# configured here.
+DJANGO_TEMPLATE_LOG_LEVEL = get_string(
+    name="DJANGO_TEMPLATE_LOG_LEVEL",
+    default="INFO",
+    description=(
+        "The log level for django.template. DEBUG logs a traceback for every "
+        "missing template variable."
+    ),
+).upper()
+
 # server-status
 STATUS_TOKEN = get_string(
     name="STATUS_TOKEN", default="", description="Token to access the status API."

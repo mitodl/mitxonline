@@ -2,6 +2,8 @@
 Django app
 """
 
+import logging
+
 from django.apps import AppConfig
 
 
@@ -21,3 +23,21 @@ class RootConfig(AppConfig):
         envs.validate()
         configure()
         apply_cybersource_urllib3_compat()
+        configure_template_logging()
+
+
+def configure_template_logging():
+    """
+    Pin the django.template logger to DJANGO_TEMPLATE_LOG_LEVEL.
+
+    mitol-django-observability calls dictConfig from its own ready(), which
+    resets django.template to inherit the django logger's level. That app is
+    listed after this one, so configure structlog now (the call is idempotent,
+    making the later one a no-op) and then set the level so it sticks.
+    """
+    from django.conf import settings  # noqa: PLC0415
+    from mitol.observability.logging import configure_structlog  # noqa: PLC0415
+
+    configure_structlog()
+    template_logger = logging.getLogger("django.template")
+    template_logger.setLevel(settings.DJANGO_TEMPLATE_LOG_LEVEL)
