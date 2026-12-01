@@ -1067,9 +1067,7 @@ def test_downgrade_learner_from_order_unenrolls_when_no_audit_track(mocker, user
         product = ProductFactory.create()
     version = Version.objects.get_for_object(product).first()
     enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
-    enrollment.run.enrollment_modes.filter(
-        mode_slug=EDX_ENROLLMENT_AUDIT_MODE
-    ).delete()
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
     LineFactory.create(
         order=order, purchased_object=enrollment.run, product_version=version
     )
