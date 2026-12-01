@@ -1161,11 +1161,33 @@ def downgrade_learner_from_order(order_id):
     if not active_runs:
         return
 
+    # Runs with no audit track have nothing to downgrade to, so the learner
+    # should end up with no active enrollment rather than an audit one.
+    audit_runs = [run for run in active_runs if run.has_free_audit]
+    non_audit_runs = [run for run in active_runs if not run.has_free_audit]
+
+    for run in non_audit_runs:
+        for enrollment in CourseRunEnrollment.objects.filter(
+            user=order.purchaser, run=run
+        ):
+            if (
+                deactivate_run_enrollment(enrollment, ENROLL_CHANGE_STATUS_REFUNDED)
+                is None
+            ):
+                deactivate_run_enrollment(
+                    enrollment,
+                    ENROLL_CHANGE_STATUS_REFUNDED,
+                    keep_failed_enrollments=True,
+                )
+
+    if not audit_runs:
+        return
+
     # Forcing the enrollment here - if the refund comes after the end date
     # for the course for whatever reason, we still want to revert the mode.
     create_run_enrollments(
         user=order.purchaser,
-        runs=active_runs,
+        runs=audit_runs,
         keep_failed_enrollments=True,
         mode=EDX_ENROLLMENT_AUDIT_MODE,
         change_status=ENROLL_CHANGE_STATUS_REFUNDED,

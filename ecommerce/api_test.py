@@ -1057,6 +1057,33 @@ def test_downgrade_learner_from_order_downgrades_active_enrollment(mocker, user)
     assert kwargs["change_status"] == ENROLL_CHANGE_STATUS_REFUNDED
 
 
+def test_downgrade_learner_from_order_unenrolls_when_no_audit_track(mocker, user):
+    """
+    If the run has no audit mode, the refunded learner should be unenrolled
+    rather than downgraded to an audit enrollment.
+    """
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(
+        mode_slug=EDX_ENROLLMENT_AUDIT_MODE
+    ).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", return_value=enrollment
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    create_run_enrollments_mock.assert_not_called()
+    deactivate_mock.assert_called_once_with(enrollment, ENROLL_CHANGE_STATUS_REFUNDED)
+
+
 def test_downgrade_learner_from_order_skips_unenrolled_learner(mocker, user):
     """
     If the learner has unenrolled entirely (inactive enrollment) before the
