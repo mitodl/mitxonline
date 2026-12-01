@@ -98,6 +98,7 @@ from ecommerce.constants import (
     PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
     REDEMPTION_TYPE_INTERNAL,
     REFUND_WINDOW_DAYS,
+    STRIPE_CANCEL_REASON_EXPIRED_UNPAID,
     STRIPE_CHECKOUT_SESSION_STATUS_COMPLETE,
     STRIPE_CHECKOUT_SESSION_STATUS_EXPIRED,
     STRIPE_CHECKOUT_SESSION_STATUS_OPEN,
@@ -3124,12 +3125,14 @@ def test_process_stripe_checkout_completed(  # noqa: PLR0913
         assert updated_order.state == OrderStatus.ERRORED
 
 
-def test_process_stripe_checkout_expired(bootstrapped_verified_program):
+@pytest.mark.parametrize("state", [OrderStatus.PENDING, OrderStatus.CANCELED])
+def test_process_stripe_checkout_expired(bootstrapped_verified_program, state):
     """
     Test that expiry works as expected.
 
     This works a bit differenty than the completed webhook; a hit here signifies
-    that the order is effectively cancelled so we can do less processing.
+    that the order is effectively cancelled so we can do less processing. The
+    order may already be cancelled, as expiring a session ourselves cancels it.
     """
 
     *_, cr_product = bootstrapped_verified_program
@@ -3138,6 +3141,7 @@ def test_process_stripe_checkout_expired(bootstrapped_verified_program):
     order_line = LineFactory.create(
         product_version=product_version,
         order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        order__state=state,
     )
 
     event = _configure_checkout_session_object(order_line, is_expired=True)
@@ -3914,40 +3918,65 @@ def _create_stripe_checkout_order(user, product, session_id="cs_test_open"):
 
 
 @pytest.mark.parametrize(
-    ("session_status", "action_reason", "expected"),
+    ("session_status", "action_reason", "cancel_reason", "expected", "cancelled"),
     [
         # Expired: the call goes through
-        (None, None, True),
-        # Refused: the session already expired, or its payment was cancelled
-        (STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED, None, True),
+        (None, None, "", True, True),
+        # Refused: the session already expired
+        (
+            STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED,
+            None,
+            STRIPE_CANCEL_REASON_EXPIRED_UNPAID,
+            True,
+            True,
+        ),
+        # Refused: the payment was cancelled
+        (STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED, None, "abandoned", True, False),
         # Refused: the payment failed and needs a new payment method
         (
             STRIPE_OVERALL_CHECKOUT_STATUS_PENDING_ACTION,
             STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_PAYMENT_METHOD,
+            "",
             True,
+            False,
         ),
         # Refused: the payment went through or is still in flight
-        (STRIPE_OVERALL_CHECKOUT_STATUS_PAID, None, False),
-        (STRIPE_OVERALL_CHECKOUT_STATUS_PENDING, None, False),
+        (STRIPE_OVERALL_CHECKOUT_STATUS_PAID, None, "", False, False),
+        (STRIPE_OVERALL_CHECKOUT_STATUS_PENDING, None, "", False, False),
         (
             STRIPE_OVERALL_CHECKOUT_STATUS_PENDING_ACTION,
             STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_ACTION,
+            "",
+            False,
             False,
         ),
     ],
 )
 def test_expire_stripe_checkout_session(  # noqa: PLR0913
-    mocker, user, products, session_status, action_reason, expected
+    mocker,
+    user,
+    products,
+    session_status,
+    action_reason,
+    cancel_reason,
+    expected,
+    cancelled,
 ):
     """
     The order's CheckoutSession is expired. If Stripe refuses, the session's
     payment is checked, and only one that can't succeed counts as expired.
+    The order is cancelled once its session is expired, without waiting for
+    the webhook.
     """
 
     mock_client = mocker.patch("ecommerce.api._get_stripe_checkout_session_v1")()
     mock_status = mocker.patch(
         "ecommerce.api.process_stripe_checkout_session_status",
-        return_value={"status": session_status, "action_reason": action_reason},
+        return_value={
+            "status": session_status,
+            "action_reason": action_reason,
+            "cancel_reason": cancel_reason,
+        },
     )
     if session_status:
         mock_client.expire.side_effect = InvalidRequestError("not open", None)
@@ -3960,6 +3989,26 @@ def test_expire_stripe_checkout_session(  # noqa: PLR0913
         mock_status.assert_called_once_with("cs_test_open")
     else:
         mock_status.assert_not_called()
+    order.refresh_from_db()
+    assert order.state == (OrderStatus.CANCELED if cancelled else OrderStatus.PENDING)
+
+
+@pytest.mark.parametrize(
+    "state", [OrderStatus.FULFILLED, OrderStatus.CANCELED, OrderStatus.ERRORED]
+)
+def test_expire_stripe_checkout_session_keeps_moved_order(
+    mocker, user, products, state
+):
+    """An order that left pending meanwhile keeps its state when its session expires."""
+
+    mocker.patch("ecommerce.api._get_stripe_checkout_session_v1")
+    order = _create_stripe_checkout_order(user, products[0])
+    Order.objects.filter(pk=order.pk).update(state=state)
+
+    assert expire_stripe_checkout_session(order) is True
+
+    order.refresh_from_db()
+    assert order.state == state
 
 
 @pytest.mark.parametrize(

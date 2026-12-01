@@ -55,6 +55,7 @@ from ecommerce.constants import (
     REDEMPTION_TYPE_ONE_TIME_PER_USER,
     REDEMPTION_TYPE_UNLIMITED,
     REFUND_SUCCESS_STATES,
+    STRIPE_CANCEL_REASON_EXPIRED_UNPAID,
     STRIPE_CHECKOUT_SESSION_STATUS_COMPLETE,
     STRIPE_CHECKOUT_SESSION_STATUS_OPEN,
     STRIPE_ERROR_CODE_RESOURCE_MISSING,
@@ -2272,8 +2273,9 @@ def expire_stripe_checkout_session(order) -> bool:
     Expire the order's CheckoutSession, so its payment page can't be used.
 
     Stripe only expires open sessions, so if the expire call is refused the
-    session's payment is checked instead. Expiring a session makes Stripe send
-    the checkout.session.expired webhook, which cancels the order.
+    session's payment is checked instead. The order of an expired session is
+    cancelled here: Stripe also sends the checkout.session.expired webhook,
+    which cancels it too, but that can arrive late or not at all.
 
     Args:
     - order (Order): the Stripe order
@@ -2305,6 +2307,9 @@ def expire_stripe_checkout_session(order) -> bool:
             )
             return True
 
+        if session["cancel_reason"] == STRIPE_CANCEL_REASON_EXPIRED_UNPAID:
+            _cancel_order_of_expired_session(order)
+
         # A failed payment needs a new payment method, which a completed
         # session won't take, so the learner has to check out again.
         return session["status"] == STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED or (
@@ -2318,8 +2323,24 @@ def expire_stripe_checkout_session(order) -> bool:
         session_id,
         order.reference_number,
     )
+    _cancel_order_of_expired_session(order)
 
     return True
+
+
+def _cancel_order_of_expired_session(order):
+    """
+    Cancel the order if it's still pending, now its CheckoutSession is expired.
+
+    The order is locked, so this doesn't overwrite a state a webhook or staff
+    moved it to meanwhile.
+    """
+
+    with transaction.atomic():
+        locked_order = Order.objects.select_for_update().get(pk=order.pk)
+
+        if locked_order.state == OrderStatus.PENDING:
+            locked_order.get_object_flow().cancel()
 
 
 def _cancel_if_no_stripe_session(order) -> str | None:
@@ -2543,7 +2564,7 @@ def process_stripe_checkout_session_status(checkout_session: dict | str):
             cs.status == "expired" and cs.payment_status == STRIPE_PAYMENT_STATUS_UNPAID
         ):
             session_status["status"] = STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED
-            session_status["cancel_reason"] = "expired-unpaid"
+            session_status["cancel_reason"] = STRIPE_CANCEL_REASON_EXPIRED_UNPAID
         else:
             # weird state again - expired and paid or expired and no-payment-required
 

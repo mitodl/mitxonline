@@ -206,6 +206,9 @@ STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION = "Initial CheckoutSession"
 
 STRIPE_OBJECT_CHECKOUT_SESSION = "checkout.session"
 
+# Our cancel reason for a session that expired without being paid.
+STRIPE_CANCEL_REASON_EXPIRED_UNPAID = "expired-unpaid"
+
 # Stripe's error code for an object it has no record of.
 STRIPE_ERROR_CODE_RESOURCE_MISSING = "resource_missing"
 
