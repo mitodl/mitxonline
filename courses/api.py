@@ -2164,7 +2164,7 @@ def generate_program_certificate(user, program, force_create=False):  # noqa: FB
     return certificate, created
 
 
-def generate_program_certificate_with_result(user, program, force_create=False):  # noqa: FBT002, PLR0911
+def generate_program_certificate_with_result(user, program, force_create=False):  # noqa: FBT002
     """
     Same as generate_program_certificate, but also says why no certificate was
     returned.

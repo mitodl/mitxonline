@@ -40,7 +40,10 @@ def mock_certificate_hubspot_sync_tasks(mocker):
 
 
 # pylint: disable=unused-argument
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
+@patch(
+    "courses.signals.transaction.on_commit",
+    side_effect=lambda callback, **_: callback(),
+)
 @patch("courses.signals.generate_multiple_programs_certificate", autospec=True)
 def test_create_course_certificate(generate_program_cert_mock, mock_on_commit, mocker):
     """
@@ -57,7 +60,10 @@ def test_create_course_certificate(generate_program_cert_mock, mock_on_commit, m
     generate_program_cert_mock.assert_called_once_with(user, [program])
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
+@patch(
+    "courses.signals.transaction.on_commit",
+    side_effect=lambda callback, **_: callback(),
+)
 @patch("courses.signals.generate_multiple_programs_certificate", autospec=True)
 def test_generate_program_certificate_if_not_live(
     generate_program_cert_mock, mock_on_commit, mocker
@@ -76,7 +82,10 @@ def test_generate_program_certificate_if_not_live(
 
 
 # pylint: disable=unused-argument
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
+@patch(
+    "courses.signals.transaction.on_commit",
+    side_effect=lambda callback, **_: callback(),
+)
 @patch("courses.signals.generate_multiple_programs_certificate", autospec=True)
 def test_generate_program_certificate_not_called(
     generate_program_cert_mock, mock_on_commit, mocker
@@ -93,7 +102,10 @@ def test_generate_program_certificate_not_called(
     generate_program_cert_mock.assert_not_called()
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
+@patch(
+    "courses.signals.transaction.on_commit",
+    side_effect=lambda callback, **_: callback(),
+)
 def test_sync_course_certificate_with_hubspot_on_save(
     mock_on_commit, mock_certificate_hubspot_sync_tasks
 ):
@@ -110,7 +122,10 @@ def test_sync_course_certificate_with_hubspot_on_save(
     sync_course_cert_mock.assert_called_with(cert.id)
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
+@patch(
+    "courses.signals.transaction.on_commit",
+    side_effect=lambda callback, **_: callback(),
+)
 def test_sync_program_certificate_with_hubspot_on_save(
     mock_on_commit, mock_certificate_hubspot_sync_tasks
 ):
@@ -134,7 +149,10 @@ def test_sync_program_certificate_with_hubspot_on_save(
 LEARN_SERVICE_ID = "test-learn-service-id"
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
+@patch(
+    "courses.signals.transaction.on_commit",
+    side_effect=lambda callback, **_: callback(),
+)
 @patch("cms.tasks.queue_fastly_surrogate_key_purge.delay")
 def test_purge_fastly_cache_on_course_save_update(
     mock_purge_delay, mock_on_commit, settings
@@ -157,7 +175,10 @@ def test_purge_fastly_cache_on_course_save_update(
     )
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
+@patch(
+    "courses.signals.transaction.on_commit",
+    side_effect=lambda callback, **_: callback(),
+)
 @patch("cms.tasks.queue_fastly_surrogate_key_purge.delay")
 def test_purge_fastly_cache_on_course_run_save(
     mock_purge_delay, mock_on_commit, settings
@@ -174,7 +195,10 @@ def test_purge_fastly_cache_on_course_run_save(
     )
 
 
-@patch("courses.signals.transaction.on_commit", side_effect=lambda callback, **_: callback())
+@patch(
+    "courses.signals.transaction.on_commit",
+    side_effect=lambda callback, **_: callback(),
+)
 @patch("cms.tasks.queue_fastly_surrogate_key_purge.delay")
 def test_purge_fastly_cache_on_program_save(mock_purge_delay, mock_on_commit, settings):
     """

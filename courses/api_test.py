@@ -7078,7 +7078,10 @@ def test_generate_program_certificate_with_result_skip_reasons(
 
 def test_revoke_program_certificates_if_requirements_unmet_empty():
     """No programs means nothing is revoked."""
-    assert revoke_program_certificates_if_requirements_unmet(UserFactory.create(), []) == []
+    assert (
+        revoke_program_certificates_if_requirements_unmet(UserFactory.create(), [])
+        == []
+    )
 
 
 def test_revoke_program_certificates_if_requirements_unmet_revokes_unmet():
