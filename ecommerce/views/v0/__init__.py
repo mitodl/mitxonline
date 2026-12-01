@@ -28,7 +28,7 @@ from mitol.common.utils import now_in_utc
 from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.exceptions import NotFound, ParseError, ValidationError
+from rest_framework.exceptions import ParseError, ValidationError
 from rest_framework.generics import CreateAPIView, RetrieveAPIView
 from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
@@ -143,18 +143,6 @@ class BasketItemViewSet(AddBasketItemMixin, ModelViewSet):
         # BasketItem has no Meta.ordering, so without this the row order is
         # whatever Postgres hands back - it varies between requests.
         return BasketItem.objects.filter(basket__user=self.request.user).order_by("id")
-
-    def perform_create(self, serializer):
-        """
-        Add the item through the basket API, so the basket hooks run.
-
-        The basket comes from the request body, so check it's the caller's.
-        """
-
-        if serializer.validated_data["basket"].user_id != self.request.user.id:
-            raise NotFound
-
-        super().perform_create(serializer)
 
     def perform_update(self, serializer):
         """
@@ -506,38 +494,42 @@ def create_basket_with_products(request):
     ]
 
     allow_multiple_items = getattr(settings, "ENABLE_MULTIPLE_CART_ITEMS", False)
-    if not allow_multiple_items:
-        if len(products) > 1:
-            return Response(
-                {"error": "Multiple cart items are not enabled."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        basket.basket_items.all().delete()
-        BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+    if not allow_multiple_items and len(products) > 1:
+        return Response(
+            {"error": "Multiple cart items are not enabled."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
+    # Clearing the basket and adding the products is one change: if a hook
+    # refuses a product, the basket keeps what it had.
     try:
-        for product, quantity in products:
-            add_product_to_basket(request, basket, product, quantity=quantity)
+        with transaction.atomic():
+            if not allow_multiple_items:
+                basket.basket_items.all().delete()
+                BasketDiscount.objects.filter(redeemed_basket=basket).delete()
 
-            sync_hubspot_cart_add(
-                request.user,
-                product,
-                is_uai=(
-                    is_product_courserun(product)
-                    and is_uai_course_run(product.purchasable_object)
+            for product, quantity in products:
+                add_product_to_basket(request, basket, product, quantity=quantity)
+
+                sync_hubspot_cart_add(
+                    request.user,
+                    product,
+                    is_uai=(
+                        is_product_courserun(product)
+                        and is_uai_course_run(product.purchasable_object)
+                    )
+                    or (
+                        is_product_program(product)
+                        and is_uai_program(product.purchasable_object)
+                    ),
+                    is_xpro=(
+                        is_product_courserun(product)
+                        and is_xpro_course_run(product.purchasable_object)
+                    ),
                 )
-                or (
-                    is_product_program(product)
-                    and is_uai_program(product.purchasable_object)
-                ),
-                is_xpro=(
-                    is_product_courserun(product)
-                    and is_xpro_course_run(product.purchasable_object)
-                ),
-            )
     except ProductBlockedError:
         return Response(
-            {"error": "Product blocked from purchasing.", "product": product},
+            {"error": "Product blocked from purchasing.", "product": product.id},
             status=status.HTTP_451_UNAVAILABLE_FOR_LEGAL_REASONS,
         )
 

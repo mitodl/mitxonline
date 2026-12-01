@@ -56,6 +56,7 @@ from ecommerce.api import (
     apply_discount_to_basket,
     apply_user_discounts,
     auto_refund_request,
+    basket_location_is_stale,
     check_and_process_pending_orders_for_resolution,
     check_basket_discounts_for_validity,
     check_for_double_spent_sources,
@@ -81,6 +82,7 @@ from ecommerce.api import (
     get_checkout_cancel_url,
     get_checkout_success_url,
     is_checkout_cancel_signed,
+    locate_basket,
     log_stripe_event,
     process_cybersource_payment_response,
     process_stripe_checkout_async_payment_failed,
@@ -182,7 +184,7 @@ from flexiblepricing.factories import (
     approve_flexible_price,
 )
 from location import api as location_api
-from location.constants import GEOLOCATION_TYPE_GEOIP
+from location.constants import GEOLOCATION_TYPE_GEOIP, GEOLOCATION_TYPE_NONE
 from main.constants import (
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
