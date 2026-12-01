@@ -235,7 +235,9 @@ def user(db):
 
 @pytest.fixture(autouse=True)
 def mock_create_run_enrollments(mocker):
-    return mocker.patch("courses.api.create_run_enrollments", autospec=True)
+    return mocker.patch(
+        "courses.api.create_run_enrollments", autospec=True, return_value=([], True)
+    )
 
 
 @pytest.fixture
