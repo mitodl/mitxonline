@@ -55,7 +55,7 @@ from b2b.exceptions import (
     ContractVariantError,
     IdentityProviderPulumiManagedError,
     InvalidLifecycleTransitionError,
-    OrganizationKeyInUseError,
+    OrganizationKeyPrefixInUseError,
     OrganizationNameCollisionError,
     OrganizationNotProvisionedError,
     OrphanedKeycloakOrganizationError,
@@ -148,7 +148,7 @@ class ProvisioningExceptionMixin:
             exc,
             AliasCollisionError
             | IdentityProviderPulumiManagedError
-            | OrganizationKeyInUseError
+            | OrganizationKeyPrefixInUseError
             | OrganizationNameCollisionError
             | OrganizationNotProvisionedError,
         ):

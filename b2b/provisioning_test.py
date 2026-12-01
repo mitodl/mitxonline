@@ -36,7 +36,7 @@ from b2b.exceptions import (
     IdentityProviderNotAdoptableError,
     IdentityProviderPulumiManagedError,
     InvalidLifecycleTransitionError,
-    OrganizationKeyInUseError,
+    OrganizationKeyPrefixInUseError,
     OrganizationNameCollisionError,
     OrganizationNotProvisionedError,
     OrphanedKeycloakOrganizationError,
@@ -1492,7 +1492,7 @@ def test_update_organization_refuses_a_prefix_change_after_a_contract_run(
     _add_contract_run(organization, is_source_run=is_source_run)
     connection.organizations.get.return_value = _keycloak_org_for(organization)
 
-    with pytest.raises(OrganizationKeyInUseError):
+    with pytest.raises(OrganizationKeyPrefixInUseError):
         update_organization(
             organization,
             connection=connection,

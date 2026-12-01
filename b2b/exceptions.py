@@ -89,7 +89,7 @@ class OrganizationNotProvisionedError(Exception):
     """
 
 
-class OrganizationKeyInUseError(Exception):
+class OrganizationKeyPrefixInUseError(Exception):
     """
     Raised when an organization's courseware ID prefix changes after use.
 

@@ -60,7 +60,7 @@ from b2b.exceptions import (
     IdentityProviderNotAdoptableError,
     IdentityProviderPulumiManagedError,
     InvalidLifecycleTransitionError,
-    OrganizationKeyInUseError,
+    OrganizationKeyPrefixInUseError,
     OrganizationNameCollisionError,
     OrganizationNotProvisionedError,
     OrphanedKeycloakOrganizationError,
@@ -715,7 +715,7 @@ def update_organization(  # noqa: PLR0913
     - OrganizationPage: the updated organization
     Raises:
     - OrganizationNotProvisionedError: the organization has no Keycloak record
-    - OrganizationKeyInUseError: org_key_prefix changes after a contract run
+    - OrganizationKeyPrefixInUseError: org_key_prefix changes after a contract run
     """
 
     connection = connection or KeycloakConnection()
@@ -754,7 +754,7 @@ def update_organization(  # noqa: PLR0913
                     "change: course runs have already been created for its "
                     "contracts, and their IDs carry the current prefix."
                 )
-                raise OrganizationKeyInUseError(msg)
+                raise OrganizationKeyPrefixInUseError(msg)
             organization.org_key_prefix = org_key_prefix
 
         if name is not None:
