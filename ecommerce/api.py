@@ -392,9 +392,12 @@ def generate_checkout_payload(  # noqa: PLR0913
         }
 
     # A free order (fulfilled above) opens no payment page, so it leaves the
-    # learner's open ones alone.
-    if supersede_error := supersede_open_stripe_checkouts(
-        order, since=checkout_started_on
+    # learner's open ones alone. So does a checkout through another gateway,
+    # which shouldn't depend on Stripe.
+    if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE and (
+        supersede_error := supersede_open_stripe_checkouts(
+            order, since=checkout_started_on
+        )
     ):
         order.get_object_flow().cancel()
         return supersede_error

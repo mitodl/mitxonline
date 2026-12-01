@@ -4473,3 +4473,18 @@ def test_generate_checkout_payload_free_skips_supersede(mocker, user):
     assert payload["no_checkout"] is True
     mock_supersede.assert_not_called()
     mock_start_payment.assert_not_called()
+
+
+def test_generate_checkout_payload_cybersource_skips_supersede(mocker, user, products):
+    """A CyberSource checkout doesn't touch the learner's Stripe checkouts."""
+
+    create_basket(user, products)
+    mock_supersede = mocker.patch("ecommerce.api.supersede_open_stripe_checkouts")
+    mock_start_payment = mocker.patch("ecommerce.api.PaymentGateway.start_payment")
+
+    payload = generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_CYBERSOURCE
+    )
+
+    assert payload == mock_start_payment.return_value
+    mock_supersede.assert_not_called()
