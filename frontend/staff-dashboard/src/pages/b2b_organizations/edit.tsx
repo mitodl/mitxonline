@@ -3,7 +3,7 @@ import { useGo } from "@refinedev/core";
 import { Typography } from "antd";
 
 import { OrganizationForm } from "components/b2b/organization_form";
-import { B2B_ORGANIZATIONS } from "components/b2b/constants";
+import { B2B_ORGANIZATIONS, apiErrorNotification } from "components/b2b/constants";
 import { IProvisionedOrganization } from "interfaces";
 
 type EditableField = "name" | "description" | "redirect_url" | "domains" | "org_key_prefix";
@@ -29,6 +29,9 @@ export const OrganizationEdit = () => {
     const { formProps, saveButtonProps, query, id } = useForm<IProvisionedOrganization>({
         redirect: false,
         onMutationSuccess: showOrganization,
+        // Shows the API's reason, e.g. the 409 for a prefix that has locked
+        // since the form was opened.
+        errorNotification: apiErrorNotification("Could not update the organization"),
     });
     const organization = query?.data?.data;
 
