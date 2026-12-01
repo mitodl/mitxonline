@@ -72,14 +72,15 @@ def describe_clone_error(exc: Exception) -> str:
 
     edx-api-client puts the whole response body in a CourseRunAPIError's
     message, and a Studio 500 answers with its HTML error page, which the staff
-    dashboard would show as the run's error. A short JSON body (e.g. a 400
-    saying why edX refused the request) is kept; the worker log keeps any body.
+    dashboard would show as the run's error. Any other body (e.g. a 400 saying
+    why edX refused the request) is kept, cut to CLONE_ERROR_BODY_MAX_LENGTH
+    characters; the worker log keeps the whole body.
 
     Args:
     - exc (Exception): what the attempt raised
     Returns:
     - str: the exception type and, for an HTTP failure, the status, the call
-      and a short JSON body if there is one
+      and the start of any body that isn't HTML
     """
 
     response = getattr(exc, "response", None)
@@ -95,11 +96,11 @@ def describe_clone_error(exc: Exception) -> str:
     if response.request is not None:
         path = urlparse(response.request.url).path
         summary += f" for {response.request.method} {path}"
-    if (
-        "json" in response.headers.get("Content-Type", "")
-        and len(response.text) <= CLONE_ERROR_BODY_MAX_LENGTH
-    ):
-        summary += f": {response.text}"
+    body = response.text.strip()
+    if body and "html" not in response.headers.get("Content-Type", ""):
+        if len(body) > CLONE_ERROR_BODY_MAX_LENGTH:
+            body = f"{body[:CLONE_ERROR_BODY_MAX_LENGTH]}…"
+        summary += f": {body}"
     return summary
 
 

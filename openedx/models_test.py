@@ -13,6 +13,8 @@ from openedx.models import (
 )
 
 STUDIO_ERROR_PAGE = "<!doctype html><title>Studio Server Error | Studio</title>"
+EXISTS_JSON = '{"destination_course_id": ["Course run already exists."]}'
+LONG_JSON = f'{{"detail": "{"x" * CLONE_ERROR_BODY_MAX_LENGTH}"}}'
 
 
 class _ErrorWithAnotherResponse(Exception):  # noqa: N818
@@ -25,7 +27,8 @@ def _response(
     response = Response()
     response.status_code = status_code
     response.reason = reason
-    response.headers["Content-Type"] = content_type
+    if content_type:
+        response.headers["Content-Type"] = content_type
     response._content = body.encode()  # noqa: SLF001
     if url:
         response.request = Request("POST", url).prepare()
@@ -83,20 +86,40 @@ def test_mark_error_stores_the_summary_not_the_error_page():
 
 
 @pytest.mark.parametrize(
-    ("body", "kept"),
+    ("body", "content_type", "shown"),
     [
-        ('{"destination_course_id": ["Course run already exists."]}', True),
-        (f'{{"detail": "{"x" * CLONE_ERROR_BODY_MAX_LENGTH}"}}', False),
+        (EXISTS_JSON, "application/json", EXISTS_JSON),
+        ("Course run already exists.", "text/plain", "Course run already exists."),
+        ("Course run already exists.", None, "Course run already exists."),
+        (
+            LONG_JSON,
+            "application/json",
+            f"{LONG_JSON[:CLONE_ERROR_BODY_MAX_LENGTH]}…",
+        ),
     ],
 )
-def test_describe_clone_error_keeps_a_short_json_body(body, kept):
-    """EdX's reason for refusing a request is kept when it is short JSON."""
+def test_describe_clone_error_keeps_a_body_that_is_not_html(body, content_type, shown):
+    """EdX's reason for refusing a request is kept, cut to a readable length."""
     exc = _clone_api_error(
-        _response(400, "Bad Request", body=body, content_type="application/json")
+        _response(400, "Bad Request", body=body, content_type=content_type)
     )
 
-    expected = "CourseRunAPIError: edX returned HTTP 400 Bad Request"
-    assert describe_clone_error(exc) == (f"{expected}: {body}" if kept else expected)
+    assert (
+        describe_clone_error(exc)
+        == f"CourseRunAPIError: edX returned HTTP 400 Bad Request: {shown}"
+    )
+
+
+def test_describe_clone_error_without_a_body():
+    """A response with an empty body ends at the status."""
+    exc = _clone_api_error(
+        _response(400, "Bad Request", body="", content_type="application/json")
+    )
+
+    assert (
+        describe_clone_error(exc)
+        == "CourseRunAPIError: edX returned HTTP 400 Bad Request"
+    )
 
 
 def test_describe_clone_error_http_error_without_request():
