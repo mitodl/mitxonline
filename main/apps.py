@@ -40,4 +40,12 @@ def configure_template_logging():
 
     configure_structlog()
     template_logger = logging.getLogger("django.template")
-    template_logger.setLevel(settings.DJANGO_TEMPLATE_LOG_LEVEL)
+    level = logging.getLevelName(settings.DJANGO_TEMPLATE_LOG_LEVEL)
+    if not isinstance(level, int):
+        # A bad value for a log-noise setting shouldn't stop the app booting
+        logging.getLogger(__name__).warning(
+            "Invalid DJANGO_TEMPLATE_LOG_LEVEL %r, using INFO",
+            settings.DJANGO_TEMPLATE_LOG_LEVEL,
+        )
+        level = logging.INFO
+    template_logger.setLevel(level)

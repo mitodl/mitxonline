@@ -28,3 +28,23 @@ def test_configure_template_logging(settings, template_logger, level):
     configure_template_logging()
 
     assert template_logger.getEffectiveLevel() == logging.getLevelName(level)
+
+
+@pytest.mark.parametrize("value", ["", "bogus", "10"])
+def test_configure_template_logging_invalid_level(settings, template_logger, value):
+    """An invalid DJANGO_TEMPLATE_LOG_LEVEL falls back to INFO instead of raising"""
+    settings.DJANGO_TEMPLATE_LOG_LEVEL = value
+
+    configure_template_logging()
+
+    assert template_logger.getEffectiveLevel() == logging.INFO
+
+
+def test_template_logging_survives_app_startup(settings):
+    """
+    The level set in RootConfig.ready() is still in place after every app's
+    ready() has run, including mitol-django-observability's dictConfig call.
+    """
+    assert logging.getLogger("django.template").level == logging.getLevelName(
+        settings.DJANGO_TEMPLATE_LOG_LEVEL
+    )
