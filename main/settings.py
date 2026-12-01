@@ -1796,6 +1796,12 @@ LOCATION_FORCE_COUNTRY = get_string(
     description="Force the system to resolve a user's location to this country code.",
 )
 
+ECOMMERCE_BASKET_LOCATION_MAX_AGE_HOURS = get_int(
+    name="ECOMMERCE_BASKET_LOCATION_MAX_AGE_HOURS",
+    default=24,
+    description="Hours after which checkout re-determines the location recorded on a basket.",
+)
+
 LOCATION_FORCE_PROFILE_COUNTRY = get_bool(
     name="LOCATION_FORCE_PROFILE_COUNTRY",
     default=False,

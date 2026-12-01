@@ -47,6 +47,7 @@ from ecommerce.constants import (
     DiscountApplication,
 )
 from ecommerce.discounts import DiscountType
+from ecommerce.exceptions import ProductBlockedError
 from ecommerce.factories import (
     BasketFactory,
     BasketItemFactory,
@@ -896,6 +897,27 @@ def test_create_basket_with_products_rejects_malformed_body(user_client, payload
     )
 
     assert response.status_code == 400
+
+
+@override_settings(ENABLE_MULTIPLE_CART_ITEMS=False)
+def test_create_basket_with_products_refused_keeps_basket(mocker, user, user_client):
+    """If a hook refuses a product, the basket keeps the items it had."""
+
+    existing = BasketItemFactory.create(basket=BasketFactory.create(user=user))
+    mocker.patch(
+        "ecommerce.api.run_basket_pre_update_hooks", side_effect=ProductBlockedError
+    )
+    product = ProductFactory.create()
+
+    response = user_client.post(
+        reverse("v0:baskets_api-create_with_products"),
+        data={"product_ids": [{"product_id": product.id, "quantity": 1}]},
+        content_type="application/json",
+    )
+
+    assert response.status_code == 451
+    assert response.json()["product"] == product.id
+    assert list(BasketItem.objects.filter(basket__user=user)) == [existing]
 
 
 @pytest.mark.parametrize("discount_code", ["", None], ids=["blank", "null"])

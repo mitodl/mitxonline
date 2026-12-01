@@ -2434,4 +2434,7 @@ def test_merge_duplicate_basket_items_migration(caplog):
     agreeing.refresh_from_db()
     assert agreeing.quantity == 3
     assert agreeing.b2b_contract == contract
-    assert f"Removing product {conflicting.product.id}" in caplog.text
+    assert (
+        f"Removing product {conflicting.product.id} from basket "
+        f"{agreeing.basket.id} (user {agreeing.basket.user_id})"
+    ) in caplog.text

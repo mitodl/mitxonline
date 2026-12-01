@@ -56,16 +56,19 @@ def merge_duplicate_basket_items(apps, schema_editor):
         items = list(
             BasketItem.objects.filter(
                 basket_id=duplicate["basket_id"], product_id=duplicate["product_id"]
-            ).order_by("id")
+            )
+            .select_related("basket")
+            .order_by("id")
         )
         keep, quantity, delete_ids = plan_merge(items)
 
         if keep is None:
             log.warning(
-                "Removing product %s from basket %s: its %s rows name "
-                "different contracts",
+                "Removing product %s from basket %s (user %s): its %s rows "
+                "name different contracts",
                 duplicate["product_id"],
                 duplicate["basket_id"],
+                items[0].basket.user_id,
                 len(items),
             )
         else:
