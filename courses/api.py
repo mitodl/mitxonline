@@ -807,7 +807,9 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
     is always generated as f"{program.readable_id}-{uuid}" (see
     create_verified_program_discount), so a fulfilled $0 order is only
     treated as program-linked when one of its redeemed discount codes
-    starts with the program's readable_id.
+    starts with the program's readable_id. Those program-linked $0 orders
+    are canceled for the runs that are downgraded or unenrolled, so the
+    learner can buy the run on its own afterwards.
 
     Args:
         user (User): The user whose program enrollment is being downgraded
@@ -881,7 +883,7 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
             paid_program.program.courses_qset_recursive.values_list("id", flat=True)
         )
 
-    audit_runs = []
+    released_run_enrollments = []
     for run_enrollment in verified_run_enrollments:
         run = run_enrollment.run
         if run.course_id in covered_course_ids:
@@ -896,15 +898,11 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
             .exists()
         ):
             continue
-        if run.has_free_audit:
-            audit_runs.append(run)
-        else:
-            # No audit track to fall back to, so the learner is unenrolled.
-            deactivate_run_enrollment(
-                run_enrollment,
-                ENROLL_CHANGE_STATUS_REFUNDED,
-                keep_failed_enrollments=True,
-            )
+        released_run_enrollments.append(run_enrollment)
+
+    audit_runs = _release_program_run_enrollments(
+        user, released_run_enrollments, program_prefix_filter
+    )
 
     if not audit_runs:
         return downgraded_program_enrollment, []
@@ -919,6 +917,70 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
     )
 
     return downgraded_program_enrollment, downgraded_run_enrollments
+
+
+def _release_program_run_enrollments(user, run_enrollments, program_prefix_filter):
+    """
+    Take away the verified access a refunded program gave these enrollments.
+
+    Cancels the zero-value orders that verified the user in these runs because
+    of the program purchase and deletes their PaidCourseRun rows. Left
+    fulfilled, those rows make checkout think the learner already bought the
+    run (Basket.has_user_purchased_same_courserun), so a learner whose program
+    was refunded couldn't buy one of its runs on its own.
+
+    Runs with no audit track are then unenrolled; the rest are returned for
+    the caller to downgrade.
+
+    Args:
+        user (User): the learner
+        run_enrollments (list of CourseRunEnrollment): the verified
+            enrollments the refund takes away
+        program_prefix_filter (Q): matches PaidCourseRun rows whose order
+            redeemed a discount from the refunded program's tree
+
+    Returns:
+        list of CourseRun: the runs that have an audit track to downgrade to
+    """
+    if not run_enrollments:
+        return []
+
+    runs = [enrollment.run for enrollment in run_enrollments]
+    program_paid_runs = PaidCourseRun.objects.filter(
+        program_prefix_filter,
+        user=user,
+        course_run__in=runs,
+        order__state=OrderStatus.FULFILLED,
+        order__total_price_paid=0,
+    )
+    # Evaluated now: once the orders are canceled they no longer match.
+    orders = list(
+        Order.objects.filter(
+            id__in=program_paid_runs.values_list("order_id", flat=True)
+        )
+    )
+
+    with transaction.atomic():
+        for order in orders:
+            order.get_object_flow().cancel()
+        PaidCourseRun.objects.filter(
+            user=user, course_run__in=runs, order__in=orders
+        ).delete()
+
+    # After the cancel: deactivate_run_enrollment deletes the PaidCourseRun
+    # rows used above to find the orders.
+    audit_runs = []
+    for enrollment in run_enrollments:
+        if enrollment.run.has_free_audit:
+            audit_runs.append(enrollment.run)
+        else:
+            # No audit track to fall back to, so the learner is unenrolled.
+            deactivate_run_enrollment(
+                enrollment,
+                ENROLL_CHANGE_STATUS_REFUNDED,
+                keep_failed_enrollments=True,
+            )
+    return audit_runs
 
 
 def _downgrade_or_deactivate_program_enrollment(user, program):
