@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [2026.11.30.1] - 2026-11-30
+
+### Changes
+
+- **Update dependency mitol-django-mail to v2026.10.30** (#4360) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency faker to >=40.63.0,<=40.63.0** (#4324) by 29139614+renovate[bot]@users.noreply.github.com
+- **Report export compliance declines as CS_700 instead of a country block** (#4315) by ahtisham300@gmail.com
+- **fix: let a manual export compliance approval cover every enrollment** (#4326) by 88967643+Anas12091101@users.noreply.github.com
+- **Update dependency astral-sh/uv to v0.13.9** (#4322) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency prek to v0.5.11** (#4323) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency mitol-django-hubspot-api to v2026.10.30** (#4325) by 29139614+renovate[bot]@users.noreply.github.com
+- **fix: create missing LegalAddress/UserProfile in registration details** (#4316) by asad.ali@arbisoft.com
+- **Show why manage_program_certificates didn't create a certificate** (#4305) by annagav@users.noreply.github.com
+- **Sign before replacing a credential in backfill --force** (#4317) by ahiguera@mit.edu
+
 ## [2026.11.24.1] - 2026-11-24
 
 ### Changes

@@ -919,9 +919,11 @@ class CheckoutResultSuccessView(View):
     Landing page for a user returning from a successful Stripe checkout.
 
     Stripe sends the actual result of the transaction to the webhook
-    asynchronously, so landing here doesn't mean the payment went through.
-    This only redirects the user to their dashboard with a message saying the
-    payment is being processed; it doesn't touch the order.
+    asynchronously, so landing here doesn't mean the order is fulfilled yet.
+    This redirects the user to the Learn dashboard with the order's current
+    state (or to the dashboard with a "payment is being processed" message if
+    they aren't logged in or have no order with this reference); it doesn't
+    touch the order.
     """
 
     def get(self, request, reference_number):
@@ -936,8 +938,22 @@ class CheckoutResultSuccessView(View):
         )
 
         if order:
+            # The state logged here is the order_status sent to Learn, so this
+            # line shows whether the webhook fulfilled the order before the
+            # learner returned from Stripe.
+            log.info(
+                "CheckoutResultSuccessView: order=%s order_state=%s user=%s",
+                order.reference_number,
+                order.state,
+                request.user.id,
+            )
             return _learn_dashboard_redirect(order, order_status=order.state)
 
+        log.info(
+            "CheckoutResultSuccessView: no matching order: order=%s user=%s",
+            reference_number,
+            request.user.id,
+        )
         return redirect_with_user_message(
             reverse("user-dashboard"),
             {"type": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING},
@@ -952,9 +968,14 @@ class CheckoutResultCancelView(LoginRequiredMixin, View):
     webhook to resolve when Stripe expires the checkout session.
     """
 
-    def get(self, request, reference_number):  # noqa: ARG002
+    def get(self, request, reference_number):
         """Redirect the user to the cart with the payment cancelled message."""
 
+        log.info(
+            "CheckoutResultCancelView: order=%s user=%s",
+            reference_number,
+            request.user.id,
+        )
         return redirect_with_user_message(
             reverse("cart"), {"type": USER_MSG_TYPE_PAYMENT_CANCELLED}
         )

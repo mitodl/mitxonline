@@ -1,4 +1,5 @@
 import time
+import uuid
 
 from django.core.management import BaseCommand, CommandError
 
@@ -51,7 +52,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "-u",
             "--uuid",
-            type=str,
+            type=uuid.UUID,
             default=None,
             help="UUID for a certificate to generate a verifiable credential for",
         )

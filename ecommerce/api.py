@@ -1154,7 +1154,7 @@ def downgrade_learner_from_order(order_id):
     # them back into the course as an audit learner. (See ticket #3696.)
     active_runs = [
         run
-        for run in order.purchased_runs
+        for run in order.enrolled_paid_runs
         if CourseRunEnrollment.objects.filter(user=order.purchaser, run=run).exists()
     ]
 
@@ -1198,7 +1198,7 @@ def unenroll_learner_from_order(order_id):
     """
     order = Order.objects.get(pk=order_id)
 
-    for run in order.purchased_runs:
+    for run in order.enrolled_paid_runs:
         for enrollment in run.enrollments.filter(user=order.purchaser).all():
             try:
                 if (
