@@ -58,16 +58,19 @@ def handle_create_course_run_certificate(
 
     if instance.is_revoked:
         user = instance.user
+        # No live filter: an issued certificate stays reachable if its program
+        # goes offline, so it must still be revocable.
         programs = list(
             Program.objects.filter(
-                all_requirements__course=instance.course_run.course, live=True
+                all_requirements__course=instance.course_run.course
             ).distinct()
         )
         if programs:
             transaction.on_commit(
                 lambda: revoke_program_certificates_if_requirements_unmet(
                     user, programs
-                )
+                ),
+                robust=True,
             )
 
     transaction.on_commit(
@@ -100,14 +103,15 @@ def handle_create_program_certificate(
         user = instance.user
         programs = list(
             Program.objects.filter(
-                all_requirements__required_program=instance.program, live=True
+                all_requirements__required_program=instance.program
             ).distinct()
         )
         if programs:
             transaction.on_commit(
                 lambda: revoke_program_certificates_if_requirements_unmet(
                     user, programs
-                )
+                ),
+                robust=True,
             )
 
 
