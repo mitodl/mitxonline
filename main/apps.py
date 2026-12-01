@@ -39,13 +39,22 @@ def configure_template_logging():
     from mitol.observability.logging import configure_structlog  # noqa: PLC0415
 
     configure_structlog()
-    template_logger = logging.getLogger("django.template")
-    level = logging.getLevelName(settings.DJANGO_TEMPLATE_LOG_LEVEL)
+    logging.getLogger("django.template").setLevel(
+        resolve_template_log_level(settings.DJANGO_TEMPLATE_LOG_LEVEL)
+    )
+
+
+def resolve_template_log_level(value):
+    """
+    Return the numeric log level for a DJANGO_TEMPLATE_LOG_LEVEL value.
+
+    An empty or unknown value logs a warning and returns INFO, since a bad value
+    for a log-noise setting shouldn't stop the app from starting.
+    """
+    level = logging.getLevelName(value)
     if not isinstance(level, int):
-        # A bad value for a log-noise setting shouldn't stop the app booting
         logging.getLogger(__name__).warning(
-            "Invalid DJANGO_TEMPLATE_LOG_LEVEL %r, using INFO",
-            settings.DJANGO_TEMPLATE_LOG_LEVEL,
+            "Invalid DJANGO_TEMPLATE_LOG_LEVEL %r, using INFO", value
         )
         level = logging.INFO
-    template_logger.setLevel(level)
+    return level

@@ -4,7 +4,7 @@ import logging
 
 import pytest
 
-from main.apps import configure_template_logging
+from main.apps import configure_template_logging, resolve_template_log_level
 
 
 @pytest.fixture
@@ -45,6 +45,6 @@ def test_template_logging_survives_app_startup(settings):
     The level set in RootConfig.ready() is still in place after every app's
     ready() has run, including mitol-django-observability's dictConfig call.
     """
-    assert logging.getLogger("django.template").level == logging.getLevelName(
+    assert logging.getLogger("django.template").level == resolve_template_log_level(
         settings.DJANGO_TEMPLATE_LOG_LEVEL
     )
