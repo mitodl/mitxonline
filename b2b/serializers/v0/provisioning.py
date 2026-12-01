@@ -135,7 +135,6 @@ class ProvisionedOrganizationSerializer(serializers.ModelSerializer):
     )
     domains = serializers.SerializerMethodField()
     redirect_url = serializers.SerializerMethodField()
-    contract_runs_exist = serializers.SerializerMethodField()
 
     def get_domains(self, instance) -> list[str] | None:
         """Return the organization's Keycloak domains, if they were fetched."""
@@ -150,12 +149,6 @@ class ProvisionedOrganizationSerializer(serializers.ModelSerializer):
 
         keycloak_org = getattr(instance, "keycloak_organization", None)
         return keycloak_org.redirect_url if keycloak_org else None
-
-    def get_contract_runs_exist(self, instance) -> bool:
-        """Whether the organization has a contract run, which locks org_key_prefix."""
-
-        # Annotated by OrganizationProvisioningViewSet's queryset.
-        return instance.annotated_contract_runs_exist
 
     class Meta:
         model = OrganizationPage
@@ -172,8 +165,27 @@ class ProvisionedOrganizationSerializer(serializers.ModelSerializer):
             "redirect_url",
             "onboarding",
             "identity_providers",
-            "contract_runs_exist",
         ]
+        read_only_fields = fields
+
+
+class ProvisionedOrganizationDetailSerializer(ProvisionedOrganizationSerializer):
+    """
+    One organization, with whether its courseware ID prefix is locked.
+
+    contract_runs_exist costs two queries, so the list leaves it out.
+    """
+
+    contract_runs_exist = serializers.BooleanField(
+        read_only=True,
+        help_text=(
+            "Whether course runs have been added to the organization's "
+            "contracts, which locks org_key_prefix."
+        ),
+    )
+
+    class Meta(ProvisionedOrganizationSerializer.Meta):
+        fields = [*ProvisionedOrganizationSerializer.Meta.fields, "contract_runs_exist"]
         read_only_fields = fields
 
 

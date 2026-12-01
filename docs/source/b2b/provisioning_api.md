@@ -146,8 +146,10 @@ the organization's contracts, and afterwards too if its ID starts with
 `course-v1:{org_key_prefix}{org_key}+`, so removing every run from a contract
 doesn't unlock a prefix that is already in use. A run built with some other
 prefix (e.g. by `b2b_courseware --prefix`) only counts while it is linked, so
-once it is unlinked the prefix can change again. Every organization in a
-response has `contract_runs_exist`, which says whether the prefix is locked.
+once it is unlinked the prefix can change again. A response about one
+organization (retrieve, create, `PATCH` and the logo routes) has
+`contract_runs_exist`, which says whether the prefix is locked. The list leaves
+it out, since it would mean searching the course runs for every organization.
 
 Domains are written to Keycloak as verified, with no verification step. That's
 acceptable while MIT staff are the ones asserting domains. It won't be once C2

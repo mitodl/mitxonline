@@ -19,7 +19,7 @@ import logging
 import django_filters
 from authlib.integrations.base_client.errors import OAuthError
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Prefetch, Q
+from django.db.models import Prefetch, Q
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
@@ -106,6 +106,7 @@ from b2b.serializers.v0.provisioning import (
     OrganizationProvisioningAuditSerializer,
     ParseMetadataSerializer,
     ProvisionedContractSerializer,
+    ProvisionedOrganizationDetailSerializer,
     ProvisionedOrganizationSerializer,
     RemoveContractCoursewareSerializer,
     RemovedContractRunSerializer,
@@ -207,23 +208,18 @@ class OrganizationProvisioningViewSet(
     queryset = (
         OrganizationPage.objects.select_related("onboarding")
         .prefetch_related("identity_providers")
-        .annotate(
-            annotated_contract_runs_exist=Exists(
-                OrganizationPage.contract_runs(
-                    OuterRef("pk"), OuterRef("org_key_prefix"), OuterRef("org_key")
-                )
-            )
-        )
         .order_by("name")
     )
     pagination_class = RefinePagination
     filter_backends = [django_filters.rest_framework.DjangoFilterBackend]
     filterset_class = ProvisionedOrganizationFilterSet
 
-    def _reloaded(self, organization):
-        """Read an organization a provisioning call returned back through the queryset."""
+    def get_serializer_class(self):
+        """Use the detail serializer for every response about one organization."""
 
-        return self.get_queryset().get(pk=organization.pk)
+        if self.action == "list":
+            return ProvisionedOrganizationSerializer
+        return ProvisionedOrganizationDetailSerializer
 
     def _with_keycloak(self, organization, connection=None):
         """
@@ -259,7 +255,7 @@ class OrganizationProvisioningViewSet(
     @extend_schema(
         request=CreateOrganizationSerializer,
         responses={
-            201: ProvisionedOrganizationSerializer,
+            201: ProvisionedOrganizationDetailSerializer,
             409: DetailSerializer,
             502: DetailSerializer,
         },
@@ -284,14 +280,15 @@ class OrganizationProvisioningViewSet(
         )
 
         return Response(
-            self.get_serializer(
-                self._with_keycloak(self._reloaded(organization), connection)
-            ).data,
+            self.get_serializer(self._with_keycloak(organization, connection)).data,
             status=status.HTTP_201_CREATED,
         )
 
     @extend_schema(
-        responses={200: ProvisionedOrganizationSerializer, 502: DetailSerializer}
+        responses={
+            200: ProvisionedOrganizationDetailSerializer,
+            502: DetailSerializer,
+        }
     )
     def retrieve(self, request, org_key=None):  # noqa: ARG002
         """Return an organization, including what Keycloak currently holds."""
@@ -303,7 +300,7 @@ class OrganizationProvisioningViewSet(
     @extend_schema(
         request=UpdateOrganizationSerializer,
         responses={
-            200: ProvisionedOrganizationSerializer,
+            200: ProvisionedOrganizationDetailSerializer,
             400: DetailSerializer,
             409: DetailSerializer,
             502: DetailSerializer,
@@ -326,14 +323,12 @@ class OrganizationProvisioningViewSet(
         )
 
         return Response(
-            self.get_serializer(
-                self._with_keycloak(self._reloaded(organization), connection)
-            ).data
+            self.get_serializer(self._with_keycloak(organization, connection)).data
         )
 
     @extend_schema(
         request={"multipart/form-data": OrganizationLogoSerializer},
-        responses={200: ProvisionedOrganizationSerializer},
+        responses={200: ProvisionedOrganizationDetailSerializer},
     )
     @action(detail=True, methods=["put"], parser_classes=[MultiPartParser])
     def logo(self, request, org_key=None):  # noqa: ARG002
@@ -356,9 +351,11 @@ class OrganizationProvisioningViewSet(
             actor=request.user,
         )
 
-        return Response(self.get_serializer(self._reloaded(organization)).data)
+        return Response(self.get_serializer(organization).data)
 
-    @extend_schema(request=None, responses={200: ProvisionedOrganizationSerializer})
+    @extend_schema(
+        request=None, responses={200: ProvisionedOrganizationDetailSerializer}
+    )
     @logo.mapping.delete
     def delete_logo(self, request, org_key=None):  # noqa: ARG002
         """Remove the organization's logo."""
@@ -367,7 +364,7 @@ class OrganizationProvisioningViewSet(
             self.get_object(), None, actor=request.user
         )
 
-        return Response(self.get_serializer(self._reloaded(organization)).data)
+        return Response(self.get_serializer(organization).data)
 
     @extend_schema(
         request=SetOnboardingStateSerializer,
