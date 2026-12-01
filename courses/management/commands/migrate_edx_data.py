@@ -3,7 +3,6 @@ import ssl
 from datetime import UTC
 
 import pymysql
-import trino.dbapi
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.management.base import BaseCommand, CommandError
@@ -12,7 +11,6 @@ from django.db.models import Q
 from django.db.models.functions import Lower
 from mitol.common.utils.datetime import now_in_utc
 from reversion.models import Version
-from trino.auth import BasicAuthentication
 
 from cms.api import create_default_courseware_page
 from cms.models import CertificatePage, SignatoryPage
@@ -39,41 +37,28 @@ from users.models import GENDER_CHOICES, LegalAddress, User, UserProfile
 # after it started (default 300), and the results below are streamed while each
 # batch is written to the database, so a large type would outlive the default.
 STARROCKS_QUERY_TIMEOUT_SECONDS = 24 * 60 * 60
-WAREHOUSE_TRINO = "trino"
-WAREHOUSE_STARROCKS = "starrocks"
-WAREHOUSE_REQUIRED_SETTINGS = {
-    WAREHOUSE_TRINO: ("TRINO_HOST", "TRINO_USER", "TRINO_CATALOG"),
-    WAREHOUSE_STARROCKS: ("STARROCKS_HOST", "STARROCKS_USER"),
-}
+STARROCKS_REQUIRED_SETTINGS = ("STARROCKS_HOST", "STARROCKS_USER")
 
 MIGRATION_SCHEMA = "ol_warehouse_production_migration"
 # The data platform builds these tables in the production lake only. StarRocks
-# exposes it under this catalog; Trino's catalog name comes from TRINO_CATALOG.
+# exposes it under this catalog.
 STARROCKS_CATALOG = "ol_data_lake_production"
 
 
-def _uses_trino():
-    return settings.EDX_MIGRATION_WAREHOUSE == WAREHOUSE_TRINO
-
-
 def _warehouse_table(table_name):
-    catalog = settings.TRINO_CATALOG if _uses_trino() else STARROCKS_CATALOG
-    return f"{catalog}.{MIGRATION_SCHEMA}.{table_name}"
+    return f"{STARROCKS_CATALOG}.{MIGRATION_SCHEMA}.{table_name}"
 
 
 def _warehouse_placeholders(count):
-    """Query placeholders in the warehouse driver's paramstyle"""
-    placeholder = "?" if _uses_trino() else "%s"
-    return ", ".join([placeholder] * count)
+    """Query placeholders in pymysql's paramstyle"""
+    return ", ".join(["%s"] * count)
 
 
 def _warehouse_list(value):
-    """Read an array column. Trino sends a list, StarRocks sends JSON text."""
+    """Read an array column, which StarRocks sends as JSON text."""
     if value is None:
         return []
-    if isinstance(value, str | bytes):
-        return json.loads(value)
-    return list(value)
+    return json.loads(value)
 
 
 def _warehouse_datetime(value):
@@ -83,17 +68,6 @@ def _warehouse_datetime(value):
     if value is None or value.tzinfo is not None:
         return value
     return value.replace(tzinfo=UTC)
-
-
-def _connect_to_trino():
-    return trino.dbapi.connect(
-        host=settings.TRINO_HOST,
-        port=settings.TRINO_PORT,
-        user=settings.TRINO_USER,
-        auth=BasicAuthentication(settings.TRINO_USER, settings.TRINO_PASSWORD),
-        catalog=settings.TRINO_CATALOG,
-        schema=MIGRATION_SCHEMA,
-    )
 
 
 def _connect_to_starrocks():
@@ -106,8 +80,8 @@ def _connect_to_starrocks():
         # pymysql skips the hostname check when ssl_ca is unset, even
         # with ssl_verify_identity=True, so a context is passed instead.
         ssl=ssl.create_default_context(),
-        # Stream rows as fetchmany asks for them, as the Trino client does;
-        # the default cursor reads the whole result into memory at execute.
+        # Stream rows as fetchmany asks for them; the default cursor reads
+        # the whole result into memory at execute.
         cursorclass=pymysql.cursors.SSCursor,
         # StarRocks renders a timestamp with time zone in the session's
         # time zone, and sends it without one.
@@ -120,40 +94,23 @@ def _connect_to_starrocks():
 
 class Command(BaseCommand):
     help = (
-        "Migrate the edX data via the data platform's warehouse (Trino or StarRocks, "
-        "per EDX_MIGRATION_WAREHOUSE) to the corresponding models in MITx Online "
+        "Migrate the edX data via the data platform's StarRocks warehouse to the "
+        "corresponding models in MITx Online "
         "e.g Course, CourseRun, CoursePage CertificatePage, etc."
     )
 
     def _connect_to_warehouse(self):
-        warehouse = settings.EDX_MIGRATION_WAREHOUSE
-        if warehouse not in WAREHOUSE_REQUIRED_SETTINGS:
-            msg = (
-                f"EDX_MIGRATION_WAREHOUSE must be one of "
-                f"{', '.join(WAREHOUSE_REQUIRED_SETTINGS)}, not {warehouse!r}"
-            )
-            raise CommandError(msg)
         missing = [
-            name
-            for name in WAREHOUSE_REQUIRED_SETTINGS[warehouse]
-            if not getattr(settings, name)
+            name for name in STARROCKS_REQUIRED_SETTINGS if not getattr(settings, name)
         ]
         if missing:
-            msg = f"{', '.join(missing)} must be set to read the edX migration tables from {warehouse}"
+            msg = f"{', '.join(missing)} must be set to read the edX migration tables from StarRocks"
             raise CommandError(msg)
         try:
-            conn = (
-                _connect_to_trino()
-                if warehouse == WAREHOUSE_TRINO
-                else _connect_to_starrocks()
-            )
-            self.stdout.write(
-                self.style.SUCCESS(f"Successfully connected to {warehouse}")
-            )
+            conn = _connect_to_starrocks()
+            self.stdout.write(self.style.SUCCESS("Successfully connected to StarRocks"))
         except Exception as e:
-            self.stdout.write(
-                self.style.ERROR(f"Failed to connect to {warehouse}: {e}")
-            )
+            self.stdout.write(self.style.ERROR(f"Failed to connect to StarRocks: {e}"))
             raise
         else:
             return conn
