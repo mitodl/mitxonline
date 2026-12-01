@@ -1393,7 +1393,7 @@ def test_enroll_pro_unknown_fail(settings, mocker, user):
 
 
 @pytest.mark.parametrize("exception_raised", [Exception("An error happened"), None])
-def test_retry_failed_edx_enrollments(mocker, exception_raised):
+def test_retry_failed_edx_enrollments(mocker, caplog, exception_raised):
     """
     Tests that retry_failed_edx_enrollments loops through enrollments that failed in edX
     and attempts to enroll them again
@@ -1408,9 +1408,22 @@ def test_retry_failed_edx_enrollments(mocker, exception_raised):
         side_effect=[None, exception_raised or None, None],
     )
     patched_log_exception = mocker.patch("openedx.api.log.exception")
-    successful_enrollments = retry_failed_edx_enrollments()
+    with caplog.at_level(logging.INFO):
+        successful_enrollments = retry_failed_edx_enrollments()
 
     assert patched_enroll_in_edx.call_count == len(failed_enrollments)
+    repaired_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Repaired edX enrollment:")
+    ]
+    assert len(repaired_lines) == len(successful_enrollments)
+    for enrollment in successful_enrollments:
+        assert any(
+            f"enrollment_id={enrollment.id} user={enrollment.user.id} "
+            f"run={enrollment.run.courseware_id}" in line
+            for line in repaired_lines
+        )
     assert len(successful_enrollments) == (3 if exception_raised is None else 2)
     assert patched_log_exception.called == bool(exception_raised)
     if exception_raised:

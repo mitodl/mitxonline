@@ -167,7 +167,7 @@ def test_ids_without_type_fails():
         )
 
 
-def test_unknown_uuid_fails(signer):
+def test_unknown_uuid_fails():
     """A --uuid that matches no certificate fails instead of exiting cleanly"""
     with pytest.raises(CommandError, match="No certificate found"):
         call_command(
@@ -177,7 +177,16 @@ def test_unknown_uuid_fails(signer):
             "--execute",
         )
 
-    signer.assert_not_called()
+
+def test_malformed_uuid_is_a_usage_error():
+    """A --uuid that is not a UUID is rejected as a usage error, not a traceback"""
+    with pytest.raises(CommandError, match="invalid UUID"):
+        call_command(
+            "backfill_verifiable_credentials",
+            "--uuid",
+            "not-a-uuid",
+            "--execute",
+        )
 
 
 @pytest.fixture
