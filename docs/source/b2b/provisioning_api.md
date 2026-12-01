@@ -144,7 +144,9 @@ contract run. Once a run has been added to one of its contracts, a `PATCH`
 that changes it gets a 409. A run counts while it is linked to one of
 the organization's contracts, and afterwards too if its ID starts with
 `course-v1:{org_key_prefix}{org_key}+`, so removing every run from a contract
-doesn't unlock a prefix that is already in use. Every organization in a
+doesn't unlock a prefix that is already in use. A run built with some other
+prefix (e.g. by `b2b_courseware --prefix`) only counts while it is linked, so
+once it is unlinked the prefix can change again. Every organization in a
 response has `contract_runs_exist`, which says whether the prefix is locked.
 
 Domains are written to Keycloak as verified, with no verification step. That's
