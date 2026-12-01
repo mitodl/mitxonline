@@ -269,6 +269,28 @@ def test_patch_rejects_an_org_key_change(admin_drf_client):
     assert organization.name != "Renamed"
 
 
+@pytest.mark.parametrize("prefix", ["UAI+", "UA I"])
+def test_patch_rejects_a_prefix_that_breaks_a_course_key(
+    admin_drf_client, mocker, prefix
+):
+    """A corrected prefix gets the same key pattern check as one on create."""
+
+    update = mocker.patch("b2b.views.v0.provisioning.update_organization")
+    organization = OrganizationPageFactory.create(
+        org_key="EXAMPLEU", org_key_prefix="OLD_"
+    )
+
+    response = admin_drf_client.patch(
+        _organization_url(organization.org_key),
+        {"org_key_prefix": prefix},
+        format="json",
+    )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "org_key_prefix" in response.json()["errors"]
+    update.assert_not_called()
+
+
 @pytest.mark.zeal_allow("wagtailcore.Page", "get()")
 def test_patch_corrects_the_prefix_before_any_contract_run(admin_drf_client):
     """org_key_prefix can change while nothing has been built from it."""
