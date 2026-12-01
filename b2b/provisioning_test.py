@@ -1514,6 +1514,7 @@ def test_update_organization_refuses_a_prefix_change_after_a_contract_run(
         ("course-v1:OLD_EXAMPLEU+CS101+1T1C2026", True),
         ("course-v1:OTHER_EXAMPLEU+CS101+1T1C2026", False),
         ("course-v1:OLD_EXAMPLEUX+CS101+1T1C2026", False),
+        ("course-v1:OLDXEXAMPLEU+CS101+1T1C2026", False),
     ],
 )
 def test_contract_runs_exist_counts_an_unlinked_run_built_from_the_prefix(
@@ -1523,7 +1524,8 @@ def test_contract_runs_exist_counts_an_unlinked_run_built_from_the_prefix(
     Removing every run from a contract unlinks them, but their IDs remain.
 
     Only a run whose ID starts with this prefix and key counts, so another
-    prefix or a longer key sharing the same start does not lock it.
+    prefix or a longer key sharing the same start does not lock it. The
+    prefix's "_" is matched literally, not as a LIKE wildcard.
     """
 
     organization = OrganizationPageFactory.create(
