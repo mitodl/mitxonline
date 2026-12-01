@@ -2302,12 +2302,14 @@ def expire_stripe_checkout_session(order) -> bool:
                 raise
 
             # Stripe has no such session (e.g. it was made with other keys),
-            # so there's no page left to pay on.
+            # so there's no page left to pay on, and no webhook will cancel
+            # the order.
             log.warning(
                 "CheckoutSession %s for order %s doesn't exist in Stripe",
                 session_id,
                 order.reference_number,
             )
+            _cancel_order_of_expired_session(order)
             return True
 
         if session["cancel_reason"] == STRIPE_CANCEL_REASON_EXPIRED_UNPAID:

@@ -4036,6 +4036,12 @@ def test_expire_stripe_checkout_session_missing_in_stripe(
     else:
         assert expire_stripe_checkout_session(order) is expected
 
+    # No webhook will come for a session Stripe doesn't have.
+    order.refresh_from_db()
+    assert order.state == (
+        OrderStatus.PENDING if expected is None else OrderStatus.CANCELED
+    )
+
 
 def test_expire_stripe_checkout_session_no_session(mocker, user):
     """An order with no CheckoutSession logged has nothing to expire."""

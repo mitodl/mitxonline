@@ -968,7 +968,7 @@ class CheckoutResultCancelView(LoginRequiredMixin, View):
 
     This queues expiring the order's checkout session, so the payment page
     can't still be used (e.g. from another tab), and redirects the user back to
-    the cart. The order is cancelled by the webhook once the session expires.
+    the cart. The order is cancelled once Stripe confirms the session expired.
     Only the signed cancel URL given to Stripe expires the session, so a link
     from elsewhere can't cancel the learner's checkout.
     """
