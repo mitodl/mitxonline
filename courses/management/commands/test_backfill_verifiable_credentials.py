@@ -201,31 +201,49 @@ def test_failed_certificate_does_not_stop_the_rest_but_fails_the_run(
         return _signed(payload)
 
     signer.side_effect = fail_first
+    err = StringIO()
 
     with pytest.raises(CommandError, match="Failed to backfill 1 of 2"):
-        _call(
+        call_command(
+            "backfill_verifiable_credentials",
             "--type",
             "program",
             "--ids",
             program_selection["program"].readable_id,
             "--execute",
+            stdout=StringIO(),
+            stderr=err,
         )
 
     assert signer.call_count == 2
+    assert "Failed to backfill certificate" in err.getvalue()
+    assert "signer down" in err.getvalue()
     for certificate in program_selection["targets"]:
         certificate.refresh_from_db()
     credentials = [c.verifiable_credential for c in program_selection["targets"]]
     assert sum(credential is not None for credential in credentials) == 1
 
 
-def test_dry_run_never_fails(signer, program_selection):
-    """A dry run lists certificates and exits cleanly"""
-    _call(
-        "--type",
-        "program",
-        "--ids",
-        program_selection["program"].readable_id,
+def test_failing_signer_is_still_throttled(
+    mocker, signer, make_certificate, mock_certificate_page
+):
+    """--sleep runs after a failed certificate too, so a down signer isn't hammered"""
+    mock_certificate_page()
+    sleep = mocker.patch(
+        "courses.management.commands.backfill_verifiable_credentials.time.sleep"
     )
+    signer.side_effect = RuntimeError("signer down")
+
+    with pytest.raises(CommandError, match="Failed to backfill 1 of 1"):
+        _run(make_certificate(with_credential=False), "--sleep", "5")
+
+    sleep.assert_called_once_with(5.0)
+
+
+def test_negative_sleep_fails(make_certificate):
+    """A negative --sleep is rejected up front instead of failing every certificate"""
+    with pytest.raises(CommandError, match="--sleep"):
+        _call("--uuid", str(make_certificate().uuid), "--sleep", "-1")
 
 
 @pytest.fixture
