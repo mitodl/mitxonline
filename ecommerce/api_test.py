@@ -50,6 +50,7 @@ from ecommerce.api import (
     apply_discount_to_basket,
     apply_user_discounts,
     auto_refund_request,
+    basket_location_is_stale,
     check_and_process_pending_orders_for_resolution,
     check_basket_discounts_for_validity,
     check_for_double_spent_sources,
@@ -73,6 +74,7 @@ from ecommerce.api import (
     get_auto_apply_discounts_for_basket,
     get_checkout_cancel_url,
     get_checkout_success_url,
+    locate_basket,
     log_stripe_event,
     process_cybersource_payment_response,
     process_stripe_checkout_completed,
@@ -169,7 +171,7 @@ from flexiblepricing.factories import (
     approve_flexible_price,
 )
 from location import api as location_api
-from location.constants import GEOLOCATION_TYPE_GEOIP
+from location.constants import GEOLOCATION_TYPE_GEOIP, GEOLOCATION_TYPE_NONE
 from main.constants import USER_MSG_TYPE_PROFILE_INCOMPLETE
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
 from openedx.factories import OpenEdxUserFactory
@@ -3666,6 +3668,73 @@ def test_generate_checkout_payload_return_urls(
     else:
         assert success_url.endswith(reverse("checkout-result-callback"))
         assert cancel_url.endswith(reverse("checkout-result-callback"))
+
+
+@pytest.mark.parametrize(
+    ("source", "age_hours", "expected"),
+    [
+        (GEOLOCATION_TYPE_NONE, 1, True),
+        (GEOLOCATION_TYPE_GEOIP, None, True),
+        (GEOLOCATION_TYPE_GEOIP, 1, False),
+        (GEOLOCATION_TYPE_GEOIP, 25, True),
+    ],
+    ids=["no-location", "never-located", "fresh", "too-old"],
+)
+def test_basket_location_is_stale(settings, source, age_hours, expected):
+    """A basket's location is stale if there isn't one or it's past the max age."""
+
+    settings.ECOMMERCE_BASKET_LOCATION_MAX_AGE_HOURS = 24
+    basket = BasketFactory.build(
+        location_source=source,
+        location_determined_on=(
+            None if age_hours is None else now_in_utc() - timedelta(hours=age_hours)
+        ),
+    )
+
+    assert basket_location_is_stale(basket) is expected
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_generate_checkout_payload_relocates_stale_basket(
+    mocker, settings, user, products, stale
+):
+    """Checkout re-locates a basket whose location is stale, and keeps a fresh one."""
+
+    basket = create_basket(user, products)
+    basket.location_country_code = "US"
+    basket.location_source = GEOLOCATION_TYPE_GEOIP
+    basket.location_determined_on = now_in_utc() - timedelta(
+        hours=settings.ECOMMERCE_BASKET_LOCATION_MAX_AGE_HOURS + (1 if stale else -1)
+    )
+    basket.save()
+    settings.LOCATION_FORCE_COUNTRY = "IN"
+    mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value={"payload": mocker.MagicMock()},
+    )
+
+    generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_CYBERSOURCE
+    )
+
+    order = PendingOrder.objects.get(purchaser=user)
+    assert order.location_country_code == ("IN" if stale else "US")
+
+
+def test_locate_basket_lookup_error(mocker, user, caplog):
+    """A failed lookup records no location instead of raising."""
+
+    mocker.patch(
+        "location.api.determine_user_location", side_effect=RuntimeError("boom")
+    )
+    basket = BasketFactory.create(user=user)
+
+    locate_basket(authed_request(user), basket)
+
+    basket.refresh_from_db()
+    assert basket.location_source == GEOLOCATION_TYPE_NONE
+    assert basket.location_determined_on is not None
+    assert f"Couldn't determine the location for basket {basket.id}" in caplog.text
 
 
 @pytest.fixture
