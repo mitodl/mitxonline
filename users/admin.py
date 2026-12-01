@@ -2,7 +2,7 @@
 
 import json
 
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.contrib.auth.admin import UserAdmin as ContribUserAdmin
 from django.core.exceptions import PermissionDenied
 from django.http import HttpResponseRedirect
@@ -19,6 +19,7 @@ from b2b.models import UserOrganization
 from openedx.models import OpenEdxUser
 from users.admin_debug import get_user_debug_context
 from users.models import BlockList, LegalAddress, User, UserProfile
+from users.retirement import UserRetirementError, retire_user
 
 
 class UserLegalAddressInline(admin.StackedInline):
@@ -211,12 +212,27 @@ class UserAdmin(DjangoObjectActions, ContribUserAdmin, TimestampedModelAdmin):
     def debug_view_link(self, request, obj):  # noqa: ARG002
         return HttpResponseRedirect(reverse("admin:users_user_debug", args=[obj.pk]))
 
-    change_actions = ["debug_view_link", "clear_sync_errors"]
+    @action(
+        label="Retire User",
+        description="Free up this user's email, deactivate them and retire them on edX",
+    )
+    def retire_user_link(self, request, obj):  # noqa: ARG002
+        """Send the admin to the retirement confirmation page"""
+        return HttpResponseRedirect(reverse("admin:users_user_retire", args=[obj.pk]))
+
+    change_actions = ["debug_view_link", "clear_sync_errors", "retire_user_link"]
 
     def get_change_actions(self, request, object_id, form_url):
         actions = super().get_change_actions(request, object_id, form_url)
         if not request.user.is_superuser:
             actions = [name for name in actions if name != "debug_view_link"]
+        obj = self.get_object(request, object_id)
+        if (
+            obj is None
+            or not obj.is_active
+            or not self.has_change_permission(request, obj)
+        ):
+            actions = [name for name in actions if name != "retire_user_link"]
         return actions
 
     def get_urls(self):
@@ -225,7 +241,12 @@ class UserAdmin(DjangoObjectActions, ContribUserAdmin, TimestampedModelAdmin):
                 "<int:user_id>/debug/",
                 self.admin_site.admin_view(self.debug_view),
                 name="users_user_debug",
-            )
+            ),
+            path(
+                "<int:user_id>/retire/",
+                self.admin_site.admin_view(self.retire_view),
+                name="users_user_retire",
+            ),
         ]
         return custom + super().get_urls()
 
@@ -247,6 +268,53 @@ class UserAdmin(DjangoObjectActions, ContribUserAdmin, TimestampedModelAdmin):
             "user_change_url": reverse("admin:users_user_change", args=[debug_user.pk]),
         }
         return TemplateResponse(request, "admin/users/user/debug.html", context)
+
+    def retire_view(self, request, user_id):
+        """Confirm, then retire the user"""
+        retiring_user = get_object_or_404(User, pk=user_id)
+        if not self.has_change_permission(request, retiring_user):
+            raise PermissionDenied
+
+        change_url = reverse("admin:users_user_change", args=[retiring_user.pk])
+
+        if retiring_user == request.user:
+            self.message_user(
+                request, "You can't retire your own account.", level=messages.ERROR
+            )
+            return HttpResponseRedirect(change_url)
+
+        if request.method == "POST":
+            try:
+                original_email = retire_user(
+                    retiring_user,
+                    block_email=bool(request.POST.get("block_email")),
+                    retire_on_edx=not request.POST.get("skip_edx"),
+                )
+            except UserRetirementError as exc:
+                self.message_user(request, str(exc), level=messages.ERROR)
+            else:
+                self.log_change(
+                    request,
+                    retiring_user,
+                    f"Retired user; email changed from {original_email}",
+                )
+                self.message_user(
+                    request,
+                    f"Retired {original_email}. The email is now {retiring_user.email} "
+                    "and can be used by another account.",
+                    level=messages.SUCCESS,
+                )
+            return HttpResponseRedirect(change_url)
+
+        context = {
+            **self.admin_site.each_context(request),
+            "title": f"Retire user: {retiring_user.email}",
+            "opts": self.model._meta,  # noqa: SLF001
+            "retiring_user": retiring_user,
+            "has_edx_user": retiring_user.openedx_user_exists,
+            "user_change_url": change_url,
+        }
+        return TemplateResponse(request, "admin/users/user/retire.html", context)
 
 
 @admin.register(BlockList)
