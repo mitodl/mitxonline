@@ -20,6 +20,16 @@ interface IOrganizationFormProps {
 const PREFIX_HELP =
     "Prepended to the org key in courseware IDs. UAI_ runs are flagged as UAI in HubSpot. Leave blank for no prefix.";
 
+const prefixHelp = (creating: boolean, prefixLocked: boolean) => {
+    if (prefixLocked) {
+        return "Course runs have already been added to this organization's contracts, so the prefix can no longer change.";
+    }
+    if (creating) {
+        return PREFIX_HELP;
+    }
+    return `${PREFIX_HELP} It can be corrected until course runs are added to the organization's contracts.`;
+};
+
 export const OrganizationForm: React.FC<IOrganizationFormProps> = ({ formProps, creating, prefixLocked = false }) => (
     <Form {...formProps} layout="vertical">
         <Form.Item label="Name" name="name" rules={[{ required: true }]}>
@@ -40,13 +50,7 @@ export const OrganizationForm: React.FC<IOrganizationFormProps> = ({ formProps, 
             label="Org key prefix"
             name="org_key_prefix"
             rules={[{ max: 30 }, ORG_KEY_RULE]}
-            extra={
-                prefixLocked
-                    ? "Course runs have already been added to this organization's contracts, so the prefix can no longer change."
-                    : creating
-                      ? PREFIX_HELP
-                      : `${PREFIX_HELP} It can be corrected until course runs are added to the organization's contracts.`
-            }
+            extra={prefixHelp(creating, prefixLocked)}
         >
             <AutoComplete options={COMMON_ORG_KEY_PREFIXES} placeholder="No prefix" allowClear disabled={prefixLocked} />
         </Form.Item>
