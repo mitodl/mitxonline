@@ -3931,14 +3931,14 @@ def _create_stripe_checkout_order(user, product, session_id="cs_test_open"):
             True,
         ),
         # Refused: the payment was cancelled
-        (STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED, None, "abandoned", True, False),
+        (STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED, None, "abandoned", True, True),
         # Refused: the payment failed and needs a new payment method
         (
             STRIPE_OVERALL_CHECKOUT_STATUS_PENDING_ACTION,
             STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_PAYMENT_METHOD,
             "",
             True,
-            False,
+            True,
         ),
         # Refused: the payment went through or is still in flight
         (STRIPE_OVERALL_CHECKOUT_STATUS_PAID, None, "", False, False),

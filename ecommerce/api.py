@@ -2312,16 +2312,20 @@ def expire_stripe_checkout_session(order) -> bool:
             _cancel_order_of_expired_session(order)
             return True
 
-        if session["cancel_reason"] == STRIPE_CANCEL_REASON_EXPIRED_UNPAID:
-            _cancel_order_of_expired_session(order)
-
         # A failed payment needs a new payment method, which a completed
         # session won't take, so the learner has to check out again.
-        return session["status"] == STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED or (
+        unpayable = session["status"] == STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED or (
             session["status"] == STRIPE_OVERALL_CHECKOUT_STATUS_PENDING_ACTION
             and session["action_reason"]
             == STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_PAYMENT_METHOD
         )
+
+        # Stripe only refuses to expire a session that's no longer open, so
+        # one that can't be paid is finished, and so is its order.
+        if unpayable:
+            _cancel_order_of_expired_session(order)
+
+        return unpayable
 
     log.info(
         "Expired CheckoutSession %s for order %s",
