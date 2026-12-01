@@ -94,7 +94,7 @@ const errorMessages = (value: unknown) => (Array.isArray(value) ? value.join(" "
 // own JSON, which have no place in a notification, so any other body is
 // reduced to its HTTP status.
 const apiErrorDescription = (error?: HttpError): string | undefined => {
-    const status = error?.response?.status ?? error?.statusCode;
+    const status = error?.response?.status;
     const fallback = status ? `The server answered HTTP ${status}.` : error?.message;
     const data = error?.response?.data;
     if (!data || typeof data !== "object") {
