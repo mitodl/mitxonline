@@ -1,4 +1,5 @@
 import time
+import uuid
 
 from django.core.management import BaseCommand, CommandError
 
@@ -51,7 +52,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "-u",
             "--uuid",
-            type=str,
+            type=uuid.UUID,
             default=None,
             help="UUID for a certificate to generate a verifiable credential for",
         )
@@ -122,12 +123,8 @@ class Command(BaseCommand):
                     uuid=certificate_uuid
                 ).first()
             if not certificate:
-                self.stderr.write(
-                    self.style.ERROR(
-                        f"No certificate found with UUID {certificate_uuid}."
-                    )
-                )
-                return
+                msg = f"No certificate found with UUID {certificate_uuid}."
+                raise CommandError(msg)
             certificates = [certificate]
         elif courseware_type == "program":
             program_ids = Program.objects.filter(readable_id__in=ids).values_list(
