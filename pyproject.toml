@@ -1,6 +1,6 @@
 [project]
 name = "mitxonline"
-version = "2026.11.24.1"
+version = "2026.11.30.1"
 description = "MITx Online"
 authors = [{ name = "MIT ODL" }]
 requires-python = "~=3.11.0"
@@ -37,10 +37,10 @@ dependencies = [
     "edx-api-client>=1.14.0,<2",
     "hubspot-api-client>=12.0.0,<13",
     "ipython>=9.13,<10",
-    "mitol-django-apigateway==2026.11.10",
+    "mitol-django-apigateway==2026.11.24",
     "mitol-django-common==2026.10.29",
     "mitol-django-hubspot-api==2026.10.30",
-    "mitol-django-mail==2026.4.29",
+    "mitol-django-mail==2026.10.30",
     "mitol-django-openedx==2026.4.29",
     "mitol-django-payment-gateway==2026.8.5",
     "mitol-django-scim==2026.11.13",
@@ -397,7 +397,7 @@ markers = [
 pythonpath = ["."]
 
 [tool.bumpversion]
-current_version = "2026.11.24.1"
+current_version = "2026.11.30.1"
 commit = false
 tag = false
 parse = "(?P<release>(?:[1-9][0-9]{3})\\.(?:1[0-2]|[1-9])\\.(?:3[0-1]|[12][0-9]|[1-9]))\\.(?P<build>\\d+)"

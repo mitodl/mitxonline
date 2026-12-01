@@ -1,3 +1,4 @@
+import logging
 import operator as op
 import random
 import uuid
@@ -131,7 +132,9 @@ def user(db):
 @pytest.fixture(autouse=True)
 def mock_create_run_enrollments(request, mocker):
     return (
-        mocker.patch("courses.api.create_run_enrollments", autospec=True)
+        mocker.patch(
+            "courses.api.create_run_enrollments", autospec=True, return_value=([], True)
+        )
         if "dont_mock_enrollments" not in request.keywords
         else None
     )
@@ -2265,18 +2268,21 @@ def test_checkout_result_success_redirects_to_dashboard(user, client):
     assert not order.transactions.exists()
 
 
-def test_checkout_result_success_redirects_to_learn(settings, user, user_client):
-    """Orders that go to the Learn dashboard are sent there as pending, not fulfilled."""
+def test_checkout_result_success_redirects_to_learn(
+    settings, caplog, user, user_client
+):
+    """Orders that go to the Learn dashboard are sent there with their current state."""
 
     settings.MIT_LEARN_DASHBOARD_URL = "https://learn.mit.edu/dashboard"
     order = OrderFactory.create(purchaser=user, state=OrderStatus.PENDING)
 
-    resp = user_client.get(
-        reverse(
-            "checkout-result-success",
-            kwargs={"reference_number": order.reference_number},
+    with caplog.at_level(logging.INFO):
+        resp = user_client.get(
+            reverse(
+                "checkout-result-success",
+                kwargs={"reference_number": order.reference_number},
+            )
         )
-    )
 
     assert resp.status_code == 302
     assert (
@@ -2285,42 +2291,52 @@ def test_checkout_result_success_redirects_to_learn(settings, user, user_client)
     )
     order.refresh_from_db()
     assert order.state == OrderStatus.PENDING
+    assert (
+        f"CheckoutResultSuccessView: order={order.reference_number} "
+        f"order_state={OrderStatus.PENDING} user={user.id}"
+    ) in caplog.text
 
 
 @pytest.mark.parametrize("is_anonymous", [True, False])
 def test_checkout_result_success_ignores_other_users_orders(
-    user, user_client, is_anonymous
+    caplog, user, user_client, is_anonymous
 ):
     """Another user's reference number (or no login) gets the plain dashboard redirect."""
 
     order = OrderFactory.create(state=OrderStatus.PENDING)
     client = Client() if is_anonymous else user_client
 
-    resp = client.get(
-        reverse(
-            "checkout-result-success",
-            kwargs={"reference_number": order.reference_number},
+    with caplog.at_level(logging.INFO):
+        resp = client.get(
+            reverse(
+                "checkout-result-success",
+                kwargs={"reference_number": order.reference_number},
+            )
         )
-    )
 
     assert resp.status_code == 302
     assert resp.url == reverse("user-dashboard")
     assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
         {"type": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING}
     )
+    assert (
+        f"CheckoutResultSuccessView: no matching order: order={order.reference_number} "
+        f"user={None if is_anonymous else user.id}"
+    ) in caplog.text
 
 
-def test_checkout_result_cancel_redirects_to_cart(user, user_client):
+def test_checkout_result_cancel_redirects_to_cart(caplog, user, user_client):
     """The cancel handler redirects to the cart with the cancelled message."""
 
     order = OrderFactory.create(purchaser=user, state=OrderStatus.PENDING)
 
-    resp = user_client.get(
-        reverse(
-            "checkout-result-cancel",
-            kwargs={"reference_number": order.reference_number},
+    with caplog.at_level(logging.INFO):
+        resp = user_client.get(
+            reverse(
+                "checkout-result-cancel",
+                kwargs={"reference_number": order.reference_number},
+            )
         )
-    )
 
     assert resp.status_code == 302
     assert resp.url == reverse("cart")
@@ -2329,3 +2345,6 @@ def test_checkout_result_cancel_redirects_to_cart(user, user_client):
     )
     order.refresh_from_db()
     assert order.state == OrderStatus.PENDING
+    assert (
+        f"CheckoutResultCancelView: order={order.reference_number} user={user.id}"
+    ) in caplog.text
