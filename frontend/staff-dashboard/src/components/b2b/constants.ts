@@ -92,7 +92,8 @@ const errorMessages = (value: unknown) => (Array.isArray(value) ? value.join(" "
 // list. Without this the notification only carries axios's "Request failed
 // with status code 400". A 500 or 502 can carry an HTML page or a gateway's
 // own JSON, which have no place in a notification, so any other body is
-// reduced to its HTTP status.
+// reduced to its HTTP status, or to axios's message when there is no response
+// (e.g. a network error).
 const apiErrorDescription = (error?: HttpError): string | undefined => {
     const status = error?.response?.status;
     const fallback = status ? `The server answered HTTP ${status}.` : error?.message;
