@@ -15,6 +15,10 @@ from openedx.models import (
 STUDIO_ERROR_PAGE = "<!doctype html><title>Studio Server Error | Studio</title>"
 
 
+class _ErrorWithAnotherResponse(Exception):  # noqa: N818
+    response = {"status_code": 500}
+
+
 def _response(
     status_code, reason, *, url=None, body=STUDIO_ERROR_PAGE, content_type="text/html"
 ):
@@ -108,6 +112,7 @@ def test_describe_clone_error_http_error_without_request():
         ValueError("Course already exists in edX"),
         HTTPError("500 Server Error"),
         CourseRunAPIError("Failed to get course run: 404"),
+        _ErrorWithAnotherResponse("refused"),
     ],
 )
 def test_describe_clone_error_without_response(exc):

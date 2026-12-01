@@ -6,6 +6,7 @@ from django.conf import settings
 from django.db import models
 from mitol.common.models import TimestampedModel
 from mitol.common.utils import now_in_utc
+from requests import Response
 
 from openedx.constants import (
     COURSE_RUN_CLONE_STATUS_CHOICES,
@@ -82,10 +83,10 @@ def describe_clone_error(exc: Exception) -> str:
     """
 
     response = getattr(exc, "response", None)
-    if response is None:
+    if not isinstance(response, Response):
         response = getattr(exc.__cause__, "response", None)
-    # A requests Response is falsy for an error status, so test for None.
-    if response is None:
+    # Anything else (e.g. a dict) would raise here and leave the run cloning.
+    if not isinstance(response, Response):
         return f"{type(exc).__name__}: {exc}"
 
     summary = f"{type(exc).__name__}: edX returned HTTP {response.status_code}"
