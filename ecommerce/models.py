@@ -920,13 +920,22 @@ class OrderFlow:
         target=OrderStatus.REFUNDED,
         permission=this.is_approver,
     )
-    def refund(self, *, api_response_data: dict | None = None, **kwargs):
+    def refund(
+        self,
+        *,
+        api_response_data: dict | None = None,
+        send_email: bool = True,
+        **kwargs,
+    ):
         """
         Records the refund, and optionally attempts to unenroll the learner from
         the things they bought.
 
         Args:
             api_response_data (dict): In case of API response we will have the response data dictionary
+            send_email (bool): email the learner about the refund. Off when the
+                refund is a side effect of refunding another order, which sends
+                its own email.
             kwargs: Ideally it should have named parameters such as
             1- amount: that was refunded
             2- reason: for refunding the order
@@ -953,8 +962,9 @@ class OrderFlow:
             reason=reason,
         )
 
-        # Queue after commit so the worker can see the refund transaction.
-        transaction.on_commit(lambda: send_order_refund_email.delay(self.order.id))
+        if send_email:
+            # Queue after commit so the worker can see the refund transaction.
+            transaction.on_commit(lambda: send_order_refund_email.delay(self.order.id))
 
         return refund_transaction
 

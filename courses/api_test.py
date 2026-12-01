@@ -133,7 +133,7 @@ from courses.models import (
     ProgramRequirementNodeType,
     VerifiableCredential,
 )
-from ecommerce.constants import REDEMPTION_TYPE_INTERNAL
+from ecommerce.constants import REDEMPTION_TYPE_INTERNAL, TRANSACTION_TYPE_REFUND
 from ecommerce.factories import (
     DiscountFactory,
     DiscountRedemptionFactory,
@@ -1123,10 +1123,10 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         assert run_enrollment.active is False
         assert run_enrollment.change_status == ENROLL_CHANGE_STATUS_REFUNDED
 
-    def test_unenrolled_run_without_audit_track_cancels_program_order(
+    def test_unenrolled_run_without_audit_track_refunds_program_order(
         self, mocker, program_setup
     ):
-        """The $0 program order is canceled when the run is unenrolled, too."""
+        """The $0 program order is refunded when the run is unenrolled, too."""
         program_setup.run.enrollment_modes.filter(
             mode_slug=EDX_ENROLLMENT_AUDIT_MODE
         ).delete()
@@ -1150,8 +1150,7 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         )
 
         paid_run.order.refresh_from_db()
-        assert paid_run.order.state == OrderStatus.CANCELED
-        assert not PaidCourseRun.objects.filter(pk=paid_run.pk).exists()
+        assert paid_run.order.state == OrderStatus.REFUNDED
 
     def test_downgrades_run_in_nested_program(self, mocker, program_setup):
         """Runs in programs nested in the purchased program are downgraded too."""
@@ -1358,7 +1357,9 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
             EDX_ENROLLMENT_AUDIT_MODE
         )
 
-    def test_downgrades_zero_value_verified_run_enrollment(self, mocker, program_setup):
+    def test_downgrades_zero_value_verified_run_enrollment(
+        self, mocker, django_capture_on_commit_callbacks, program_setup
+    ):
         """
         A course-run enrollment backed by a PaidCourseRun whose order was
         fulfilled at $0 by redeeming *this program's* internal enrollment-code
@@ -1380,23 +1381,37 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         )
         mocker.patch("courses.api.enroll_in_edx_course_runs")
         mocker.patch("courses.api.mail_api.send_course_run_enrollment_email")
-
-        _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
-            program_setup.user, program_setup.program
+        mock_refund_email = mocker.patch(
+            "ecommerce.models.send_order_refund_email.delay"
         )
+
+        with django_capture_on_commit_callbacks(execute=True):
+            _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
+                program_setup.user, program_setup.program
+            )
 
         assert downgraded_runs == [run_enrollment]
         run_enrollment.refresh_from_db()
         assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
         assert run_enrollment.change_status == ENROLL_CHANGE_STATUS_REFUNDED
         assert run_enrollment.active is True
-        # The $0 program order is canceled, so the learner can buy the run.
+        # The $0 program order is refunded, so the learner can buy the run,
+        # but the PaidCourseRun stays as the record of what the order paid for.
         paid_run.order.refresh_from_db()
-        assert paid_run.order.state == OrderStatus.CANCELED
-        assert not PaidCourseRun.objects.filter(pk=paid_run.pk).exists()
+        assert paid_run.order.state == OrderStatus.REFUNDED
+        refund = paid_run.order.transactions.get(
+            transaction_type=TRANSACTION_TYPE_REFUND
+        )
+        assert refund.amount == 0
+        assert (
+            refund.reason == f"Program {program_setup.program.readable_id} was refunded"
+        )
+        assert PaidCourseRun.objects.filter(pk=paid_run.pk).exists()
         assert not PaidCourseRun.fulfilled_paid_course_run_exists(
             program_setup.user, program_setup.run
         )
+        # The program refund emails the learner; the $0 order doesn't too.
+        mock_refund_email.assert_not_called()
 
     def test_preserves_independently_purchased_run_enrollment(
         self, mocker, program_setup

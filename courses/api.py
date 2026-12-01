@@ -16,6 +16,7 @@ from functools import reduce
 from traceback import format_exc
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import requests
 import reversion
@@ -808,7 +809,7 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
     create_verified_program_discount), so a fulfilled $0 order is only
     treated as program-linked when one of its redeemed discount codes
     starts with the program's readable_id. Those program-linked $0 orders
-    are canceled for the runs that are downgraded or unenrolled, so the
+    are refunded for the runs that are downgraded or unenrolled, so the
     learner can buy the run on its own afterwards.
 
     Args:
@@ -901,7 +902,7 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
         released_run_enrollments.append(run_enrollment)
 
     audit_runs = _release_program_run_enrollments(
-        user, released_run_enrollments, program_prefix_filter
+        user, program, released_run_enrollments, program_prefix_filter
     )
 
     if not audit_runs:
@@ -919,21 +920,26 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
     return downgraded_program_enrollment, downgraded_run_enrollments
 
 
-def _release_program_run_enrollments(user, run_enrollments, program_prefix_filter):
+def _release_program_run_enrollments(
+    user, program, run_enrollments, program_prefix_filter
+):
     """
     Take away the verified access a refunded program gave these enrollments.
 
-    Cancels the zero-value orders that verified the user in these runs because
-    of the program purchase and deletes their PaidCourseRun rows. Left
-    fulfilled, those rows make checkout think the learner already bought the
-    run (Basket.has_user_purchased_same_courserun), so a learner whose program
-    was refunded couldn't buy one of its runs on its own.
+    Refunds the zero-value orders that verified the user in these runs because
+    of the program purchase. Left fulfilled, their PaidCourseRun rows make
+    checkout think the learner already bought the run
+    (Basket.has_user_purchased_same_courserun), so a learner whose program was
+    refunded couldn't buy one of its runs on its own. The PaidCourseRun rows
+    are kept as the record of what the order paid for; checkout only counts
+    fulfilled orders.
 
     Runs with no audit track are then unenrolled; the rest are returned for
     the caller to downgrade.
 
     Args:
         user (User): the learner
+        program (Program): the refunded program
         run_enrollments (list of CourseRunEnrollment): the verified
             enrollments the refund takes away
         program_prefix_filter (Q): matches PaidCourseRun rows whose order
@@ -945,29 +951,32 @@ def _release_program_run_enrollments(user, run_enrollments, program_prefix_filte
     if not run_enrollments:
         return []
 
-    runs = [enrollment.run for enrollment in run_enrollments]
-    program_paid_runs = PaidCourseRun.objects.filter(
-        program_prefix_filter,
-        user=user,
-        course_run__in=runs,
-        order__state=OrderStatus.FULFILLED,
-        order__total_price_paid=0,
+    orders = Order.objects.filter(
+        id__in=PaidCourseRun.objects.filter(
+            program_prefix_filter,
+            user=user,
+            course_run__in=[enrollment.run for enrollment in run_enrollments],
+            order__state=OrderStatus.FULFILLED,
+            order__total_price_paid=0,
+        ).values_list("order_id", flat=True)
     )
-    # Evaluated now: once the orders are canceled they no longer match.
-    orders = list(
-        Order.objects.filter(
-            id__in=program_paid_runs.values_list("order_id", flat=True)
-        )
-    )
-
+    reason = f"Program {program.readable_id} was refunded"
     with transaction.atomic():
         for order in orders:
-            order.get_object_flow().cancel()
-        PaidCourseRun.objects.filter(
-            user=user, course_run__in=runs, order__in=orders
-        ).delete()
+            # The program refund sends the learner its own email, so these $0
+            # orders don't each send one.
+            order.get_object_flow().refund(
+                api_response_data={
+                    "id": f"program-refund-{uuid4()}",
+                    "is_administrative": True,
+                    "reason": reason,
+                },
+                amount=0,
+                reason=reason,
+                send_email=False,
+            )
 
-    # After the cancel: deactivate_run_enrollment deletes the PaidCourseRun
+    # After the refund: deactivate_run_enrollment deletes the PaidCourseRun
     # rows used above to find the orders.
     audit_runs = []
     for enrollment in run_enrollments:

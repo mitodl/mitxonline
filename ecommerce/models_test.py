@@ -301,6 +301,27 @@ def test_order_refund(settings):
     assert fulfilled_order.transactions.count() == 2
 
 
+@pytest.mark.parametrize("send_email", [True, False])
+def test_order_refund_send_email(
+    mocker, django_capture_on_commit_callbacks, send_email
+):
+    """The refund email is only queued when send_email is on"""
+    mock_email = mocker.patch("ecommerce.models.send_order_refund_email.delay")
+    order = OrderFactory.create(state=OrderStatus.FULFILLED)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        order.get_object_flow().refund(
+            api_response_data={"id": "45678"},
+            amount=0,
+            reason="Test refund",
+            send_email=send_email,
+        )
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.REFUNDED
+    assert mock_email.called is send_email
+
+
 def test_basket_order_equivalency(user, basket, unlimited_discount):
     """
     Creates a basket with a product and a discount, then converts it to an order
