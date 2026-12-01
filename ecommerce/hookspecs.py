@@ -178,7 +178,8 @@ def basket_post_update(request, basket, update):
 
     Work that depends on the new contents of the basket belongs here, such
     as (later) checking that the basket's discounts still apply and
-    calculating tax. Callers apply automatic discounts after this hook runs.
+    calculating tax. Some callers apply automatic discounts after this hook
+    runs.
 
     Return values are ignored.
 

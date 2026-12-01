@@ -84,3 +84,29 @@ def test_basket_location_hook_anonymous(settings):
     basket.refresh_from_db()
     assert basket.location_country_code == "IN"
     assert basket.location_source == GEOLOCATION_TYPE_GEOIP
+
+
+def test_basket_location_hook_lookup_error(mocker, user, caplog):
+    """A failed lookup records no location instead of stopping the change."""
+
+    mocker.patch(
+        "location.api.determine_user_location",
+        side_effect=RuntimeError("duplicate NetBlock rows"),
+    )
+    basket = BasketFactory.create(user=user)
+    request = RequestFactory().get("/")
+    request.user = user
+
+    BasketLocation().basket_pre_update(
+        request=request,
+        basket=basket,
+        update=BasketUpdate(
+            operation=BASKET_UPDATE_ADD_ITEM, product=ProductFactory.create()
+        ),
+    )
+
+    basket.refresh_from_db()
+    assert basket.location_country_code == ""
+    assert basket.location_source == GEOLOCATION_TYPE_NONE
+    assert basket.location_determined_on is not None
+    assert f"Couldn't determine the location for basket {basket.id}" in caplog.text

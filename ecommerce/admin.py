@@ -500,6 +500,7 @@ class OrderAdmin(BaseOrderAdmin):
         "purchaser",
         "total_price_paid",
         "reference_number",
+        "location_country_code",
     ]
     model = Order
 

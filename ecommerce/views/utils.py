@@ -2,6 +2,7 @@
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import status
+from rest_framework.exceptions import NotFound
 from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
 
@@ -11,16 +12,21 @@ from ecommerce.models import Discount, DiscountProduct, Product
 
 class AddBasketItemMixin:
     """
-    perform_create for a basket item viewset: add the item through the basket
-    API, so the basket hooks run. Subclasses check the basket is the caller's.
+    perform_create for a basket item viewset: check the basket is the
+    caller's, then add the item through the basket API, so the basket hooks
+    run.
     """
 
     def perform_create(self, serializer):
-        """Add the validated product to the validated basket."""
+        """Add the validated product to the validated basket, if it's ours."""
+
+        basket = serializer.validated_data["basket"]
+        if basket.user_id != self.request.user.id:
+            raise NotFound
 
         item, _ = add_product_to_basket(
             self.request,
-            serializer.validated_data["basket"],
+            basket,
             serializer.validated_data["product"],
         )
         serializer.instance = item
