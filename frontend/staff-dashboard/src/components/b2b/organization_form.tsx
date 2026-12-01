@@ -13,7 +13,7 @@ const ORG_KEY_RULE = {
 interface IOrganizationFormProps {
     formProps: FormProps;
     creating: boolean;
-    // True once a contract run's courseware ID carries the prefix.
+    // True once course runs have been added to the organization's contracts.
     prefixLocked?: boolean;
 }
 
@@ -42,10 +42,10 @@ export const OrganizationForm: React.FC<IOrganizationFormProps> = ({ formProps, 
             rules={[{ max: 30 }, ORG_KEY_RULE]}
             extra={
                 prefixLocked
-                    ? "Course runs have already been created for this organization's contracts, and their IDs carry this prefix, so it can no longer change."
+                    ? "Course runs have already been added to this organization's contracts, so the prefix can no longer change."
                     : creating
                       ? PREFIX_HELP
-                      : `${PREFIX_HELP} It can be corrected until course runs are created for the organization's contracts.`
+                      : `${PREFIX_HELP} It can be corrected until course runs are added to the organization's contracts.`
             }
         >
             <AutoComplete options={COMMON_ORG_KEY_PREFIXES} placeholder="No prefix" allowClear disabled={prefixLocked} />
