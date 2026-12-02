@@ -549,50 +549,53 @@ def apply_user_discounts(basket):
 
 def _apply_user_discounts_to_basket(basket, user):
     """Apply the user's financial assistance or user-tied discount to the basket."""
-    discount = None
+    with transaction.atomic():
+        # Lock the basket before touching its discounts (see apply_discount_to_basket).
+        lock_basket(basket)
+        discount = None
 
-    BasketDiscount.objects.filter(
-        redeemed_basket=basket,
-        redeemed_discount__payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
-    ).delete()
-    if BasketDiscount.objects.filter(redeemed_basket=basket).count() > 0:
-        return
-
-    # For multiple items, check each item for flexible pricing discounts
-    basket_items = BasketItem.objects.filter(basket=basket)
-    if basket_items.count() == 0:
-        return
-
-    # Use the first item's product for flexible pricing determination
-    # This maintains backward compatibility while supporting multiple items
-    product = basket_items.first().product
-    flexible_price_discount = determine_courseware_flexible_price_discount(
-        product, user
-    )
-    if flexible_price_discount:
-        discount = flexible_price_discount
-    else:
-        user_discount = UserDiscount.objects.filter(user=user).first()
-        if user_discount:
-            discount = user_discount.discount
-
-    if discount:
-        basket_products = basket.get_products()
-        # check for product specificity in the discount
-        if not check_discount_for_products(
-            discount, basket, basket_products
-        ) or not discount.is_redeemable_by(user, basket_products):
+        BasketDiscount.objects.filter(
+            redeemed_basket=basket,
+            redeemed_discount__payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
+        ).delete()
+        if BasketDiscount.objects.filter(redeemed_basket=basket).count() > 0:
             return
 
-        bd = BasketDiscount(
-            redeemed_basket=basket,
-            redemption_date=now_in_utc(),
-            redeemed_by=user,
-            redeemed_discount=discount,
-        )
-        bd.save()
+        # For multiple items, check each item for flexible pricing discounts
+        basket_items = BasketItem.objects.filter(basket=basket)
+        if basket_items.count() == 0:
+            return
 
-    return
+        # Use the first item's product for flexible pricing determination
+        # This maintains backward compatibility while supporting multiple items
+        product = basket_items.first().product
+        flexible_price_discount = determine_courseware_flexible_price_discount(
+            product, user
+        )
+        if flexible_price_discount:
+            discount = flexible_price_discount
+        else:
+            user_discount = UserDiscount.objects.filter(user=user).first()
+            if user_discount:
+                discount = user_discount.discount
+
+        if discount:
+            basket_products = basket.get_products()
+            # check for product specificity in the discount
+            if not check_discount_for_products(
+                discount, basket, basket_products
+            ) or not discount.is_redeemable_by(user, basket_products):
+                return
+
+            bd = BasketDiscount(
+                redeemed_basket=basket,
+                redemption_date=now_in_utc(),
+                redeemed_by=user,
+                redeemed_discount=discount,
+            )
+            bd.save()
+
+        return
 
 
 def fulfill_completed_order(
@@ -2240,48 +2243,56 @@ def apply_discount_to_basket(
         NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3,
         CONTRACT_CODE_KEPT if it failed bullet 4.
     """
-    if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
-        return DiscountApplication.NOT_VALID
 
-    if (
-        basket.discounts.filter(
-            redeemed_discount__b2b_contract__in=basket.basket_items.values(
-                "b2b_contract"
+    with transaction.atomic():
+        # Lock the basket before reading or writing its discounts. The discount
+        # signal re-taxes the basket under this lock, and fulfillment takes it
+        # before deleting the discounts, so taking it after the discount row could
+        # deadlock with a payment callback.
+        lock_basket(basket)
+
+        if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
+            return DiscountApplication.NOT_VALID
+
+        if (
+            basket.discounts.filter(
+                redeemed_discount__b2b_contract__in=basket.basket_items.values(
+                    "b2b_contract"
+                )
             )
+            .exclude(redeemed_discount__b2b_contract=discount.b2b_contract_id)
+            .exists()
+        ):
+            return DiscountApplication.CONTRACT_CODE_KEPT
+
+        defaults = {
+            "redeemed_discount": discount,
+            "redemption_date": now_in_utc(),
+        }
+
+        if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
+            found_better = False
+
+            for item in basket.basket_items.all():
+                test_price = discount.discount_product(item.product, basket.user)
+                # test_price is a unit price; discounted_price is the line total.
+                if (
+                    test_price is not None
+                    and item.discounted_price >= test_price * item.quantity
+                ):
+                    found_better = True
+                    break
+
+            if not found_better:
+                return DiscountApplication.NOT_BETTER
+
+        BasketDiscount.objects.update_or_create(
+            redeemed_by=basket.user,
+            redeemed_basket=basket,
+            defaults=defaults,
+            create_defaults=defaults,
         )
-        .exclude(redeemed_discount__b2b_contract=discount.b2b_contract_id)
-        .exists()
-    ):
-        return DiscountApplication.CONTRACT_CODE_KEPT
-
-    defaults = {
-        "redeemed_discount": discount,
-        "redemption_date": now_in_utc(),
-    }
-
-    if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
-        found_better = False
-
-        for item in basket.basket_items.all():
-            test_price = discount.discount_product(item.product, basket.user)
-            # test_price is a unit price; discounted_price is the line total.
-            if (
-                test_price is not None
-                and item.discounted_price >= test_price * item.quantity
-            ):
-                found_better = True
-                break
-
-        if not found_better:
-            return DiscountApplication.NOT_BETTER
-
-    BasketDiscount.objects.update_or_create(
-        redeemed_by=basket.user,
-        redeemed_basket=basket,
-        defaults=defaults,
-        create_defaults=defaults,
-    )
-    return DiscountApplication.APPLIED
+        return DiscountApplication.APPLIED
 
 
 def create_verified_program_discount(program):

@@ -59,6 +59,7 @@ from ecommerce.api import (
     generate_checkout_payload,
     generate_discount_code,
     get_auto_apply_discounts_for_basket,
+    lock_basket,
     quote_user_price,
 )
 from ecommerce.constants import DiscountApplication
@@ -513,9 +514,14 @@ def create_basket_with_products(request):
         )
 
     # Clearing the basket and adding the products is one change: if a hook
-    # refuses a product, the basket keeps what it had.
+    # refuses a product, the basket keeps what it had. Do it under the basket's
+    # lock, so a concurrent change can't land in between, and so the discount
+    # writes take the basket lock before the discount rows (see
+    # apply_discount_to_basket).
     try:
         with transaction.atomic():
+            lock_basket(basket)
+
             if not allow_multiple_items:
                 basket.basket_items.all().delete()
                 BasketDiscount.objects.filter(redeemed_basket=basket).delete()
@@ -539,24 +545,24 @@ def create_basket_with_products(request):
                         and is_xpro_course_run(product.purchasable_object)
                     ),
                 )
+
+            auto_apply_discounts = get_auto_apply_discounts_for_basket(basket.id)
+            for discount in auto_apply_discounts:
+                apply_discount_to_basket(basket, discount, allow_finaid=True)
+
+            if discount_code:
+                try:
+                    discount = Discount.objects.get(discount_code=discount_code)
+                    apply_discount_to_basket(basket, discount)
+                except Discount.DoesNotExist:
+                    pass
+
+            apply_contract_discounts_to_basket(basket)
     except ProductBlockedError:
         return Response(
             {"error": "Product blocked from purchasing.", "product": product.id},
             status=status.HTTP_451_UNAVAILABLE_FOR_LEGAL_REASONS,
         )
-
-    auto_apply_discounts = get_auto_apply_discounts_for_basket(basket.id)
-    for discount in auto_apply_discounts:
-        apply_discount_to_basket(basket, discount, allow_finaid=True)
-
-    if discount_code:
-        try:
-            discount = Discount.objects.get(discount_code=discount_code)
-            apply_discount_to_basket(basket, discount)
-        except Discount.DoesNotExist:
-            pass
-
-    apply_contract_discounts_to_basket(basket)
 
     basket.refresh_from_db()
 
