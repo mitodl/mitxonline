@@ -1791,15 +1791,20 @@ def _apply_available_discount(
 ) -> None:
     """Apply available discount to the basket if one exists."""
 
+    from ecommerce.api import lock_basket  # noqa: PLC0415
+
     discount = _get_or_create_contract_discount(product, contract)
 
-    basket_discount = BasketDiscount.objects.create(
-        redemption_date=now_in_utc(),
-        redeemed_by=request.user,
-        redeemed_discount=discount,
-        redeemed_basket=basket,
-    )
-    basket_discount.save()
+    # Lock the basket before adding the discount, the same order fulfillment and
+    # the discount's tax signal take the locks in.
+    with transaction.atomic():
+        lock_basket(basket)
+        BasketDiscount.objects.create(
+            redemption_date=now_in_utc(),
+            redeemed_by=request.user,
+            redeemed_discount=discount,
+            redeemed_basket=basket,
+        )
 
 
 def apply_contract_discounts_to_basket(basket: Basket) -> list[BasketItem]:

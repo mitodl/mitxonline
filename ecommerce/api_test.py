@@ -1954,6 +1954,80 @@ def test_apply_discount_to_basket(user, better_discount, is_valid, _count):
         assert basket.discounts.filter(redeemed_discount=existing_discount).exists()
 
 
+def _assert_basket_locked_before_discount_writes(queries):
+    """
+    Assert the basket row was locked before any BasketDiscount query.
+
+    Fulfillment locks the basket and then deletes its discounts, so a discount
+    writer that locks a discount row first and the basket second (via the tax
+    signal) could deadlock with it.
+    """
+    sqls = [query["sql"] for query in queries]
+    lock_index = next(
+        (
+            index
+            for index, sql in enumerate(sqls)
+            if 'FROM "ecommerce_basket"' in sql and "FOR UPDATE" in sql
+        ),
+        None,
+    )
+    discount_index = next(
+        index for index, sql in enumerate(sqls) if '"ecommerce_basketdiscount"' in sql
+    )
+
+    assert lock_index is not None
+    assert lock_index < discount_index
+
+
+@pytest.mark.parametrize("has_existing_discount", [True, False])
+def test_apply_discount_to_basket_locks_the_basket_first(user, has_existing_discount):
+    """The basket is locked before its discount row is read or written."""
+    basket, _ = Basket.objects.get_or_create(user=user)
+    BasketItem.objects.create(
+        basket=basket,
+        product=ProductFactory.create(purchasable_object=CourseRunFactory.create()),
+        quantity=1,
+    )
+    if has_existing_discount:
+        BasketDiscount.objects.create(
+            redeemed_by=user,
+            redemption_date=now_in_utc(),
+            redeemed_discount=UnlimitedUseDiscountFactory.create(
+                amount=10, discount_type="percent-off"
+            ),
+            redeemed_basket=basket,
+        )
+    discount = UnlimitedUseDiscountFactory.create(
+        amount=50, discount_type="percent-off"
+    )
+
+    with CaptureQueriesContext(connection) as context:
+        apply_discount_to_basket(basket, discount)
+
+    assert basket.discounts.get().redeemed_discount == discount
+    _assert_basket_locked_before_discount_writes(context.captured_queries)
+
+
+def test_apply_user_discounts_locks_the_basket_first(user):
+    """The basket is locked before its discounts are cleared and replaced."""
+    basket, _ = Basket.objects.get_or_create(user=user)
+    BasketItem.objects.create(
+        basket=basket,
+        product=ProductFactory.create(purchasable_object=CourseRunFactory.create()),
+        quantity=1,
+    )
+    discount = UnlimitedUseDiscountFactory.create(
+        amount=50, discount_type="percent-off"
+    )
+    UserDiscount.objects.create(user=user, discount=discount)
+
+    with CaptureQueriesContext(connection) as context:
+        apply_user_discounts(basket)
+
+    assert basket.discounts.get().redeemed_discount == discount
+    _assert_basket_locked_before_discount_writes(context.captured_queries)
+
+
 def test_apply_discount_to_basket_prefers_a_full_credit_discount(user):
     """A discount that prices the item at $0.00 must win the best-price comparison."""
     run = CourseRunFactory.create()
