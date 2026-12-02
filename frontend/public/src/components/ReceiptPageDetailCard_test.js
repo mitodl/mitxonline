@@ -20,6 +20,7 @@ describe("ReceiptPageDetailCard", () => {
   const render = (lines, taxes) =>
     shallow(
       <ReceiptPageDetailCard
+        // $FlowFixMe: ORDER_RECEIPT_OBJECT is an untyped fixture that predates OrderReceipt
         orderReceipt={{ ...ORDER_RECEIPT_OBJECT, lines, taxes }}
         discounts={[]}
       />
