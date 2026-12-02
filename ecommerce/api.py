@@ -43,6 +43,7 @@ from ecommerce.constants import (
     ALL_PAYMENT_TYPES,
     ALL_REDEMPTION_TYPES,
     BASKET_UPDATE_ADD_ITEM,
+    BASKET_UPDATE_CHECKOUT,
     BASKET_UPDATE_CLAIM,
     CHECKOUT_CANCEL_ROUTE_MAP,
     CHECKOUT_RESULT_ROUTES_WITH_REFERENCE,
@@ -93,6 +94,7 @@ from ecommerce.models import (
     Basket,
     BasketDiscount,
     BasketItem,
+    BasketItemTax,
     Discount,
     DiscountProduct,
     DiscountRedemption,
@@ -109,6 +111,7 @@ from ecommerce.models import (
     UserDiscount,
 )
 from ecommerce.tasks import perform_downgrade_from_order
+from ecommerce.tax import calculate_tax_from_version, get_tax_rate_for_locations
 from flexiblepricing.api import determine_courseware_flexible_price_discount
 from hubspot_sync.task_helpers import sync_hubspot_cart_add, sync_hubspot_deal
 from location.constants import GEOLOCATION_TYPE_NONE
@@ -318,7 +321,18 @@ def generate_checkout_payload(  # noqa: PLR0913
     if preflight_error:
         return preflight_error
 
-    order = PendingOrder.create_from_basket(basket, gateway_type=gateway_type)
+    # Run the basket hooks once more: this records where the user is as they
+    # check out, and works out the tax again on the final prices (pre-flight
+    # can change the basket's discounts).
+    # Hold the basket lock from here until the order is created, so another
+    # request can't re-tax the basket while its tax is copied into the order.
+    checkout_update = BasketUpdate(operation=BASKET_UPDATE_CHECKOUT)
+    with transaction.atomic():
+        lock_basket(basket)
+        run_basket_pre_update_hooks(request, basket, checkout_update)
+        run_basket_post_update_hooks(request, basket, checkout_update)
+
+        order = PendingOrder.create_from_basket(basket, gateway_type=gateway_type)
     total_price = 0
 
     ip = get_client_ip(request)[0]
@@ -330,8 +344,11 @@ def generate_checkout_payload(  # noqa: PLR0913
         items=[],
     )
 
-    for line_item in order.lines.all():
+    for line_item in order.lines.prefetch_related("taxes"):
         field_dict = line_item.product_version.field_dict
+        # The gateway takes the line's total tax. CyberSource sends it in its
+        # tax fields; Stripe adds it to the line's price, as inclusive tax.
+        line_tax = line_item.tax_amount
         gateway_order.items.append(
             GatewayCartItem(
                 code=field_dict["content_type_id"],
@@ -339,10 +356,10 @@ def generate_checkout_payload(  # noqa: PLR0913
                 quantity=1,
                 sku=f"{field_dict['content_type_id']}-{field_dict['object_id']}",
                 unitprice=line_item.discounted_price,
-                taxable=0,
+                taxable=line_tax,
             )
         )
-        total_price += line_item.discounted_price
+        total_price += line_item.discounted_price + line_tax
 
     if total_price == 0:
         with transaction.atomic():
@@ -450,50 +467,53 @@ def apply_user_discounts(basket):
 
 def _apply_user_discounts_to_basket(basket, user):
     """Apply the user's financial assistance or user-tied discount to the basket."""
-    discount = None
+    with transaction.atomic():
+        # Lock the basket before touching its discounts (see apply_discount_to_basket).
+        lock_basket(basket)
+        discount = None
 
-    BasketDiscount.objects.filter(
-        redeemed_basket=basket,
-        redeemed_discount__payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
-    ).delete()
-    if BasketDiscount.objects.filter(redeemed_basket=basket).count() > 0:
-        return
-
-    # For multiple items, check each item for flexible pricing discounts
-    basket_items = BasketItem.objects.filter(basket=basket)
-    if basket_items.count() == 0:
-        return
-
-    # Use the first item's product for flexible pricing determination
-    # This maintains backward compatibility while supporting multiple items
-    product = basket_items.first().product
-    flexible_price_discount = determine_courseware_flexible_price_discount(
-        product, user
-    )
-    if flexible_price_discount:
-        discount = flexible_price_discount
-    else:
-        user_discount = UserDiscount.objects.filter(user=user).first()
-        if user_discount:
-            discount = user_discount.discount
-
-    if discount:
-        basket_products = basket.get_products()
-        # check for product specificity in the discount
-        if not check_discount_for_products(
-            discount, basket, basket_products
-        ) or not discount.is_redeemable_by(user, basket_products):
+        BasketDiscount.objects.filter(
+            redeemed_basket=basket,
+            redeemed_discount__payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
+        ).delete()
+        if BasketDiscount.objects.filter(redeemed_basket=basket).count() > 0:
             return
 
-        bd = BasketDiscount(
-            redeemed_basket=basket,
-            redemption_date=now_in_utc(),
-            redeemed_by=user,
-            redeemed_discount=discount,
-        )
-        bd.save()
+        # For multiple items, check each item for flexible pricing discounts
+        basket_items = BasketItem.objects.filter(basket=basket)
+        if basket_items.count() == 0:
+            return
 
-    return
+        # Use the first item's product for flexible pricing determination
+        # This maintains backward compatibility while supporting multiple items
+        product = basket_items.first().product
+        flexible_price_discount = determine_courseware_flexible_price_discount(
+            product, user
+        )
+        if flexible_price_discount:
+            discount = flexible_price_discount
+        else:
+            user_discount = UserDiscount.objects.filter(user=user).first()
+            if user_discount:
+                discount = user_discount.discount
+
+        if discount:
+            basket_products = basket.get_products()
+            # check for product specificity in the discount
+            if not check_discount_for_products(
+                discount, basket, basket_products
+            ) or not discount.is_redeemable_by(user, basket_products):
+                return
+
+            bd = BasketDiscount(
+                redeemed_basket=basket,
+                redemption_date=now_in_utc(),
+                redeemed_by=user,
+                redeemed_discount=discount,
+            )
+            bd.save()
+
+        return
 
 
 def fulfill_completed_order(
@@ -509,8 +529,14 @@ def fulfill_completed_order(
     )
     sync_hubspot_deal(order)
 
-    if basket and basket.compare_to_order(order):
-        basket.delete()
+    if basket:
+        # Lock the basket before deleting it. The delete cascades to the items
+        # first, while an add locks the basket and then its item; taking the
+        # locks in opposite orders could deadlock with a concurrent add.
+        with transaction.atomic():
+            lock_basket(basket)
+            if basket.compare_to_order(order):
+                basket.delete()
 
 
 def get_order_from_cybersource_payment_response(request):
@@ -748,34 +774,93 @@ def add_product_to_basket(
     - tuple[BasketItem, bool]: the item, and whether it was newly created
     """
 
-    run_basket_pre_update_hooks(
-        request,
-        basket,
-        BasketUpdate(operation=BASKET_UPDATE_ADD_ITEM, product=product),
-    )
-
     defaults = {}
     if quantity is not None:
         defaults["quantity"] = quantity
     if b2b_contract is not None:
         defaults["b2b_contract"] = b2b_contract
 
-    item, created = BasketItem.objects.update_or_create(
-        basket=basket,
-        product=product,
-        defaults=defaults,
-        create_defaults={"quantity": 1, **defaults},
-    )
+    # Concurrent adds to the same basket take turns, hooks and all.
+    with transaction.atomic():
+        lock_basket(basket)
 
-    run_basket_post_update_hooks(
-        request,
-        basket,
-        BasketUpdate(
-            operation=BASKET_UPDATE_ADD_ITEM, product=product, basket_item=item
-        ),
-    )
+        run_basket_pre_update_hooks(
+            request,
+            basket,
+            BasketUpdate(operation=BASKET_UPDATE_ADD_ITEM, product=product),
+        )
+
+        item, created = BasketItem.objects.update_or_create(
+            basket=basket,
+            product=product,
+            defaults=defaults,
+            create_defaults={"quantity": 1, **defaults},
+        )
+
+        run_basket_post_update_hooks(
+            request,
+            basket,
+            BasketUpdate(
+                operation=BASKET_UPDATE_ADD_ITEM, product=product, basket_item=item
+            ),
+        )
 
     return item, created
+
+
+def lock_basket(basket: Basket):
+    """
+    Lock the basket's row until the end of the current transaction.
+
+    Serializes changes to what's derived from the basket (such as its tax), so
+    concurrent requests for the same basket take turns. Must be called inside
+    a transaction; taking the lock again in the same transaction is a no-op.
+    """
+
+    Basket.objects.select_for_update().filter(pk=basket.pk).values_list(
+        "pk", flat=True
+    ).first()
+
+
+def recalculate_basket_tax(basket: Basket):
+    """
+    Work out the tax on each item in the basket, replacing what was there.
+
+    Whether the user is taxed, and at what rate, comes from the location
+    recorded on the basket (see the BasketLocation hook) and the "tax"
+    LocationFlags. Each item is taxed on its discounted price, so this runs
+    again whenever the basket changes: the BasketTax hook covers item changes
+    and checkout, and a BasketDiscount signal covers discount changes.
+
+    Args:
+    - basket (Basket): the basket to tax
+    """
+
+    with transaction.atomic():
+        # Two requests replacing the same basket's tax at once could each
+        # delete and then insert, leaving both sets; checkout would copy both
+        # into the order. Every tax writer takes the basket lock first.
+        lock_basket(basket)
+
+        # Read the rate under the lock, so a rate change made while this
+        # request waited for it is the one used.
+        tax_rate = get_tax_rate_for_locations(basket.user_locations)
+        version = tax_rate.current_version if tax_rate else None
+
+        BasketItemTax.objects.filter(basket_item__basket=basket).delete()
+
+        if version is None:
+            return
+
+        for item in basket.basket_items.select_related("product"):
+            # The item's discounted price reads its basket; reuse this one.
+            item.basket = basket
+            calculated = calculate_tax_from_version(
+                item.discounted_price, version, tax_rate=tax_rate
+            )
+            BasketItemTax.objects.create(
+                basket_item=item, **BasketItemTax.fields_from(calculated)
+            )
 
 
 ANONYMOUS_BASKET_SESSION_KEY = "anonymous_basket_id"
@@ -2037,30 +2122,36 @@ def apply_discount_to_basket(basket: Basket, discount: Discount, *, allow_finaid
     Keyword Args:
         allow_finaid (bool): Allow a financial assistance discount through.
     """
-    if discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
-        defaults = {
-            "redeemed_discount": discount,
-            "redemption_date": now_in_utc(),
-        }
+    with transaction.atomic():
+        # Lock the basket before reading or writing its discounts. The discount
+        # signal re-taxes the basket under this lock, and fulfillment takes it
+        # before deleting the discounts, so taking it after the discount row could
+        # deadlock with a payment callback.
+        lock_basket(basket)
+        if discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
+            defaults = {
+                "redeemed_discount": discount,
+                "redemption_date": now_in_utc(),
+            }
 
-        if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
-            found_better = False
+            if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
+                found_better = False
 
-            for item in basket.basket_items.all():
-                test_price = discount.discount_product(item.product, basket.user)
-                if test_price is not None and item.discounted_price >= test_price:
-                    found_better = True
-                    break
+                for item in basket.basket_items.all():
+                    test_price = discount.discount_product(item.product, basket.user)
+                    if test_price is not None and item.discounted_price >= test_price:
+                        found_better = True
+                        break
 
-            if not found_better:
-                return
+                if not found_better:
+                    return
 
-        BasketDiscount.objects.update_or_create(
-            redeemed_by=basket.user,
-            redeemed_basket=basket,
-            defaults=defaults,
-            create_defaults=defaults,
-        )
+            BasketDiscount.objects.update_or_create(
+                redeemed_by=basket.user,
+                redeemed_basket=basket,
+                defaults=defaults,
+                create_defaults=defaults,
+            )
 
 
 def create_verified_program_discount(program):
@@ -2267,8 +2358,11 @@ def create_verified_program_course_run_enrollment(request, courserun, program):
     basket = establish_basket(request)
 
     # Clearing the basket and adding the product is one change: if a hook
-    # refuses the product, the basket keeps what it had.
+    # refuses the product, the basket keeps what it had. Do it under the
+    # basket's lock, so a concurrent change to the basket can't land in between.
     with transaction.atomic():
+        lock_basket(basket)
+
         if basket.basket_items.count() > 0:
             # Stuff in the basket - clear it out first.
             basket.basket_items.all().delete()
