@@ -706,3 +706,13 @@ def test_product_admin_add_to_cart_link(client, admin_user):
         f'<a href="/cart/add?product_id={product.id}" target="_blank" '
         'rel="noopener">Add to cart</a>'
     ) in response.content.decode()
+
+
+def test_product_admin_no_cart_link_for_inactive_product(client, admin_user):
+    """Inactive products get no add-to-cart link, since checkout skips them."""
+    _login_admin(client, admin_user)
+    product = ProductFactory.create(is_active=False)
+
+    response = client.get(reverse("admin:ecommerce_product_changelist"))
+
+    assert f"product_id={product.id}" not in response.content.decode()

@@ -172,7 +172,14 @@ class ProductAdmin(VersionAdmin):
 
     @display(description="Add to cart")
     def add_to_cart_link(self, obj):
-        """Link that adds the product to the cart, opened in a new tab."""
+        """
+        Link that adds the product to the cart, opened in a new tab.
+
+        Inactive products get no link: the cart view empties the basket and
+        then skips inactive products, so the link would only clear the cart.
+        """
+        if not obj.is_active:
+            return self.get_empty_value_display()
         return format_html(
             '<a href="{}?{}" target="_blank" rel="noopener">Add to cart</a>',
             reverse("checkout-product"),
