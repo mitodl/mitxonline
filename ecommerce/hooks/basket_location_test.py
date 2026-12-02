@@ -1,10 +1,13 @@
 """Tests for the basket location hook."""
 
+from datetime import timedelta
+
 import pytest
 from django.contrib.auth.models import AnonymousUser
 from django.test import RequestFactory
+from mitol.common.utils.datetime import now_in_utc
 
-from ecommerce.constants import BASKET_UPDATE_ADD_ITEM
+from ecommerce.constants import BASKET_UPDATE_ADD_ITEM, BASKET_UPDATE_CHECKOUT
 from ecommerce.dataclasses import BasketUpdate
 from ecommerce.factories import BasketFactory, ProductFactory
 from ecommerce.hooks.basket_location import BasketLocation
@@ -110,3 +113,35 @@ def test_basket_location_hook_lookup_error(mocker, user, caplog):
     assert basket.location_source == GEOLOCATION_TYPE_NONE
     assert basket.location_determined_on is not None
     assert f"Couldn't determine the location for basket {basket.id}" in caplog.text
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_basket_location_hook_checkout(mocker, settings, user, stale):
+    """At checkout the hook re-locates a stale basket and keeps a fresh one."""
+
+    mock_locate = mocker.patch(
+        "location.api.determine_user_location",
+        return_value=[UserCalculatedLocation("IN", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")],
+    )
+    basket = BasketFactory.create(
+        user=user,
+        location_country_code="US",
+        location_source=GEOLOCATION_TYPE_GEOIP,
+        location_determined_on=now_in_utc()
+        - timedelta(
+            hours=settings.ECOMMERCE_BASKET_LOCATION_MAX_AGE_HOURS
+            + (1 if stale else -1)
+        ),
+    )
+    request = RequestFactory().get("/")
+    request.user = user
+
+    BasketLocation().basket_pre_update(
+        request=request,
+        basket=basket,
+        update=BasketUpdate(operation=BASKET_UPDATE_CHECKOUT),
+    )
+
+    basket.refresh_from_db()
+    assert mock_locate.called is stale
+    assert basket.location_country_code == ("IN" if stale else "US")
