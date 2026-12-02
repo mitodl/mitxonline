@@ -3,7 +3,7 @@
 from io import StringIO
 
 import pytest
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 
 from courses.factories import (
     CourseRunCertificateFactory,
@@ -101,17 +101,16 @@ def test_force_keeps_existing_credential_when_page_not_eligible(
 def test_force_keeps_existing_credential_when_signing_fails(
     signer, make_certificate, mock_certificate_page
 ):
-    """--force reports the failure and doesn't delete a credential it couldn't replace"""
+    """--force fails the run and doesn't delete a credential it couldn't replace"""
     mock_certificate_page()
     certificate = make_certificate()
     signer.side_effect = RuntimeError("signer down")
 
-    output = _run(certificate, "--force")
+    with pytest.raises(CommandError, match="Failed to backfill 1 of 1"):
+        _run(certificate, "--force")
 
     certificate.refresh_from_db()
     assert certificate.verifiable_credential.credential_data["old"] is True
-    assert "Failed to backfill" in output
-    assert "Backfilled" not in output
 
 
 def test_force_creates_credential_when_certificate_has_none(
@@ -141,6 +140,111 @@ def test_dry_run_changes_nothing(signer, make_certificate, mock_certificate_page
     assert certificate.verifiable_credential.credential_data["old"] is True
     assert "DRY RUN" in output
     assert "Backfilled" not in output
+
+
+@pytest.mark.parametrize("ids", ["", ",", " ", " , "])
+def test_requires_ids_or_uuid(ids):
+    """Without a usable --ids or --uuid the command fails"""
+    with pytest.raises(CommandError, match="either --ids or --uuid"):
+        call_command(
+            "backfill_verifiable_credentials",
+            "--type",
+            "program",
+            "--ids",
+            ids,
+            "--execute",
+        )
+
+
+def test_ids_without_type_fails():
+    """--ids without --type would select nothing, so the command fails instead"""
+    with pytest.raises(CommandError, match="--type"):
+        call_command(
+            "backfill_verifiable_credentials",
+            "--ids",
+            "some-program",
+            "--execute",
+        )
+
+
+def test_unknown_uuid_fails():
+    """A --uuid that matches no certificate fails instead of exiting cleanly"""
+    with pytest.raises(CommandError, match="No certificate found"):
+        call_command(
+            "backfill_verifiable_credentials",
+            "--uuid",
+            "00000000-0000-0000-0000-000000000000",
+            "--execute",
+        )
+
+
+def test_malformed_uuid_is_a_usage_error():
+    """A --uuid that is not a UUID is rejected as a usage error, not a traceback"""
+    with pytest.raises(CommandError, match="invalid UUID"):
+        call_command(
+            "backfill_verifiable_credentials",
+            "--uuid",
+            "not-a-uuid",
+            "--execute",
+        )
+
+
+def test_failed_certificate_does_not_stop_the_rest_but_fails_the_run(
+    signer, mock_certificate_page, program_selection
+):
+    """Every certificate is attempted; if any fail, the command raises at the end"""
+    mock_certificate_page()
+
+    def fail_first(payload):
+        if signer.call_count == 1:
+            msg = "signer down"
+            raise RuntimeError(msg)
+        return _signed(payload)
+
+    signer.side_effect = fail_first
+    err = StringIO()
+
+    with pytest.raises(CommandError, match="Failed to backfill 1 of 2"):
+        call_command(
+            "backfill_verifiable_credentials",
+            "--type",
+            "program",
+            "--ids",
+            program_selection["program"].readable_id,
+            "--execute",
+            stdout=StringIO(),
+            stderr=err,
+        )
+
+    assert signer.call_count == 2
+    assert "Failed to backfill certificate" in err.getvalue()
+    assert "signer down" in err.getvalue()
+    for certificate in program_selection["targets"]:
+        certificate.refresh_from_db()
+    credentials = [c.verifiable_credential for c in program_selection["targets"]]
+    assert sum(credential is not None for credential in credentials) == 1
+
+
+def test_failing_signer_is_still_throttled(
+    mocker, signer, make_certificate, mock_certificate_page
+):
+    """--sleep runs after a failed certificate too, so a down signer isn't hammered"""
+    mock_certificate_page()
+    sleep = mocker.patch(
+        "courses.management.commands.backfill_verifiable_credentials.time.sleep"
+    )
+    signer.side_effect = RuntimeError("signer down")
+
+    with pytest.raises(CommandError, match="Failed to backfill 1 of 1"):
+        _run(make_certificate(with_credential=False), "--sleep", "5")
+
+    sleep.assert_called_once_with(5.0)
+
+
+def test_negative_sleep_fails(make_certificate):
+    """A negative --sleep is rejected up front instead of failing every certificate"""
+    with pytest.raises(CommandError, match="--sleep"):
+        _call("--uuid", str(make_certificate().uuid), "--sleep", "-1")
 
 
 @pytest.fixture
@@ -314,3 +418,15 @@ def test_course_ids_with_no_matching_course_run_processes_nothing(
     for certificate in course_selection["targets"] + course_selection["others"]:
         certificate.refresh_from_db()
         assert certificate.verifiable_credential is None
+
+
+def test_program_ids_ignore_spaces_around_ids(signer, program_selection):
+    """Spaces after the commas do not stop a later id from matching"""
+    other_program = ProgramFactory.create()
+    other_certificate = ProgramCertificateFactory.create(program=other_program)
+    ids = f"{program_selection['program'].readable_id}, {other_program.readable_id}"
+
+    output = _run_by_ids("program", ids)
+
+    for certificate in [*program_selection["targets"], other_certificate]:
+        assert f"DRY RUN -- Would backfill certificate {certificate}" in output

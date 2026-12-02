@@ -169,6 +169,26 @@ class ProvisionedOrganizationSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class ProvisionedOrganizationDetailSerializer(ProvisionedOrganizationSerializer):
+    """
+    One organization, with whether its courseware ID prefix is locked.
+
+    contract_runs_exist costs two queries, so the list leaves it out.
+    """
+
+    contract_runs_exist = serializers.BooleanField(
+        read_only=True,
+        help_text=(
+            "Whether course runs have been added to the organization's "
+            "contracts, which locks org_key_prefix."
+        ),
+    )
+
+    class Meta(ProvisionedOrganizationSerializer.Meta):
+        fields = [*ProvisionedOrganizationSerializer.Meta.fields, "contract_runs_exist"]
+        read_only_fields = fields
+
+
 class CreateOrganizationSerializer(serializers.Serializer):
     """Request body for provisioning a new organization."""
 
@@ -203,6 +223,16 @@ class UpdateOrganizationSerializer(serializers.Serializer):
     description = serializers.CharField(required=False, allow_blank=True)
     redirect_url = serializers.CharField(required=False, allow_blank=True)
     domains = serializers.ListField(child=serializers.CharField(), required=False)
+    org_key_prefix = serializers.CharField(
+        max_length=30,
+        required=False,
+        allow_blank=True,
+        validators=[RegexValidator(ORG_KEY_PATTERN, ORG_KEY_PATTERN_MESSAGE)],
+        help_text=(
+            "Courseware ID prefix. Changeable only until the organization has a "
+            "contract run; blank means no prefix."
+        ),
+    )
 
     def validate(self, attrs):
         """Reject any attempt to change the immutable org key."""

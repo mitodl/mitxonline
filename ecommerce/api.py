@@ -354,13 +354,35 @@ def generate_checkout_payload(  # noqa: PLR0913
             "order_id": order.id,
         }
 
-    payload = PaymentGateway.start_payment(
+    start_payment_args = (
         gateway_type,
         gateway_order,
         get_checkout_success_url(gateway_type, order.reference_number),
         get_checkout_cancel_url(gateway_type, order.reference_number),
-        merchant_fields=[basket.id],
     )
+    try:
+        payload = PaymentGateway.start_payment(
+            *start_payment_args, merchant_fields=[basket.id]
+        )
+    except stripe.InvalidRequestError:
+        if not (
+            gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE
+            and settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES
+        ):
+            raise
+
+        # Stripe may have rejected the default payment method types (a typo, a
+        # type that isn't enabled on the account, or types that can't be used
+        # together). Try again without them, so the learner can still pay with
+        # the methods set up in the Stripe dashboard. If that isn't why Stripe
+        # rejected the session, this raises again.
+        log.exception(
+            "Stripe rejected the CheckoutSession for order %s; retrying without the default payment method types, which need fixing in the admin",
+            order.reference_number,
+        )
+        payload = PaymentGateway.start_payment(
+            *start_payment_args, merchant_fields=[basket.id], payment_method_types=[]
+        )
 
     if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
         # We will have gotten a CheckoutSession object from start_payment above.
@@ -1154,7 +1176,7 @@ def downgrade_learner_from_order(order_id):
     # them back into the course as an audit learner. (See ticket #3696.)
     active_runs = [
         run
-        for run in order.purchased_runs
+        for run in order.enrolled_paid_runs
         if CourseRunEnrollment.objects.filter(user=order.purchaser, run=run).exists()
     ]
 
@@ -1198,7 +1220,7 @@ def unenroll_learner_from_order(order_id):
     """
     order = Order.objects.get(pk=order_id)
 
-    for run in order.purchased_runs:
+    for run in order.enrolled_paid_runs:
         for enrollment in run.enrollments.filter(user=order.purchaser).all():
             try:
                 if (
@@ -2349,12 +2371,81 @@ def process_stripe_checkout_completed(event):
             status_obj["status"],
             status_obj["action_reason"],
         )
+    elif order.state in [
+        OrderStatus.FULFILLED,
+        OrderStatus.REFUNDED,
+        OrderStatus.PARTIALLY_REFUNDED,
+    ]:
+        # completed and async_payment_succeeded can both see a paid session,
+        # so whichever arrives second has nothing to do.
+        log.info(
+            "process_stripe_checkout_completed: session %s for order %s is paid, but the order is already %s",
+            session_id,
+            order_reference_number,
+            order.state,
+        )
+    elif order.state != OrderStatus.PENDING:
+        # The learner paid, but the order was canceled (e.g. by staff in the
+        # admin), declined or errored first, so it can't be fulfilled. Stripe
+        # won't retry a 200, so this has to be loud enough for someone to
+        # refund the payment.
+        log.error(
+            "process_stripe_checkout_completed: session %s for order %s is paid, but the order is %s, so it can't be fulfilled; the payment needs refunding",
+            session_id,
+            order_reference_number,
+            order.state,
+        )
     else:
         basket = Basket.objects.filter(user=order.purchaser).first()
 
         fulfill_completed_order(order, event.to_dict(for_json=True), basket)
 
         order.refresh_from_db()
+
+    return order
+
+
+def process_stripe_checkout_async_payment_failed(event):
+    """
+    Process the checkout async payment failed event.
+
+    Delayed payment methods complete the checkout session before the payment
+    clears. If the payment then fails, the session won't expire, so the
+    pending order is marked as errored here.
+    """
+
+    checkout_session = process_stripe_checkout_session_event(event)
+
+    order_reference_number = checkout_session.client_reference_id
+    session_id = checkout_session.id
+
+    order = Order.objects.filter(reference_number=order_reference_number).first()
+    StripeEventLog.objects.filter(event_id=event.id).update(related_order=order)
+
+    if not order:
+        log.error(
+            "process_stripe_checkout_async_payment_failed: session %s for order %s has no matching order",
+            session_id,
+            order_reference_number,
+        )
+        return False
+
+    if order.state != OrderStatus.PENDING:
+        log.warning(
+            "process_stripe_checkout_async_payment_failed: session %s for order %s failed, but the order is already %s",
+            session_id,
+            order_reference_number,
+            order.state,
+        )
+        return order
+
+    log.info(
+        "process_stripe_checkout_async_payment_failed: delayed payment for session %s (order %s) failed",
+        session_id,
+        order_reference_number,
+    )
+    order.get_object_flow().errored(api_response_data=event.to_dict(for_json=True))
+    order.refresh_from_db()
 
     return order
 
@@ -2380,13 +2471,23 @@ def process_stripe_checkout_expired(event):
         session_id,
         order_reference_number,
     )
+    order = Order.objects.filter(reference_number=order_reference_number).first()
+
+    if not order:
+        # Not every session belongs to an order: the payment method type admin
+        # creates one to check the defaults with Stripe, then expires it.
+        log.warning(
+            "process_stripe_checkout_expired: session %s for order %s has no matching order, ignoring",
+            session_id,
+            order_reference_number,
+        )
+        return False
+
     log.warning(
         "process_stripe_checkout_expired: checkout session %s for order %s expired - cancelling the in-flight order",
         session_id,
         order_reference_number,
     )
-
-    order = Order.objects.filter(reference_number=order_reference_number).get()
     StripeEventLog.objects.filter(event_id=event.id).update(related_order=order)
 
     order.get_object_flow().cancel(api_response_data=event.to_dict(for_json=True))

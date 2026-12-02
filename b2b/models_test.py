@@ -643,6 +643,23 @@ def test_contract_wagtail_editor_is_read_only(admin_client):
     assert "contract_programs" not in form.formsets
 
 
+def test_linking_a_program_queues_its_runs_without_a_prefix(mocker):
+    """
+    The task reads the organization's prefix when it runs.
+
+    A prefix passed at queue time would win over one corrected while the task
+    waits, and build the runs with the old prefix.
+    """
+
+    queued = mocker.patch("b2b.tasks.create_program_contract_runs.delay")
+    contract = ContractPageFactory.create()
+    program = ProgramFactory.create()
+
+    ContractProgramItem(contract=contract, program=program, sort_order=0).save()
+
+    queued.assert_called_once_with(contract.id, program.id)
+
+
 def test_publishing_a_contract_revision_keeps_its_programs_and_their_order(mocker):
     """A Wagtail publish can't add, drop or reorder a contract's programs."""
 

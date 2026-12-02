@@ -39,7 +39,7 @@ from b2b.constants import (
     PROVISIONING_ACTION_ORG_UPDATED,
 )
 from b2b.exceptions import SourceCourseIncompleteError
-from courses.models import Program
+from courses.models import CourseRun, Program
 from main.models import AuditModel, ValidateOnSaveMixin
 from main.utils import keycloak_realm_url
 from variants.models import SupportedVariant
@@ -307,6 +307,27 @@ class OrganizationPage(Page):
             data_after={"sso_organization_id": str(after) if after else None},
         )
 
+    def contract_runs_exist(self):
+        """
+        Whether a course run locks this organization's courseware ID prefix.
+
+        A run counts if it is linked to one of the organization's contracts, or
+        if its courseware ID starts with the prefix and key, which catches runs
+        unlinked from a contract after they were built. These are two queries
+        rather than one OR across the contract join, because the OR stops
+        Postgres from using the courseware_id index and it scans every run.
+        all_objects, because CourseRun.objects hides source runs, which can be
+        attached to a contract as they are.
+        """
+
+        runs = CourseRun.all_objects
+        return (
+            runs.filter(b2b_contracts__organization=self).exists()
+            or runs.filter(
+                courseware_id__startswith=f"course-v1:{self.org_key_prefix}{self.org_key}+"
+            ).exists()
+        )
+
     def get_learners(self):
         """Get the learners associated with this organization."""
 
@@ -513,11 +534,9 @@ class ContractProgramItem(Orderable):
         if is_new and not skip_run_creation:
             from b2b.tasks import create_program_contract_runs  # noqa: PLC0415
 
-            create_program_contract_runs.delay(
-                self.contract.id,
-                self.program.id,
-                org_prefix=self.contract.organization.org_key_prefix,
-            )
+            # No org_prefix: the task reads the organization's prefix when it
+            # runs, so a prefix corrected while it is queued is the one used.
+            create_program_contract_runs.delay(self.contract.id, self.program.id)
             log.info(
                 "Queued contract run creation for program %s in contract %s",
                 self.program.id,

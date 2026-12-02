@@ -39,7 +39,7 @@ from main.env import get_float
 from main.sentry import init_sentry
 from openapi.settings_spectacular import open_spectacular_settings
 
-VERSION = "2026.11.24.1"
+VERSION = "2026.11.30.1"
 
 log = logging.getLogger()
 
@@ -777,6 +777,24 @@ LOGGING["handlers"]["mail_admins"] = {
 }
 LOGGING["loggers"]["django.request"]["handlers"].append("mail_admins")
 
+# django.template logs every failed template variable lookup at DEBUG with a full
+# traceback. Wagtail and Django admin templates rely on missing variables
+# rendering as empty, so letting this logger inherit DJANGO_LOG_LEVEL=DEBUG
+# floods the console. With DEBUG=True, structlog's rich traceback formatter also
+# renders every frame's locals, which slows each request to a crawl. Keep it
+# quiet by default; set DJANGO_TEMPLATE_LOG_LEVEL=DEBUG to see these lookups.
+# Applied in main.apps.RootConfig.ready(), because mitol-django-observability
+# re-runs dictConfig in its own ready() and resets any django.* child logger
+# configured here.
+DJANGO_TEMPLATE_LOG_LEVEL = get_string(
+    name="DJANGO_TEMPLATE_LOG_LEVEL",
+    default="INFO",
+    description=(
+        "The log level for django.template. DEBUG logs a traceback for every "
+        "missing template variable."
+    ),
+).upper()
+
 # server-status
 STATUS_TOKEN = get_string(
     name="STATUS_TOKEN", default="", description="Token to access the status API."
@@ -1380,6 +1398,21 @@ OPENEDX_COURSES_SERVICE_WORKER_CLIENT_SECRET = get_string(
     name="OPENEDX_COURSES_SERVICE_WORKER_CLIENT_SECRET",
     default=OPENEDX_API_CLIENT_SECRET,
     description="OAuth2 client secret for retirement service worker",
+)
+
+OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_ID = get_string(
+    name="OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_ID",
+    default=None,
+    description=(
+        "OAuth2 client id whose client-credentials JWT manages enrollments through the "
+        "Open edX v2 enrollment API. The application's user must be global staff. When "
+        "unset, enrollments use the v1 API with OPENEDX_SERVICE_WORKER_API_TOKEN."
+    ),
+)
+OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_SECRET = get_string(
+    name="OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_SECRET",
+    default=None,
+    description="OAuth2 client secret for OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_ID",
 )
 
 EDX_API_CLIENT_TIMEOUT = get_int(

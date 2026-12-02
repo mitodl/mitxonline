@@ -12,14 +12,18 @@ from django.shortcuts import render
 from django.urls import reverse
 from django.views.generic import TemplateView
 from mitol.common.admin import TimestampedModelAdmin
-from mitol.payment_gateway.models import StripeWebhookSecret, StripeWebhookSecretRoute
+from mitol.payment_gateway.models import (
+    StripePaymentMethodType,
+    StripeWebhookSecret,
+    StripeWebhookSecretRoute,
+)
 from reversion.admin import VersionAdmin
 from viewflow import fsm
 
 from ecommerce.api import refund_order
 from ecommerce.constants import REDEMPTION_TYPE_INTERNAL
 from ecommerce.discount_sources import fulfilled_redemptions_funded_by
-from ecommerce.forms import AdminRefundOrderForm
+from ecommerce.forms import AdminRefundOrderForm, StripePaymentMethodTypeAdminForm
 from ecommerce.models import (
     Basket,
     BasketDiscount,
@@ -637,3 +641,51 @@ class StripeWebhookSecretAdmin(admin.ModelAdmin):
         """Return the all_objects manager."""
 
         return StripeWebhookSecret.all_objects
+
+
+@admin.register(StripePaymentMethodType)
+class StripePaymentMethodTypeAdmin(admin.ModelAdmin):
+    """Admin for the StripePaymentMethodType model from payment_gateway."""
+
+    model = StripePaymentMethodType
+    form = StripePaymentMethodTypeAdminForm
+    list_display = [
+        "name",
+        "gateway",
+        "is_default",
+        "display_stripe_type",
+        "display_stripe_id",
+        "problems",
+    ]
+    list_filter = [
+        "is_default",
+    ]
+
+    @staticmethod
+    def _gateway_data(obj):
+        """
+        Return the gateway data, or an empty dict if it isn't a JSON object.
+
+        The model's stripe_type/stripe_id properties raise TypeError on
+        non-object data, which would take down the whole changelist.
+        """
+
+        return obj.gateway_data if isinstance(obj.gateway_data, dict) else {}
+
+    @admin.display(description="Stripe type")
+    def display_stripe_type(self, obj):
+        """Return the Stripe type without failing on bad gateway data."""
+
+        return self._gateway_data(obj).get("type") or "-"
+
+    @admin.display(description="Stripe ID")
+    def display_stripe_id(self, obj):
+        """Return the Stripe ID without failing on bad gateway data."""
+
+        return self._gateway_data(obj).get("id") or "-"
+
+    @admin.display(description="Problems")
+    def problems(self, obj):
+        """Flag rows whose gateway data checkout would skip."""
+
+        return " ".join(obj.get_validation_errors()) or "-"

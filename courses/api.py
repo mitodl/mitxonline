@@ -44,7 +44,6 @@ from rest_framework.status import (
 
 from cms.api import create_default_courseware_page
 from compliance.api import (
-    get_unresolved_export_compliance_decline,
     verify_user_with_exports,
 )
 from compliance.exceptions import (
@@ -608,27 +607,6 @@ def _verify_exports_compliance_for_enrollment(user, courseware_object) -> None:
     raise ExportComplianceError(user, result.decision, result.reason_code)
 
 
-def _verify_no_export_compliance_decline(user, courseware_object) -> None:
-    """Refuse a user CyberSource declined, without running a new check."""
-    if not is_enabled(
-        features.EXPORT_COMPLIANCE_CHECK_ENABLED,
-        default=False,
-        opt_unique_id=user.global_id,
-    ):
-        return
-
-    decline = get_unresolved_export_compliance_decline(user)
-    if decline is not None:
-        log.warning(
-            "Prior export compliance decline blocks enrollment for user=%s "
-            "courseware_object=%s: reason_code=%r",
-            user.id,
-            courseware_object,
-            decline.reason_code,
-        )
-        raise ExportComplianceError(user, decline.decision, decline.reason_code)
-
-
 @dataclass(frozen=True)
 class EnrollmentEligibility:
     """Whether a user may enroll in a courseware object, and why not if they can't."""
@@ -1031,6 +1009,9 @@ def defer_enrollment(  # noqa: C901
         force (bool): If True, the deferral will be completed even if the current enrollment is inactive
             or the desired enrollment is in a different course
 
+    Deferrals are done by support for a learner who is already enrolled, so
+    they skip the export compliance check, including any prior decline on file.
+
     Returns:
         (CourseRunEnrollment, CourseRunEnrollment): The deactivated enrollment paired with the
             new enrollment that was the target of the deferral
@@ -1046,10 +1027,6 @@ def defer_enrollment(  # noqa: C901
     )
 
     if to_run is None:
-        if not from_enrollment.active:
-            # create_run_enrollments reactivates an inactive enrollment, so this
-            # grants access like enrolling in a new run would.
-            _verify_no_export_compliance_decline(user, from_enrollment.run)
         deferred_enrollments, _ = create_run_enrollments(
             user=user,
             runs=[from_enrollment.run],
@@ -1084,13 +1061,6 @@ def defer_enrollment(  # noqa: C901
             f"Cannot defer to a course run of a different course ('{from_enrollment.run.course.title}' -> '{to_run.course.title}'). "  # noqa: EM102
             "Set force=True to defer anyway."
         )
-
-    # Support-initiated, so the learner isn't there to complete their profile:
-    # skip the live check (hq#13766). Their next self-service enrollment goes
-    # through the normal check (possibly using a cached result). This happens
-    # before the existing deferment check so even if the learner already has a
-    # deferment we catch that they failed the export check.
-    _verify_no_export_compliance_decline(user, to_run)
 
     if already_deferred_from:
         # check if user was already enrolled in verified track
@@ -2797,7 +2767,7 @@ def get_verifiable_credentials_payload(
                     "narrative": narrative
                 },
                 "description": cert_page_description
-                or f"{user_name} has successfully completed all modules and earned a {achievement_type} Certificate in {certificate_name}.",
+                or f"The learner has successfully completed all modules and earned a {achievement_type} Certificate in {certificate_name}.",
                 "name": certificate_name,
             },
         },

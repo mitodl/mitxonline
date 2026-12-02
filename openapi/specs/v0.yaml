@@ -949,7 +949,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '409':
           content:
@@ -981,7 +981,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '502':
           content:
@@ -1017,9 +1017,15 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisioningDetail'
+          description: ''
+        '409':
           content:
             application/json:
               schema:
@@ -1096,7 +1102,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
     delete:
       operationId: b2b_provisioning_organizations_logo_destroy
@@ -1115,7 +1121,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
   /api/v0/b2b/provisioning/organizations/{org_key}/onboarding/:
     post:
@@ -8283,6 +8289,15 @@ components:
           items:
             type: string
             minLength: 1
+        org_key_prefix:
+          description: Courseware ID prefix. Changeable only until the organization
+            has a contract run; blank means no prefix.
+          oneOf:
+          - type: string
+            pattern: ^[A-Za-z0-9_.\-]+$
+            maxLength: 30
+          - type: string
+            maxLength: 0
     PatchedUserDiscountMetaRequest:
       type: object
       description: Serializes UserDiscount but only allows depth = 1
@@ -8691,6 +8706,93 @@ components:
             $ref: '#/components/schemas/OrganizationIdentityProvider'
           readOnly: true
       required:
+      - description
+      - domains
+      - id
+      - identity_providers
+      - logo
+      - name
+      - onboarding
+      - org_key
+      - org_key_prefix
+      - redirect_url
+      - slug
+      - sso_organization_id
+    ProvisionedOrganizationDetail:
+      type: object
+      description: |-
+        One organization, with whether its courseware ID prefix is locked.
+
+        contract_runs_exist costs two queries, so the list leaves it out.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        name:
+          type: string
+          readOnly: true
+          description: The name of the organization
+        org_key:
+          type: string
+          readOnly: true
+          description: The short key used for the organization (for edX).
+        org_key_prefix:
+          type: string
+          readOnly: true
+          description: Prepended to the org key in courseware IDs, e.g. UAI_. Blank
+            means no prefix.
+        description:
+          type: string
+          readOnly: true
+          description: Any useful extra information about the organization
+        logo:
+          type: string
+          format: uri
+          nullable: true
+          readOnly: true
+          description: The organization's logo. Will be displayed in the app in various
+            places.
+        slug:
+          type: string
+          readOnly: true
+          description: The name of the page as it will appear in URLs e.g http://domain.com/blog/[my-slug]/
+          pattern: ^[-\w]+$
+        sso_organization_id:
+          type: string
+          format: uuid
+          readOnly: true
+          nullable: true
+          title: Organization SSO ID
+          description: The UUID for the organization in the SSO provider.
+        domains:
+          type: array
+          items:
+            type: string
+          nullable: true
+          description: Return the organization's Keycloak domains, if they were fetched.
+          readOnly: true
+        redirect_url:
+          type: string
+          nullable: true
+          description: Return the organization's Keycloak redirect URL, if it was
+            fetched.
+          readOnly: true
+        onboarding:
+          allOf:
+          - $ref: '#/components/schemas/OrganizationOnboarding'
+          readOnly: true
+        identity_providers:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationIdentityProvider'
+          readOnly: true
+        contract_runs_exist:
+          type: boolean
+          readOnly: true
+          description: Whether course runs have been added to the organization's contracts,
+            which locks org_key_prefix.
+      required:
+      - contract_runs_exist
       - description
       - domains
       - id
