@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
     dependencies = [
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
-        ("b2b", "0037_contractpage_default_manager"),
+        ("b2b", "0038_identity_provider_adoption"),
     ]
 
     operations = [
