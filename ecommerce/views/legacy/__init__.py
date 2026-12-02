@@ -1176,16 +1176,17 @@ class CheckoutProductView(RedirectView):
             api.create_verified_program_course_run_enrollment(
                 self.request, run, program_enrollment.program
             )
+        except (CountryBlockedError, ExportComplianceError):
+            # Restoring a run the learner already paid for enrolls directly, so
+            # a block surfaces as these rather than as a checkout result. The
+            # cause is logged where it's raised.
+            return None
         except (
             VerifiedProgramNoEnrollmentError,
             VerifiedProgramCourseNotInProgramError,
             VerifiedProgramNoProductError,
             VerifiedProgramInvalidBasketError,
             VerifiedProgramInvalidOrderError,
-            # Restoring a run the learner already paid for enrolls directly, so
-            # a block surfaces as these rather than as a checkout result.
-            CountryBlockedError,
-            ExportComplianceError,
         ):
             log.exception(
                 "Failed to create verified program course enrollment for user id %s, run %s",
@@ -1280,11 +1281,7 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
             try:
                 restored = api.restore_paid_course_run_enrollment(request.user, run)
             except (CountryBlockedError, ExportComplianceError):
-                log.exception(
-                    "Couldn't restore the paid enrollment for user id %s, run %s",
-                    request.user.id,
-                    run.courseware_id,
-                )
+                # The cause is logged where it's raised.
                 return False
             if restored is None:
                 return False

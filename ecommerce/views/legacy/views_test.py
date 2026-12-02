@@ -25,7 +25,8 @@ from reversion.models import Version
 
 from b2b.factories import ContractPageFactory
 from compliance.api import verify_user_with_exports
-from compliance.exceptions import ExportComplianceDataError
+from compliance.exceptions import ExportComplianceDataError, ExportComplianceError
+from courses.exceptions import CountryBlockedError
 from courses.factories import (
     CourseRunEnrollmentFactory,
     CourseRunFactory,
@@ -1013,11 +1014,15 @@ def test_checkout_product_restores_paid_run_set_to_audit(user, user_client):
 
 @pytest.mark.dont_mock_enrollments
 @pytest.mark.skip_nplusone_check
-def test_checkout_product_paid_run_restore_blocked_uses_cart(mocker, user, user_client):
+@pytest.mark.parametrize("block", ["country", "export_compliance"])
+def test_checkout_product_paid_run_restore_blocked_uses_cart(
+    mocker, caplog, user, user_client, block
+):
     """
     If restoring a paid run's verified enrollment is refused by the country
-    block, /cart/add falls back to the cart (which explains the block) rather
-    than returning a 500.
+    block or the export compliance check, /cart/add falls back to the cart
+    rather than returning a 500. It logs no error, since the block is logged
+    where it's raised.
     """
     program = ProgramFactory.create()
     course_run = CourseRunFactory.create()
@@ -1038,7 +1043,14 @@ def test_checkout_product_paid_run_restore_blocked_uses_cart(mocker, user, user_
     CourseRunEnrollment.objects.filter(user=user, run=course_run).update(
         enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
     )
-    mocker.patch("courses.models.Course.is_country_blocked", return_value=True)
+    if block == "country":
+        mocker.patch("courses.models.Course.is_country_blocked", return_value=True)
+    else:
+        mocker.patch(
+            "courses.api._verify_exports_compliance_for_enrollment",
+            side_effect=ExportComplianceError(user, "REJECT", "DECLINED"),
+        )
+    caplog.clear()
 
     resp = user_client.get(reverse("checkout-product"), params)
 
@@ -1046,6 +1058,56 @@ def test_checkout_product_paid_run_restore_blocked_uses_cart(mocker, user, user_
     assert resp.url == reverse("cart")
     enrollment = CourseRunEnrollment.objects.get(user=user, run=course_run)
     assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.dont_mock_enrollments
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        lambda user, run: CountryBlockedError(user, run.course),
+        lambda user, _run: ExportComplianceError(user, "REJECT", "DECLINED"),
+    ],
+    ids=["country", "export_compliance"],
+)
+def test_checkout_paid_run_restore_blocked_keeps_duplicate_message(
+    mocker, caplog, user, user_client, make_error
+):
+    """
+    If restoring a paid run from the cart is blocked, checkout keeps the
+    duplicate-purchase message and logs no error, since the block is logged
+    where it's raised.
+    """
+    course_run = CourseRunFactory.create()
+    with reversion.create_revision():
+        product = ProductFactory.create(purchasable_object=course_run)
+    PaidCourseRun.objects.create(
+        user=user,
+        course_run=course_run,
+        order=OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED),
+    )
+    CourseRunEnrollment.objects.create(
+        user=user, run=course_run, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+    )
+    basket = BasketFactory.create(user=user)
+    BasketItem.objects.create(basket=basket, product=product)
+    mocker.patch(
+        "ecommerce.api.restore_paid_course_run_enrollment",
+        side_effect=make_error(user, course_run),
+    )
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    assert resp.status_code == 302
+    assert resp.url == reverse("cart")
+    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
+        {"type": USER_MSG_TYPE_ENROLL_DUPLICATED}
+    )
+    enrollment = CourseRunEnrollment.objects.get(user=user, run=course_run)
+    assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    assert BasketItem.objects.filter(basket=basket).exists()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 @pytest.mark.dont_mock_enrollments
