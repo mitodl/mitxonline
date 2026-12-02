@@ -3,8 +3,8 @@ import operator as op
 import random
 import uuid
 from datetime import datetime, timedelta
-from types import SimpleNamespace
 from decimal import Decimal
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import freezegun
