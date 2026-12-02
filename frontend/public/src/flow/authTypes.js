@@ -57,12 +57,6 @@ export type ExtendedLegalAddress = LegalAddress & {
   email: string
 }
 
-export type UnusedCoupon = {
-  coupon_code: string,
-  product_id: number,
-  expiration_date: string
-}
-
 export type UserProfile = {
   gender: ?string,
   year_of_birth: number,

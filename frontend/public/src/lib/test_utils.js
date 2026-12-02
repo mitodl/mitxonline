@@ -23,11 +23,6 @@ export const assertIsJust = (m: Maybe, val: any) => {
 export const findFormikFieldByName = (wrapper: any, name: string) =>
   wrapper.find("Field").filterWhere(node => node.prop("name") === name)
 
-export const findFormikErrorByName = (wrapper: any, name: string) =>
-  wrapper
-    .find("FormikConnect(ErrorMessageImpl)")
-    .filterWhere(node => node.prop("name") === name)
-
 export const getDisabledProp = (inner: any, name: string) =>
   inner.find(`${name}`).at(0).prop("disabled")
 
@@ -55,7 +50,5 @@ export const getComponentWithContext = (
 }
 
 export const shouldIf = (tf: boolean) => (tf ? "should" : "should not")
-
-export const shouldIfGt0 = (num: number) => shouldIf(num > 0)
 
 export const isIf = (tf: boolean) => (tf ? "is" : "is not")
