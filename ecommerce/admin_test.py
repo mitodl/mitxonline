@@ -15,12 +15,14 @@ from mitol.payment_gateway.models import StripePaymentMethodType
 from reversion.models import Version
 from stripe import APIConnectionError, InvalidRequestError
 
-from courses.factories import CourseRunFactory
+from courses.factories import CourseRunFactory, ProgramFactory
 from ecommerce.admin import DiscountAdmin
 from ecommerce.factories import (
     DiscountRedemptionFactory,
     InternalDiscountFactory,
     OrderFactory,
+    ProductFactory,
+    ProgramProductFactory,
     UnlimitedUseDiscountFactory,
 )
 from ecommerce.models import Discount, OrderStatus, Product
@@ -640,3 +642,67 @@ def test_stripe_payment_method_type_admin_default_not_checked(  # noqa: PLR0913
     _post_default_method(client, stripe_type, stripe_id, is_default=is_default)
 
     mock_stripe_gateway.prepare_checkout.assert_not_called()
+
+
+@pytest.fixture
+def filter_products():
+    """Products covering each zero-value and B2B combination."""
+    return {
+        "paid_run": ProductFactory.create(price=10),
+        "free_run": ProductFactory.create(price=0),
+        "b2b_run": ProductFactory.create(
+            price=0, purchasable_object=CourseRunFactory.create(b2b_only=True)
+        ),
+        "paid_program": ProgramProductFactory.create(price=20),
+        "b2b_program": ProgramProductFactory.create(
+            price=30, purchasable_object=ProgramFactory.create(b2b_only=True)
+        ),
+        "inactive_free": ProductFactory.create(price=0, is_active=False),
+    }
+
+
+def _changelist_ids(client, params):
+    """Return the ids of the products the admin changelist shows for params."""
+    response = client.get(reverse("admin:ecommerce_product_changelist"), params)
+    assert response.status_code == 200
+    return {product.id for product in response.context["cl"].result_list}
+
+
+@pytest.mark.parametrize(
+    ("param", "value", "expected"),
+    [
+        ("zero_value", "yes", {"free_run", "b2b_run", "inactive_free"}),
+        ("zero_value", "no", {"paid_run", "paid_program", "b2b_program"}),
+        ("b2b", "yes", {"b2b_run", "b2b_program"}),
+        ("b2b", "no", {"paid_run", "free_run", "paid_program", "inactive_free"}),
+    ],
+)
+def test_product_admin_filters(  # noqa: PLR0913
+    client, admin_user, filter_products, param, value, expected
+):
+    """The zero-value and B2B filters show only the matching products."""
+    _login_admin(client, admin_user)
+
+    assert _changelist_ids(client, {param: value}) == {
+        filter_products[key].id for key in expected
+    }
+
+
+def test_product_admin_filters_all(client, admin_user, filter_products):
+    """With no filter selected every product is listed, inactive ones included."""
+    _login_admin(client, admin_user)
+
+    assert _changelist_ids(client, {}) == {p.id for p in filter_products.values()}
+
+
+def test_product_admin_add_to_cart_link(client, admin_user):
+    """Each product row links to the cart-add URL, opening in a new tab."""
+    _login_admin(client, admin_user)
+    product = ProductFactory.create()
+
+    response = client.get(reverse("admin:ecommerce_product_changelist"))
+
+    assert (
+        f'<a href="/cart/add?product_id={product.id}" target="_blank" '
+        'rel="noopener">Add to cart</a>'
+    ) in response.content.decode()
