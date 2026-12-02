@@ -98,6 +98,8 @@ from ecommerce.constants import (
     STRIPE_CHECKOUT_SESSION_STATUS_EXPIRED,
     STRIPE_CHECKOUT_SESSION_STATUS_OPEN,
     STRIPE_EVENT_CHARGE_REFUND_UPDATED,
+    STRIPE_EVENT_CHECKOUT_SESSION_ASYNC_PAYMENT_SUCCEEDED,
+    STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED,
     STRIPE_EVENT_CHECKOUT_SESSION_EXPIRED,
     STRIPE_EVENT_REFUND_UPDATED,
     STRIPE_OBJECT_CHECKOUT_SESSION,
@@ -3126,16 +3128,28 @@ def test_process_stripe_checkout_completed(  # noqa: PLR0913
         assert updated_order.state == OrderStatus.ERRORED
 
 
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED,
+        STRIPE_EVENT_CHECKOUT_SESSION_ASYNC_PAYMENT_SUCCEEDED,
+    ],
+)
 @pytest.mark.parametrize("payment_method_types_enabled", [True, False])
 def test_process_stripe_checkout_completed_custom_payment_method(
-    mocker, settings, bootstrapped_verified_program, payment_method_types_enabled
+    mocker,
+    settings,
+    bootstrapped_verified_program,
+    payment_method_types_enabled,
+    event_type,
 ):
     """
     A custom payment method (e.g. PayPal) checkout has no PaymentIntent, just a
     PaymentRecord. The order should be fulfilled, and the PaymentRecord saved
     with the payment so the refund can be matched to it later. The PaymentRecord
     is only on preview API versions, so it's only requested if custom payment
-    method types are turned on.
+    method types are turned on. Delayed payments are fulfilled from the async
+    payment succeeded event the same way.
     """
 
     settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = (
@@ -3158,9 +3172,9 @@ def test_process_stripe_checkout_completed_custom_payment_method(
         "ecommerce.api._get_stripe_checkout_session_v1", return_value=cs_client
     )
 
-    updated_order = process_stripe_checkout_completed(
-        _configure_checkout_session_object(order_line)
-    )
+    event = _configure_checkout_session_object(order_line)
+    event.type = event_type
+    updated_order = process_stripe_checkout_completed(event)
 
     assert updated_order.state == OrderStatus.FULFILLED
     payment_data = updated_order.transactions.get(
