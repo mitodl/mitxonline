@@ -29,7 +29,11 @@ from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_STRIPE,
 )
 from reversion.models import Version
-from stripe import APIConnectionError, convert_to_stripe_object
+from stripe import (
+    APIConnectionError,
+    InvalidRequestError,
+    convert_to_stripe_object,
+)
 from zeal import zeal_context
 
 from b2b.constants import CONTRACT_MEMBERSHIP_CODE
@@ -74,6 +78,7 @@ from ecommerce.api import (
     get_checkout_success_url,
     log_stripe_event,
     process_cybersource_payment_response,
+    process_stripe_checkout_async_payment_failed,
     process_stripe_checkout_completed,
     process_stripe_checkout_expired,
     process_stripe_refund_updated,
@@ -3134,6 +3139,140 @@ def test_process_stripe_checkout_expired(bootstrapped_verified_program):
     assert updated_order.state == OrderStatus.CANCELED
 
 
+def test_process_stripe_checkout_expired_no_order(bootstrapped_verified_program):
+    """An expired session that doesn't belong to an order (e.g. the admin's check) is ignored."""
+
+    *_, cr_product = bootstrapped_verified_program
+
+    product_version = Version.objects.get_for_object(cr_product).get()
+    order_line = LineFactory.create(
+        product_version=product_version,
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+    )
+
+    event = _configure_checkout_session_object(order_line, is_expired=True)
+    event.data.object.client_reference_id = "payment-method-validation"
+
+    assert process_stripe_checkout_expired(event) is False
+    order_line.order.refresh_from_db()
+    assert order_line.order.state == OrderStatus.PENDING
+
+
+def _mock_paid_checkout_session(mocker, order_line):
+    """Make the session status lookup report a paid session for the order."""
+
+    mocker.patch(
+        "ecommerce.api._get_stripe_checkout_session_v1",
+        side_effect=lambda: MockedCheckoutSessionClient(
+            STRIPE_CHECKOUT_SESSION_STATUS_COMPLETE,
+            STRIPE_PAYMENT_STATUS_PAID,
+            STRIPE_PAYMENT_INTENT_STATUS_SUCCEEDED,
+            "",
+            order_line.order.reference_number,
+        ),
+    )
+
+
+def test_process_stripe_checkout_async_payment_succeeded_fulfills(
+    mocker, bootstrapped_verified_program
+):
+    """A delayed payment clearing should fulfill the pending order."""
+
+    *_, cr_product = bootstrapped_verified_program
+
+    product_version = Version.objects.get_for_object(cr_product).get()
+    order_line = LineFactory.create(
+        product_version=product_version,
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        order__state=OrderStatus.PENDING,
+    )
+    _mock_paid_checkout_session(mocker, order_line)
+    mocked_fulfill = mocker.patch("ecommerce.api.fulfill_completed_order")
+
+    event = _configure_checkout_session_object(order_line)
+    event.type = "checkout.session.async_payment_succeeded"
+
+    process_stripe_checkout_completed(event)
+
+    mocked_fulfill.assert_called_once()
+    assert mocked_fulfill.call_args.args[0] == order_line.order
+
+
+@pytest.mark.parametrize(
+    ("order_state", "is_error"),
+    [
+        (OrderStatus.FULFILLED, False),
+        (OrderStatus.REFUNDED, False),
+        (OrderStatus.PARTIALLY_REFUNDED, False),
+        (OrderStatus.CANCELED, True),
+        (OrderStatus.DECLINED, True),
+        (OrderStatus.ERRORED, True),
+        (OrderStatus.REVIEW, True),
+    ],
+)
+def test_process_stripe_checkout_completed_paid_order_not_pending(
+    mocker, bootstrapped_verified_program, order_state, is_error
+):
+    """
+    A paid event for an order that isn't pending isn't fulfilled again.
+
+    A repeat event for an order that was already fulfilled is expected, so it's
+    only logged; one for an order that was canceled, declined or errored means
+    the learner paid for nothing, so it's logged as an error.
+    """
+
+    *_, cr_product = bootstrapped_verified_program
+
+    product_version = Version.objects.get_for_object(cr_product).get()
+    order_line = LineFactory.create(
+        product_version=product_version,
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        order__state=order_state,
+    )
+    _mock_paid_checkout_session(mocker, order_line)
+    mocked_fulfill = mocker.patch("ecommerce.api.fulfill_completed_order")
+    mocked_log = mocker.patch("ecommerce.api.log")
+
+    event = _configure_checkout_session_object(order_line)
+    event.type = "checkout.session.async_payment_succeeded"
+
+    updated_order = process_stripe_checkout_completed(event)
+
+    mocked_fulfill.assert_not_called()
+    assert updated_order.state == order_state
+    assert mocked_log.error.called is is_error
+
+
+@pytest.mark.parametrize(
+    ("starting_state", "expected_state"),
+    [
+        (OrderStatus.PENDING, OrderStatus.ERRORED),
+        (OrderStatus.FULFILLED, OrderStatus.FULFILLED),
+    ],
+)
+def test_process_stripe_checkout_async_payment_failed(
+    bootstrapped_verified_program, starting_state, expected_state
+):
+    """A failed delayed payment should error a pending order and leave others alone."""
+
+    *_, cr_product = bootstrapped_verified_program
+
+    product_version = Version.objects.get_for_object(cr_product).get()
+    order_line = LineFactory.create(
+        product_version=product_version,
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        order__state=starting_state,
+    )
+
+    event = _configure_checkout_session_object(order_line, was_successful=False)
+    event.type = "checkout.session.async_payment_failed"
+
+    updated_order = process_stripe_checkout_async_payment_failed(event)
+
+    assert updated_order.id == order_line.order.id
+    assert updated_order.state == expected_state
+
+
 @pytest.mark.parametrize("test_type", ["empty", "completed", "cancelled"])
 def test_retrieve_pending_cs_orders(mocker, test_type):
     """Test that pending CyberSource order get pulled successfully."""
@@ -3659,3 +3798,54 @@ def test_generate_checkout_payload_return_urls(
     else:
         assert success_url.endswith(reverse("checkout-result-callback"))
         assert cancel_url.endswith(reverse("checkout-result-callback"))
+
+
+@pytest.mark.parametrize(
+    ("gateway_type", "enabled", "retry_fails", "expect_retry"),
+    [
+        (MITOL_PAYMENT_GATEWAY_STRIPE, True, False, True),
+        (MITOL_PAYMENT_GATEWAY_STRIPE, True, True, True),
+        (MITOL_PAYMENT_GATEWAY_STRIPE, False, False, False),
+        (MITOL_PAYMENT_GATEWAY_CYBERSOURCE, True, False, False),
+    ],
+)
+def test_generate_checkout_payload_retries_without_payment_method_types(  # noqa: PLR0913
+    mocker, settings, user, products, gateway_type, enabled, retry_fails, expect_retry
+):
+    """
+    If Stripe rejects the session, checkout should try once more without the
+    default payment method types, so a bad default doesn't stop learners paying.
+    """
+
+    settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = enabled
+    rejection = InvalidRequestError("Invalid allowed_payment_method_types", None)
+    session = mocker.MagicMock()
+    mock_start_payment = mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        side_effect=[
+            rejection,
+            rejection if retry_fails else {"payload": session},
+        ],
+    )
+    # Stripe logs the CheckoutSession as a transaction; that's not under test.
+    mocker.patch("ecommerce.models.Order.get_object_flow")
+    create_basket(user, products)
+    request = authed_request(user)
+
+    if expect_retry and not retry_fails:
+        result = generate_checkout_payload(request, gateway_type=gateway_type)
+        assert result["payload"] is session
+    else:
+        with pytest.raises(InvalidRequestError):
+            generate_checkout_payload(request, gateway_type=gateway_type)
+
+    assert mock_start_payment.call_count == (2 if expect_retry else 1)
+    first, last = (
+        mock_start_payment.call_args_list[0],
+        mock_start_payment.call_args_list[-1],
+    )
+    assert "payment_method_types" not in first.kwargs
+    if expect_retry:
+        assert last.args == first.args
+        assert last.kwargs["payment_method_types"] == []
+        assert last.kwargs["merchant_fields"] == first.kwargs["merchant_fields"]
