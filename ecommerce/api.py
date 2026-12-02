@@ -42,6 +42,8 @@ from ecommerce.constants import (
     ALL_DISCOUNT_TYPES,
     ALL_PAYMENT_TYPES,
     ALL_REDEMPTION_TYPES,
+    BASKET_UPDATE_ADD_ITEM,
+    BASKET_UPDATE_CLAIM,
     CHECKOUT_CANCEL_ROUTE_MAP,
     CHECKOUT_RESULT_ROUTES_WITH_REFERENCE,
     CHECKOUT_SUCCESS_ROUTE_MAP,
@@ -74,6 +76,7 @@ from ecommerce.constants import (
     TRANSACTION_TYPE_PAYMENT,
     ZERO_PAYMENT_DATA,
 )
+from ecommerce.dataclasses import BasketUpdate
 from ecommerce.discount_sources import (
     double_spent_source_line_ids,
     fulfilled_paid_amount_off_redemptions,
@@ -108,6 +111,7 @@ from ecommerce.models import (
 from ecommerce.tasks import perform_downgrade_from_order
 from flexiblepricing.api import determine_courseware_flexible_price_discount
 from hubspot_sync.task_helpers import sync_hubspot_cart_add, sync_hubspot_deal
+from location.constants import GEOLOCATION_TYPE_NONE
 from main import features
 from main.constants import (
     USER_MSG_TYPE_B2B_ERROR_MISSING_ENROLLMENT_CODE,
@@ -299,6 +303,9 @@ def generate_checkout_payload(  # noqa: PLR0913
             gateway_type = MITOL_PAYMENT_GATEWAY_STRIPE
         else:
             gateway_type = settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
+
+    if basket_location_is_stale(basket):
+        locate_basket(request, basket)
 
     preflight_error = _run_checkout_preflight(
         request,
@@ -639,6 +646,138 @@ def establish_basket(request, *, no_delay=False):
     return basket
 
 
+def run_basket_pre_update_hooks(request, basket, update: BasketUpdate):
+    """Run the basket_pre_update hooks for a basket change."""
+
+    get_plugin_manager().hook.basket_pre_update(
+        request=request, basket=basket, update=update
+    )
+
+
+def run_basket_post_update_hooks(request, basket, update: BasketUpdate):
+    """Run the basket_post_update hooks for a basket change."""
+
+    get_plugin_manager().hook.basket_post_update(
+        request=request, basket=basket, update=update
+    )
+
+
+def locate_basket(request, basket: Basket):
+    """
+    Determine where the user is and record it on their basket.
+
+    Nothing acts on the location yet, so a failed lookup (a GeoIP table with
+    duplicate rows, say) records no location rather than stopping the caller.
+
+    Args:
+    - request (HttpRequest): the current request
+    - basket (Basket): the basket to locate
+    """
+
+    # location.api imports users.models, which pulls in ecommerce models.
+    from location.api import determine_user_location  # noqa: PLC0415
+
+    try:
+        locations = determine_user_location(request)
+    except Exception:  # noqa: BLE001
+        log.warning(
+            "Couldn't determine the location for basket %s", basket.id, exc_info=True
+        )
+        locations = []
+
+    basket.set_location(locations)
+    basket.save(update_fields=[*basket.LOCATION_FIELDS, "updated_on"])
+
+    log.log(
+        logging.INFO
+        if basket.location_source == GEOLOCATION_TYPE_NONE
+        else logging.DEBUG,
+        "Basket %s located in %s (%s)",
+        basket.id,
+        basket.location_country_code or "unknown",
+        basket.location_source,
+    )
+
+
+def basket_location_is_stale(basket: Basket) -> bool:
+    """
+    Whether the basket's location is too old (or too empty) to check out with.
+
+    Checkout runs no basket hooks, so a basket filled before locations were
+    recorded, or left sitting a while, would otherwise carry an old location
+    onto its order.
+    """
+
+    if (
+        basket.location_source == GEOLOCATION_TYPE_NONE
+        or basket.location_determined_on is None
+    ):
+        return True
+
+    max_age = timedelta(hours=settings.ECOMMERCE_BASKET_LOCATION_MAX_AGE_HOURS)
+    return now_in_utc() - basket.location_determined_on > max_age
+
+
+def add_product_to_basket(
+    request,
+    basket: Basket,
+    product: Product,
+    *,
+    quantity: int | None = None,
+    b2b_contract=None,
+) -> tuple[BasketItem, bool]:
+    """
+    Add a product to a basket, running the basket update hooks around it.
+
+    This is the one way to put an item in a basket, so the hooks see every
+    addition. If the product is already in the basket, it isn't added again:
+    its quantity is set if one is given, and its contract if one is given.
+
+    Some callers apply automatic discounts afterwards; the hooks run first, so
+    those discounts can rely on what the hooks recorded (such as the location).
+
+    Args:
+    - request (HttpRequest): the current request
+    - basket (Basket): the basket to add to
+    - product (Product): the product to add
+    - quantity (int|None): how many; None means 1 for a new item, and leaves
+      an existing item's quantity alone
+    - b2b_contract (ContractPage|None): the contract the item is bought under
+
+    Returns:
+    - tuple[BasketItem, bool]: the item, and whether it was newly created
+    """
+
+    run_basket_pre_update_hooks(
+        request,
+        basket,
+        BasketUpdate(operation=BASKET_UPDATE_ADD_ITEM, product=product),
+    )
+
+    defaults = {}
+    if quantity is not None:
+        defaults["quantity"] = quantity
+    if b2b_contract is not None:
+        defaults["b2b_contract"] = b2b_contract
+
+    item, created = BasketItem.objects.update_or_create(
+        basket=basket,
+        product=product,
+        defaults=defaults,
+        create_defaults={"quantity": 1, **defaults},
+    )
+
+    run_basket_post_update_hooks(
+        request,
+        basket,
+        BasketUpdate(
+            operation=BASKET_UPDATE_ADD_ITEM, product=product, basket_item=item
+        ),
+    )
+
+    return item, created
+
+
 ANONYMOUS_BASKET_SESSION_KEY = "anonymous_basket_id"
 
 
@@ -701,6 +840,11 @@ def claim_anonymous_basket(request):
     if anonymous_id is None:
         return None
 
+    # The hooks run inside the claim's transaction, so a pre-update hook that
+    # refuses the claim leaves both baskets (and the session) as they were.
+    # Now that there's a user, the hooks may learn more (their profile).
+    update = BasketUpdate(operation=BASKET_UPDATE_CLAIM)
+
     with transaction.atomic():
         try:
             anon_basket = Basket.objects.select_for_update().get(
@@ -709,13 +853,18 @@ def claim_anonymous_basket(request):
         except Basket.DoesNotExist:
             return None
 
+        run_basket_pre_update_hooks(request, anon_basket, update)
+
         Basket.objects.filter(user=request.user).exclude(pk=anon_basket.pk).delete()
 
         anon_basket.user = request.user
         anon_basket.anonymous_id = None
         anon_basket.save(update_fields=["user", "anonymous_id"])
 
+        run_basket_post_update_hooks(request, anon_basket, update)
+
     del request.session[ANONYMOUS_BASKET_SESSION_KEY]
+
     apply_user_discounts(anon_basket)
 
     return anon_basket
@@ -2117,18 +2266,21 @@ def create_verified_program_course_run_enrollment(request, courserun, program):
 
     basket = establish_basket(request)
 
-    if basket.basket_items.count() > 0:
-        # Stuff in the basket - clear it out first.
-        basket.basket_items.all().delete()
-        basket.discounts.all().delete()
+    # Clearing the basket and adding the product is one change: if a hook
+    # refuses the product, the basket keeps what it had.
+    with transaction.atomic():
+        if basket.basket_items.count() > 0:
+            # Stuff in the basket - clear it out first.
+            basket.basket_items.all().delete()
+            basket.discounts.all().delete()
 
-    BasketItem.objects.create(basket=basket, product=product, quantity=1)
-    BasketDiscount.objects.create(
-        redemption_date=now_in_utc(),
-        redeemed_by=request.user,
-        redeemed_discount=discount,
-        redeemed_basket=basket,
-    )
+        add_product_to_basket(request, basket, product)
+        BasketDiscount.objects.create(
+            redemption_date=now_in_utc(),
+            redeemed_by=request.user,
+            redeemed_discount=discount,
+            redeemed_basket=basket,
+        )
 
     # Sync with HubSpot for CourseRun and Program products
     sync_hubspot_cart_add(

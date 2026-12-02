@@ -27,7 +27,7 @@ from mitol.common.utils import now_in_utc
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.exceptions import ParseError
+from rest_framework.exceptions import ParseError, ValidationError
 from rest_framework.generics import CreateAPIView, RetrieveAPIView
 from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
@@ -51,6 +51,7 @@ from courses.models import (
 )
 from courses.utils import is_uai_course_run, is_uai_program, is_xpro_course_run
 from ecommerce.api import (
+    add_product_to_basket,
     apply_discount_to_basket,
     establish_basket,
     establish_basket_for_request,
@@ -95,7 +96,7 @@ from ecommerce.serializers.v0 import (
     requests,
 )
 from ecommerce.tasks import process_refund_request
-from ecommerce.views.utils import AttachDiscountProductMixin
+from ecommerce.views.utils import AddBasketItemMixin, AttachDiscountProductMixin
 from flexiblepricing.models import FlexiblePriceTier
 from flexiblepricing.serializers import FlexiblePriceTierSerializer
 from hubspot_sync.task_helpers import sync_hubspot_cart_add
@@ -125,7 +126,7 @@ User = get_user_model()
         ),
     ],
 )
-class BasketItemViewSet(ModelViewSet):
+class BasketItemViewSet(AddBasketItemMixin, ModelViewSet):
     """ViewSet for handling BasketItem operations."""
 
     permission_classes = (IsAuthenticated,)
@@ -139,6 +140,26 @@ class BasketItemViewSet(ModelViewSet):
         # BasketItem has no Meta.ordering, so without this the row order is
         # whatever Postgres hands back - it varies between requests.
         return BasketItem.objects.filter(basket__user=self.request.user).order_by("id")
+
+    def perform_update(self, serializer):
+        """
+        Refuse to move an item to another basket or change its product.
+
+        Those are the only fields an update could change, and either would
+        change a basket's contents without the basket API (and so without its
+        ownership check and hooks). Add a new item instead.
+        """
+
+        item = serializer.instance
+        for field in ("basket", "product"):
+            if field in serializer.validated_data and serializer.validated_data[
+                field
+            ] != getattr(item, field):
+                raise ValidationError(
+                    {field: "A basket item's basket and product can't be changed."}
+                )
+
+        serializer.save()
 
 
 @extend_schema_view(
@@ -263,10 +284,8 @@ def _create_basket_from_product(
             # Don't clear discounts here — the read→delete→reapply logic below
             # already preserves and re-checks them correctly.
 
-        # FUTURE: This is where the basket_add hook was called.
-
-        (_, created) = BasketItem.objects.update_or_create(
-            basket=basket, product=product, defaults={"quantity": quantity}
+        (_, created) = add_product_to_basket(
+            request, basket, product, quantity=quantity
         )
 
         if request.user.is_authenticated:
@@ -447,41 +466,42 @@ def create_basket_with_products(request):
     ]
 
     allow_multiple_items = getattr(settings, "ENABLE_MULTIPLE_CART_ITEMS", False)
-    if not allow_multiple_items:
-        if len(products) > 1:
-            return Response(
-                {"error": "Multiple cart items are not enabled."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        basket.basket_items.all().delete()
-        BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+    if not allow_multiple_items and len(products) > 1:
+        return Response(
+            {"error": "Multiple cart items are not enabled."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
+    # Clearing the basket and adding the products is one change: if a hook
+    # refuses a product, the basket keeps what it had.
     try:
-        for product, quantity in products:
-            # FUTURE: this is where the basket_add hook is called
-            BasketItem.objects.update_or_create(
-                basket=basket, product=product, defaults={"quantity": quantity}
-            )
+        with transaction.atomic():
+            if not allow_multiple_items:
+                basket.basket_items.all().delete()
+                BasketDiscount.objects.filter(redeemed_basket=basket).delete()
 
-            sync_hubspot_cart_add(
-                request.user,
-                product,
-                is_uai=(
-                    is_product_courserun(product)
-                    and is_uai_course_run(product.purchasable_object)
+            for product, quantity in products:
+                add_product_to_basket(request, basket, product, quantity=quantity)
+
+                sync_hubspot_cart_add(
+                    request.user,
+                    product,
+                    is_uai=(
+                        is_product_courserun(product)
+                        and is_uai_course_run(product.purchasable_object)
+                    )
+                    or (
+                        is_product_program(product)
+                        and is_uai_program(product.purchasable_object)
+                    ),
+                    is_xpro=(
+                        is_product_courserun(product)
+                        and is_xpro_course_run(product.purchasable_object)
+                    ),
                 )
-                or (
-                    is_product_program(product)
-                    and is_uai_program(product.purchasable_object)
-                ),
-                is_xpro=(
-                    is_product_courserun(product)
-                    and is_xpro_course_run(product.purchasable_object)
-                ),
-            )
     except ProductBlockedError:
         return Response(
-            {"error": "Product blocked from purchasing.", "product": product},
+            {"error": "Product blocked from purchasing.", "product": product.id},
             status=status.HTTP_451_UNAVAILABLE_FOR_LEGAL_REASONS,
         )
 
