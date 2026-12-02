@@ -100,17 +100,16 @@ def test_force_keeps_existing_credential_when_page_not_eligible(
 def test_force_keeps_existing_credential_when_signing_fails(
     signer, make_certificate, mock_certificate_page
 ):
-    """--force reports the failure and doesn't delete a credential it couldn't replace"""
+    """--force fails the run and doesn't delete a credential it couldn't replace"""
     mock_certificate_page()
     certificate = make_certificate()
     signer.side_effect = RuntimeError("signer down")
 
-    output = _run(certificate, "--force")
+    with pytest.raises(CommandError, match="Failed to backfill 1 of 1"):
+        _run(certificate, "--force")
 
     certificate.refresh_from_db()
     assert certificate.verifiable_credential.credential_data["old"] is True
-    assert "Failed to backfill" in output
-    assert "Backfilled" not in output
 
 
 def test_force_creates_credential_when_certificate_has_none(
@@ -187,6 +186,64 @@ def test_malformed_uuid_is_a_usage_error():
             "not-a-uuid",
             "--execute",
         )
+
+
+def test_failed_certificate_does_not_stop_the_rest_but_fails_the_run(
+    signer, mock_certificate_page, program_selection
+):
+    """Every certificate is attempted; if any fail, the command raises at the end"""
+    mock_certificate_page()
+
+    def fail_first(payload):
+        if signer.call_count == 1:
+            msg = "signer down"
+            raise RuntimeError(msg)
+        return _signed(payload)
+
+    signer.side_effect = fail_first
+    err = StringIO()
+
+    with pytest.raises(CommandError, match="Failed to backfill 1 of 2"):
+        call_command(
+            "backfill_verifiable_credentials",
+            "--type",
+            "program",
+            "--ids",
+            program_selection["program"].readable_id,
+            "--execute",
+            stdout=StringIO(),
+            stderr=err,
+        )
+
+    assert signer.call_count == 2
+    assert "Failed to backfill certificate" in err.getvalue()
+    assert "signer down" in err.getvalue()
+    for certificate in program_selection["targets"]:
+        certificate.refresh_from_db()
+    credentials = [c.verifiable_credential for c in program_selection["targets"]]
+    assert sum(credential is not None for credential in credentials) == 1
+
+
+def test_failing_signer_is_still_throttled(
+    mocker, signer, make_certificate, mock_certificate_page
+):
+    """--sleep runs after a failed certificate too, so a down signer isn't hammered"""
+    mock_certificate_page()
+    sleep = mocker.patch(
+        "courses.management.commands.backfill_verifiable_credentials.time.sleep"
+    )
+    signer.side_effect = RuntimeError("signer down")
+
+    with pytest.raises(CommandError, match="Failed to backfill 1 of 1"):
+        _run(make_certificate(with_credential=False), "--sleep", "5")
+
+    sleep.assert_called_once_with(5.0)
+
+
+def test_negative_sleep_fails(make_certificate):
+    """A negative --sleep is rejected up front instead of failing every certificate"""
+    with pytest.raises(CommandError, match="--sleep"):
+        _call("--uuid", str(make_certificate().uuid), "--sleep", "-1")
 
 
 @pytest.fixture
