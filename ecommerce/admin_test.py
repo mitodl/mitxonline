@@ -715,4 +715,5 @@ def test_product_admin_no_cart_link_for_inactive_product(client, admin_user):
 
     response = client.get(reverse("admin:ecommerce_product_changelist"))
 
+    assert [row.id for row in response.context["cl"].result_list] == [product.id]
     assert f"product_id={product.id}" not in response.content.decode()
