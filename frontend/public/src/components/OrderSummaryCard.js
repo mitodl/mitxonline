@@ -13,7 +13,7 @@ type Props = {
   discountedPrice: number,
   discounts: Array<Discount>,
   taxes?: Array<Tax>,
-  grandTotal?: number | string,
+  grandTotal?: ?(number | string),
   refunds: Array<Refund>,
   addDiscount?: Function,
   discountCode: string,
@@ -97,7 +97,7 @@ export class OrderSummaryCard extends React.Component<Props, State> {
       return null
     }
 
-    return taxes.map(tax => (
+    return taxes.map<React$Element<"div">>(tax => (
       <div
         className="d-flex justify-content-between order-summary-tax"
         key={`${tax.tax_rate_name}-${tax.rate}`}
