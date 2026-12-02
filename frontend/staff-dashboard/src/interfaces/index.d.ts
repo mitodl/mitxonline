@@ -208,6 +208,8 @@ export interface IProvisionedOrganization {
     redirect_url: string | null;
     onboarding: IOrganizationOnboarding | null;
     identity_providers: IOrganizationIdentityProvider[];
+    // Only in a response about one organization, not in the list.
+    contract_runs_exist?: boolean;
 }
 
 export interface IProvisioningEvent {

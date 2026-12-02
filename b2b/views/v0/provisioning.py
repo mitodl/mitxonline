@@ -55,6 +55,7 @@ from b2b.exceptions import (
     ContractVariantError,
     IdentityProviderPulumiManagedError,
     InvalidLifecycleTransitionError,
+    OrganizationKeyPrefixInUseError,
     OrganizationNameCollisionError,
     OrganizationNotProvisionedError,
     OrphanedKeycloakOrganizationError,
@@ -105,6 +106,7 @@ from b2b.serializers.v0.provisioning import (
     OrganizationProvisioningAuditSerializer,
     ParseMetadataSerializer,
     ProvisionedContractSerializer,
+    ProvisionedOrganizationDetailSerializer,
     ProvisionedOrganizationSerializer,
     RemoveContractCoursewareSerializer,
     RemovedContractRunSerializer,
@@ -147,6 +149,7 @@ class ProvisioningExceptionMixin:
             exc,
             AliasCollisionError
             | IdentityProviderPulumiManagedError
+            | OrganizationKeyPrefixInUseError
             | OrganizationNameCollisionError
             | OrganizationNotProvisionedError,
         ):
@@ -211,6 +214,13 @@ class OrganizationProvisioningViewSet(
     filter_backends = [django_filters.rest_framework.DjangoFilterBackend]
     filterset_class = ProvisionedOrganizationFilterSet
 
+    def get_serializer_class(self):
+        """Use the detail serializer for every response about one organization."""
+
+        if self.action == "list":
+            return ProvisionedOrganizationSerializer
+        return ProvisionedOrganizationDetailSerializer
+
     def _with_keycloak(self, organization, connection=None):
         """
         Attach the organization's live Keycloak representation to the instance.
@@ -245,7 +255,7 @@ class OrganizationProvisioningViewSet(
     @extend_schema(
         request=CreateOrganizationSerializer,
         responses={
-            201: ProvisionedOrganizationSerializer,
+            201: ProvisionedOrganizationDetailSerializer,
             409: DetailSerializer,
             502: DetailSerializer,
         },
@@ -275,7 +285,10 @@ class OrganizationProvisioningViewSet(
         )
 
     @extend_schema(
-        responses={200: ProvisionedOrganizationSerializer, 502: DetailSerializer}
+        responses={
+            200: ProvisionedOrganizationDetailSerializer,
+            502: DetailSerializer,
+        }
     )
     def retrieve(self, request, org_key=None):  # noqa: ARG002
         """Return an organization, including what Keycloak currently holds."""
@@ -287,8 +300,9 @@ class OrganizationProvisioningViewSet(
     @extend_schema(
         request=UpdateOrganizationSerializer,
         responses={
-            200: ProvisionedOrganizationSerializer,
+            200: ProvisionedOrganizationDetailSerializer,
             400: DetailSerializer,
+            409: DetailSerializer,
             502: DetailSerializer,
         },
     )
@@ -314,7 +328,7 @@ class OrganizationProvisioningViewSet(
 
     @extend_schema(
         request={"multipart/form-data": OrganizationLogoSerializer},
-        responses={200: ProvisionedOrganizationSerializer},
+        responses={200: ProvisionedOrganizationDetailSerializer},
     )
     @action(detail=True, methods=["put"], parser_classes=[MultiPartParser])
     def logo(self, request, org_key=None):  # noqa: ARG002
@@ -339,7 +353,9 @@ class OrganizationProvisioningViewSet(
 
         return Response(self.get_serializer(organization).data)
 
-    @extend_schema(request=None, responses={200: ProvisionedOrganizationSerializer})
+    @extend_schema(
+        request=None, responses={200: ProvisionedOrganizationDetailSerializer}
+    )
     @logo.mapping.delete
     def delete_logo(self, request, org_key=None):  # noqa: ARG002
         """Remove the organization's logo."""
