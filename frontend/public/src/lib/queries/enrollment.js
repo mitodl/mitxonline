@@ -7,10 +7,6 @@ export const programEnrollmentsSelector = pathOr(null, [
   "entities",
   "program_enrollments"
 ])
-export const learnerRecordSelector = pathOr(null, [
-  "entities",
-  "learner_record"
-])
 
 export const programEnrollmentsQueryKey = "program_enrollments"
 export const learnerRecordQueryKey = "learner_record"

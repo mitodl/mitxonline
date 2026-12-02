@@ -19,13 +19,6 @@ export const cartQueryKey = "cartItems"
 export const orderHistoryQueryKey = "orderHistory"
 export const receiptQueryKey = "orderReceipt"
 
-export const checkoutPayloadSelector = pathOr(null, [
-  "entities",
-  "checkoutPayload"
-])
-
-export const orderReceiptSelector = pathOr(null, ["entities", "orderReceipt"])
-
 export const cartQuery = () => ({
   queryKey:  cartQueryKey,
   url:       `/api/checkout/cart/`,
@@ -50,20 +43,6 @@ export const cartQuery = () => ({
     discounts:       nextState
   },
   force: true
-})
-
-export const checkoutFormDataMutation = () => ({
-  url:     `/api/checkout/start_checkout/`,
-  options: {
-    ...getCsrfOptions(),
-    method: "POST"
-  },
-  transform: json => ({
-    checkoutPayload: json
-  }),
-  update: {
-    checkoutPayload: nextState
-  }
 })
 
 export const orderHistoryQuery = (offset: number = 0) => ({
