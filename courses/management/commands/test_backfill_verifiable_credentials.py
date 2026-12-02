@@ -7,6 +7,7 @@ from django.core.management import CommandError, call_command
 
 from courses.factories import (
     CourseRunCertificateFactory,
+    CourseRunFactory,
     ProgramCertificateFactory,
     ProgramFactory,
 )
@@ -260,8 +261,8 @@ def program_selection():
     }
 
 
-def _run_by_program(*readable_ids, execute=False):
-    args = ["--type", "program", "--ids", ",".join(readable_ids)]
+def _run_by_ids(courseware_type, *ids, execute=False):
+    args = ["--type", courseware_type, "--ids", ",".join(ids)]
     return _call(*args, "--execute") if execute else _call(*args)
 
 
@@ -271,7 +272,7 @@ def test_program_ids_backfills_only_that_programs_certificates(
     """--type program --ids processes every certificate of the named program and no others"""
     mock_certificate_page()
 
-    _run_by_program(program_selection["program"].readable_id, execute=True)
+    _run_by_ids("program", program_selection["program"].readable_id, execute=True)
 
     for certificate in program_selection["targets"]:
         certificate.refresh_from_db()
@@ -289,7 +290,8 @@ def test_program_ids_accepts_several_programs(
     mock_certificate_page()
     other_program_certificate, course_run_certificate = program_selection["others"]
 
-    _run_by_program(
+    _run_by_ids(
+        "program",
         program_selection["program"].readable_id,
         other_program_certificate.program.readable_id,
         execute=True,
@@ -307,7 +309,7 @@ def test_program_ids_dry_run_lists_but_does_not_change_certificates(
     signer, program_selection
 ):
     """Without --execute the named program's certificates are listed, not changed, and no others are listed"""
-    output = _run_by_program(program_selection["program"].readable_id)
+    output = _run_by_ids("program", program_selection["program"].readable_id)
 
     signer.assert_not_called()
     for certificate in program_selection["targets"]:
@@ -323,11 +325,97 @@ def test_program_ids_with_no_matching_program_processes_nothing(
     signer, program_selection
 ):
     """An unknown program readable id selects no certificates"""
-    output = _run_by_program("program-v1:does+not+exist", execute=True)
+    output = _run_by_ids("program", "program-v1:does+not+exist", execute=True)
 
     signer.assert_not_called()
     assert output == ""
     for certificate in program_selection["targets"] + program_selection["others"]:
+        certificate.refresh_from_db()
+        assert certificate.verifiable_credential is None
+
+
+@pytest.fixture
+def course_selection():
+    """Certificates for the course run being backfilled, plus ones that must be left alone"""
+    course_run = CourseRunFactory.create()
+    return {
+        "course_run": course_run,
+        "targets": CourseRunCertificateFactory.create_batch(2, course_run=course_run),
+        "others": [
+            CourseRunCertificateFactory.create(),
+            # Another run of the same course must not be selected either
+            CourseRunCertificateFactory.create(course_run__course=course_run.course),
+            ProgramCertificateFactory.create(),
+        ],
+    }
+
+
+def test_course_ids_backfills_only_that_course_runs_certificates(
+    signer, mock_certificate_page, course_selection
+):
+    """--type course --ids processes every certificate of the named course run and no others"""
+    mock_certificate_page()
+
+    _run_by_ids("course", course_selection["course_run"].courseware_id, execute=True)
+
+    for certificate in course_selection["targets"]:
+        certificate.refresh_from_db()
+        assert certificate.verifiable_credential.credential_data["proof"]
+    for certificate in course_selection["others"]:
+        certificate.refresh_from_db()
+        assert certificate.verifiable_credential is None
+    assert signer.call_count == len(course_selection["targets"])
+
+
+def test_course_ids_accepts_several_course_runs(
+    signer, mock_certificate_page, course_selection
+):
+    """A comma-separated --ids list selects the certificates of every run in it"""
+    mock_certificate_page()
+    other_run_certificate = course_selection["others"][0]
+    untouched = course_selection["others"][1:]
+
+    _run_by_ids(
+        "course",
+        course_selection["course_run"].courseware_id,
+        other_run_certificate.course_run.courseware_id,
+        execute=True,
+    )
+
+    for certificate in [*course_selection["targets"], other_run_certificate]:
+        certificate.refresh_from_db()
+        assert certificate.verifiable_credential.credential_data["proof"]
+    for certificate in untouched:
+        certificate.refresh_from_db()
+        assert certificate.verifiable_credential is None
+    assert signer.call_count == len(course_selection["targets"]) + 1
+
+
+def test_course_ids_dry_run_lists_but_does_not_change_certificates(
+    signer, course_selection
+):
+    """Without --execute the named run's certificates are listed, not changed, and no others are listed"""
+    output = _run_by_ids("course", course_selection["course_run"].courseware_id)
+
+    signer.assert_not_called()
+    for certificate in course_selection["targets"]:
+        certificate.refresh_from_db()
+        assert certificate.verifiable_credential is None
+        assert f"DRY RUN -- Would backfill certificate {certificate}" in output
+    for certificate in course_selection["others"]:
+        assert str(certificate) not in output
+    assert "Backfilled" not in output
+
+
+def test_course_ids_with_no_matching_course_run_processes_nothing(
+    signer, course_selection
+):
+    """An unknown courseware id selects no certificates"""
+    output = _run_by_ids("course", "course-v1:does+not+exist", execute=True)
+
+    signer.assert_not_called()
+    assert output == ""
+    for certificate in course_selection["targets"] + course_selection["others"]:
         certificate.refresh_from_db()
         assert certificate.verifiable_credential is None
 
@@ -338,7 +426,7 @@ def test_program_ids_ignore_spaces_around_ids(signer, program_selection):
     other_certificate = ProgramCertificateFactory.create(program=other_program)
     ids = f"{program_selection['program'].readable_id}, {other_program.readable_id}"
 
-    output = _run_by_program(ids)
+    output = _run_by_ids("program", ids)
 
     for certificate in [*program_selection["targets"], other_certificate]:
         assert f"DRY RUN -- Would backfill certificate {certificate}" in output
