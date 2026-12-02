@@ -12,6 +12,7 @@ imports the plugin manager, which imports this module.
 import logging
 
 import pluggy
+from django.db import transaction
 
 from compliance.exceptions import ExportComplianceDataError, ExportComplianceError
 from main.constants import (
@@ -93,14 +94,19 @@ def _check_basket_discounts(request, basket) -> dict | None:  # noqa: ARG001
     from ecommerce.api import (  # noqa: PLC0415
         apply_user_discounts,
         check_basket_discounts_for_validity,
+        lock_basket,
     )
 
     if check_basket_discounts_for_validity(basket):
         return None
 
-    # We only allow one discount per basket so clear all of them here.
-    basket.discounts.all().delete()
-    apply_user_discounts(basket)
+    # Clear and reapply under the basket lock, so the delete doesn't lock the
+    # discount rows before the basket (see apply_discount_to_basket).
+    with transaction.atomic():
+        lock_basket(basket)
+        # We only allow one discount per basket so clear all of them here.
+        basket.discounts.all().delete()
+        apply_user_discounts(basket)
     return {
         "invalid_discounts": True,
         "error": USER_MSG_TYPE_DISCOUNT_INVALID,

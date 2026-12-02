@@ -623,29 +623,36 @@ class CheckoutApiViewSet(ViewSet):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # If you try to redeem a second code, clear out the discounts that
-        # have been redeemed.
-        BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+        # Swap the discount under the basket lock: the delete and the save
+        # would otherwise lock the discount rows before the basket (see
+        # api.apply_discount_to_basket), and the swap is one change.
+        with transaction.atomic():
+            api.lock_basket(basket)
+            # If you try to redeem a second code, clear out the discounts that
+            # have been redeemed.
+            BasketDiscount.objects.filter(redeemed_basket=basket).delete()
 
-        product = BasketItem.objects.get(basket=basket).product
-        flexible_price_discount = determine_courseware_flexible_price_discount(
-            product, request.user
-        )
-        if flexible_price_discount:
-            flexible_price = DiscountType.get_discounted_price(
-                [flexible_price_discount], product
+            product = BasketItem.objects.get(basket=basket).product
+            flexible_price_discount = determine_courseware_flexible_price_discount(
+                product, request.user
             )
-            discounted_price = DiscountType.get_discounted_price([discount], product)
-            if flexible_price < discounted_price:
-                discount = flexible_price_discount
+            if flexible_price_discount:
+                flexible_price = DiscountType.get_discounted_price(
+                    [flexible_price_discount], product
+                )
+                discounted_price = DiscountType.get_discounted_price(
+                    [discount], product
+                )
+                if flexible_price < discounted_price:
+                    discount = flexible_price_discount
 
-        basket_discount = BasketDiscount(
-            redemption_date=now_in_utc(),
-            redeemed_by=request.user,
-            redeemed_discount=discount,
-            redeemed_basket=basket,
-        )
-        basket_discount.save()
+            basket_discount = BasketDiscount(
+                redemption_date=now_in_utc(),
+                redeemed_by=request.user,
+                redeemed_discount=discount,
+                redeemed_basket=basket,
+            )
+            basket_discount.save()
 
         return Response(
             {
