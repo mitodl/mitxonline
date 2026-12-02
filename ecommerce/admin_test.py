@@ -695,8 +695,8 @@ def test_product_admin_filters_all(client, admin_user, filter_products):
     assert _changelist_ids(client, {}) == {p.id for p in filter_products.values()}
 
 
-def test_product_admin_add_to_cart_link(client, admin_user):
-    """Each product row links to the cart-add URL, opening in a new tab."""
+def test_product_admin_checkout_link(client, admin_user):
+    """Each product row links to the checkout URL, opening in a new tab."""
     _login_admin(client, admin_user)
     product = ProductFactory.create()
 
@@ -704,12 +704,12 @@ def test_product_admin_add_to_cart_link(client, admin_user):
 
     assert (
         f'<a href="/cart/add?product_id={product.id}" target="_blank" '
-        'rel="noopener">Add to cart</a>'
+        'rel="noopener">Checkout</a>'
     ) in response.content.decode()
 
 
 def test_product_admin_no_cart_link_for_inactive_product(client, admin_user):
-    """Inactive products get no add-to-cart link, since checkout skips them."""
+    """Inactive products get no checkout link, since checkout skips them."""
     _login_admin(client, admin_user)
     product = ProductFactory.create(is_active=False)
 

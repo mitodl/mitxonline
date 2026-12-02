@@ -150,7 +150,7 @@ class ProductAdmin(VersionAdmin):
         "description",
         "price",
         "is_active",
-        "add_to_cart_link",
+        "checkout_link",
     )
     list_filter = (
         "content_type",
@@ -170,10 +170,19 @@ class ProductAdmin(VersionAdmin):
         """Return the content object details"""
         return str(obj.purchasable_object)
 
-    @display(description="Add to cart")
-    def add_to_cart_link(self, obj):
+    @display(description="Checkout")
+    def checkout_link(self, obj):
         """
-        Link that adds the product to the cart, opened in a new tab.
+        Link to checkout for the product, opened in a new tab.
+
+        The link goes to the same URL as the storefront's Enroll buttons
+        (CheckoutProductView), so it behaves the same way for the staff user
+        who clicks it:
+        - It replaces the cart: the basket's items and discounts are removed
+          before the product is added, whatever ENABLE_MULTIPLE_CART_ITEMS says.
+        - For a course run product, if the user holds a paid verified
+          enrollment in a program the run's course belongs to, it enrolls them
+          in the run and redirects to the dashboard instead of the cart.
 
         Inactive products get no link: the cart view empties the basket and
         then skips inactive products, so the link would only clear the cart.
@@ -181,7 +190,7 @@ class ProductAdmin(VersionAdmin):
         if not obj.is_active:
             return self.get_empty_value_display()
         return format_html(
-            '<a href="{}?{}" target="_blank" rel="noopener">Add to cart</a>',
+            '<a href="{}?{}" target="_blank" rel="noopener">Checkout</a>',
             reverse("checkout-product"),
             urlencode({"product_id": obj.id}),
         )
