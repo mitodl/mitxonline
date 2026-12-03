@@ -2337,8 +2337,11 @@ paths:
   /api/v0/baskets/add_discount/:
     post:
       operationId: baskets_add_discount_create
-      description: Creates or updates a basket for the current user, adding the discount
-        if valid.
+      description: 'Creates or updates a basket for the current user, adding the discount
+        if it''s valid for the basket and prices some item at or below what the basket''s
+        current discount charges for it. `discount_result` says which happened: `applied`,
+        or `not_better` when the basket keeps its current discount. A code that doesn''t
+        exist and a code that isn''t valid for the basket both get the same 404.'
       parameters:
       - in: query
         name: discount_code
@@ -2352,7 +2355,19 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/BasketWithProduct'
+                $ref: '#/components/schemas/AddDiscountResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddDiscountError'
+          description: ''
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddDiscountError'
           description: ''
   /api/v0/baskets/checkout/:
     get:
@@ -4384,6 +4399,61 @@ components:
       - Identity provider deleted
       - Contract variant set added
       - Contract variant set changed
+    AddDiscountError:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+      - error
+    AddDiscountResponse:
+      type: object
+      description: |-
+        The basket after a discount code was submitted, plus what happened to the
+        code. A code that isn't valid for the basket gets the same 404 as an
+        unknown code, so "not_valid" never appears here.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        user:
+          type: integer
+          nullable: true
+        anonymous_id:
+          type: string
+          format: uuid
+          nullable: true
+        basket_items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BasketItemWithProduct'
+          readOnly: true
+        total_price:
+          type: string
+          format: decimal
+          readOnly: true
+          description: Get total price of all items in basket before discounts
+        discounted_price:
+          type: string
+          format: decimal
+          readOnly: true
+          description: Get total price after any discounts are applied
+        discounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/BasketDiscountDetail'
+          readOnly: true
+        discount_result:
+          allOf:
+          - $ref: '#/components/schemas/DiscountResultEnum'
+          readOnly: true
+      required:
+      - basket_items
+      - discount_result
+      - discounted_price
+      - discounts
+      - id
+      - total_price
     AssignRevokeCodeRequestRequest:
       type: object
       description: Serializer for the assign_code request body.
@@ -6053,6 +6123,17 @@ components:
       - redeemed_by
       - redeemed_discount
       - redeemed_order
+    DiscountResultEnum:
+      enum:
+      - applied
+      - not_better
+      type: string
+      description: |-
+        * `applied` - applied
+        * `not_better` - not_better
+      x-enum-descriptions:
+      - applied
+      - not_better
     DiscountSource:
       type: object
       description: The prior purchase a discount credits.

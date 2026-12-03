@@ -124,6 +124,7 @@ from ecommerce.constants import (
     TRANSACTION_TYPE_PAYMENT,
     TRANSACTION_TYPE_REFUND,
     ZERO_PAYMENT_DATA,
+    DiscountApplication,
 )
 from ecommerce.exceptions import (
     VerifiedProgramCourseNotInProgramError,
@@ -1901,27 +1902,23 @@ def test_create_vpcro_bad_basket(
 
 
 @pytest.mark.parametrize(
-    "better_discount",
+    ("new_amount", "is_valid", "expected"),
     [
-        True,
-        False,
+        (60, True, DiscountApplication.APPLIED),
+        # A tie replaces the applied discount.
+        (50, True, DiscountApplication.APPLIED),
+        (10, True, DiscountApplication.NOT_BETTER),
+        (60, False, DiscountApplication.NOT_VALID),
     ],
 )
-@pytest.mark.parametrize(
-    "is_valid",
-    [
-        True,
-        False,
-    ],
-)
-@pytest.mark.parametrize("_count", range(100))
-def test_apply_discount_to_basket(user, better_discount, is_valid, _count):
+def test_apply_discount_to_basket(user, new_amount, is_valid, expected):
     """
     Test that applying a discount to a basket works as expected.
 
     A new discount should only apply if it's valid (not expired, not finaid unless
-    the flag is set, applies to the user/product in the basket) and it provides
-    a better discount than anything else that's applied already.
+    the flag is set, applies to the user/product in the basket) and it prices the
+    item at or below what the discount that's applied already charges. The return
+    value says which of those happened.
     """
 
     run = CourseRunFactory.create()
@@ -1941,19 +1938,19 @@ def test_apply_discount_to_basket(user, better_discount, is_valid, _count):
     )
 
     new_discount = UnlimitedUseDiscountFactory.create(
-        amount=(60 if better_discount else 10), discount_type="percent-off"
+        amount=new_amount, discount_type="percent-off"
     )
 
     if not is_valid:
         new_discount.activation_date = now_in_utc() + timedelta(days=30)
         new_discount.save()
 
-    apply_discount_to_basket(basket, new_discount)
+    assert apply_discount_to_basket(basket, new_discount) == expected
 
-    if better_discount and is_valid:
-        assert basket.discounts.filter(redeemed_discount=new_discount).exists()
-    else:
-        assert basket.discounts.filter(redeemed_discount=existing_discount).exists()
+    applied = (
+        new_discount if expected == DiscountApplication.APPLIED else existing_discount
+    )
+    assert basket.discounts.get().redeemed_discount == applied
 
 
 def test_apply_discount_to_basket_prefers_a_full_credit_discount(user):

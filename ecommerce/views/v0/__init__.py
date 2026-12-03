@@ -22,9 +22,10 @@ from drf_spectacular.utils import (
     OpenApiTypes,
     extend_schema,
     extend_schema_view,
+    inline_serializer,
 )
 from mitol.common.utils import now_in_utc
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.exceptions import ParseError
@@ -59,6 +60,7 @@ from ecommerce.api import (
     get_auto_apply_discounts_for_basket,
     quote_user_price,
 )
+from ecommerce.constants import DiscountApplication
 from ecommerce.discount_sources import funds_fulfilled_redemption_exists
 from ecommerce.exceptions import ProductBlockedError
 from ecommerce.models import (
@@ -77,6 +79,7 @@ from ecommerce.models import (
 )
 from ecommerce.serializers import BulkDiscountSerializer
 from ecommerce.serializers.v0 import (
+    AddDiscountResponseSerializer,
     BasketItemSerializer,
     BasketWithProductSerializer,
     CheckoutPayloadSerializer,
@@ -169,14 +172,27 @@ class BasketViewSet(ReadOnlyModelViewSet):
         return Basket.objects.filter(user=self.request.user).all()
 
 
+_AddDiscountErrorSerializer = inline_serializer(
+    name="AddDiscountError", fields={"error": serializers.CharField()}
+)
+
+
 @extend_schema(
     description=(
-        "Creates or updates a basket for the current user, "
-        "adding the discount if valid."
+        "Creates or updates a basket for the current user, adding the discount "
+        "if it's valid for the basket and prices some item at or below what the "
+        "basket's current discount charges for it. `discount_result` says which happened: "
+        "`applied`, or `not_better` when the basket keeps its current discount. "
+        "A code that doesn't exist and a code that isn't valid for the basket "
+        "both get the same 404."
     ),
     methods=["POST"],
     request=None,
-    responses=BasketWithProductSerializer,
+    responses={
+        200: AddDiscountResponseSerializer,
+        400: _AddDiscountErrorSerializer,
+        404: _AddDiscountErrorSerializer,
+    },
     parameters=[
         OpenApiParameter(
             "discount_code", OpenApiTypes.STR, OpenApiParameter.QUERY, required=True
@@ -195,27 +211,34 @@ def add_discount_to_basket(request):
     Returns:
         Response: HTTP response
     """
-    basket = Basket.establish_basket(request)
+    basket = establish_basket(request)
     discount_code = request.query_params.get("discount_code")
+    # A real code that isn't valid for this basket gets the same response as
+    # an unknown one, so this endpoint doesn't confirm that a single-use or
+    # learner-tied code exists.
+    not_found = Response(
+        {"error": f"Discount '{discount_code}' not found"},
+        status=status.HTTP_404_NOT_FOUND,
+    )
 
     try:
         discount = Discount.objects.get(discount_code=discount_code)
     except Discount.DoesNotExist:
-        return Response(
-            {"error": f"Discount '{discount_code}' not found"},
-            status=status.HTTP_404_NOT_FOUND,
-        )
+        return not_found
 
     try:
-        apply_discount_to_basket(basket, discount)
+        result = apply_discount_to_basket(basket, discount)
     except ValueError:
         return Response(
             {"error": "An error occurred while applying the discount."},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
+    if result == DiscountApplication.NOT_VALID:
+        return not_found
+
     return Response(
-        BasketWithProductSerializer(basket).data,
+        AddDiscountResponseSerializer(basket, context={"discount_result": result}).data,
         status=status.HTTP_200_OK,
     )
 

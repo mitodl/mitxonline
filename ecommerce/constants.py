@@ -1,5 +1,7 @@
 """Constants for ecommerce."""
 
+from enum import StrEnum
+
 from mitol.payment_gateway.api import ProcessorResponse
 from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
@@ -32,6 +34,17 @@ ALL_DISCOUNT_TYPES = [
     DISCOUNT_TYPE_PAID_AMOUNT_OFF,
 ]
 DISCOUNT_TYPES = list(zip(ALL_DISCOUNT_TYPES, ALL_DISCOUNT_TYPES))
+
+
+class DiscountApplication(StrEnum):
+    """What apply_discount_to_basket did with the discount it was given."""
+
+    APPLIED = "applied"
+    # Valid for the basket, but it would charge more for every item than the
+    # basket's current discount does.
+    NOT_BETTER = "not_better"
+    NOT_VALID = "not_valid"
+
 
 # paid-amount-off implies the program-child-purchase redemption type and a
 # stored amount of 0, so the randomized test factories and bulk code

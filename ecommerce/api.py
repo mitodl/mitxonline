@@ -78,6 +78,7 @@ from ecommerce.constants import (
     STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
     TRANSACTION_TYPE_PAYMENT,
     ZERO_PAYMENT_DATA,
+    DiscountApplication,
 )
 from ecommerce.discount_sources import (
     double_spent_source_line_ids,
@@ -1918,7 +1919,9 @@ def get_auto_apply_discounts_for_basket(basket_id: int) -> QuerySet[Discount]:
     return _discounts_offered_to(basket.user, flexible_price_discounts)
 
 
-def apply_discount_to_basket(basket: Basket, discount: Discount, *, allow_finaid=False):
+def apply_discount_to_basket(
+    basket: Basket, discount: Discount, *, allow_finaid=False
+) -> DiscountApplication:
     """
     Apply a discount to a basket.
 
@@ -1954,31 +1957,37 @@ def apply_discount_to_basket(basket: Basket, discount: Discount, *, allow_finaid
         discount (Discount): The Discount to apply to the basket.
     Keyword Args:
         allow_finaid (bool): Allow a financial assistance discount through.
+    Returns:
+        DiscountApplication: APPLIED if the basket now carries the discount,
+        NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3.
     """
-    if discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
-        defaults = {
-            "redeemed_discount": discount,
-            "redemption_date": now_in_utc(),
-        }
+    if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
+        return DiscountApplication.NOT_VALID
 
-        if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
-            found_better = False
+    defaults = {
+        "redeemed_discount": discount,
+        "redemption_date": now_in_utc(),
+    }
 
-            for item in basket.basket_items.all():
-                test_price = discount.discount_product(item.product, basket.user)
-                if test_price is not None and item.discounted_price >= test_price:
-                    found_better = True
-                    break
+    if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
+        found_better = False
 
-            if not found_better:
-                return
+        for item in basket.basket_items.all():
+            test_price = discount.discount_product(item.product, basket.user)
+            if test_price is not None and item.discounted_price >= test_price:
+                found_better = True
+                break
 
-        BasketDiscount.objects.update_or_create(
-            redeemed_by=basket.user,
-            redeemed_basket=basket,
-            defaults=defaults,
-            create_defaults=defaults,
-        )
+        if not found_better:
+            return DiscountApplication.NOT_BETTER
+
+    BasketDiscount.objects.update_or_create(
+        redeemed_by=basket.user,
+        redeemed_basket=basket,
+        defaults=defaults,
+        create_defaults=defaults,
+    )
+    return DiscountApplication.APPLIED
 
 
 def create_verified_program_discount(program):
