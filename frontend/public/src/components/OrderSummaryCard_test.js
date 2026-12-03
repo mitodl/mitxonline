@@ -15,8 +15,7 @@ describe("OrderSummaryCard", () => {
     orderFulfilled:  false,
     discountedPrice: 100,
     discounts:       [],
-    refunds:         [],
-    discountCode:    ""
+    refunds:         []
   }
 
   beforeEach(() => {
@@ -125,5 +124,61 @@ describe("OrderSummaryCard", () => {
 
     sinon.assert.calledOnce(onCheckout)
     sinon.assert.calledWithExactly(onCheckout, "/checkout/to_payment")
+  })
+
+  describe("coupon submit", () => {
+    const submitCoupon = async (applied, submittingPlaceOrder) => {
+      const addDiscount = sandbox.stub().resolves(applied)
+      const onCheckout = sandbox.stub()
+      const wrapper = shallow(
+        <OrderSummaryCard
+          {...baseProps}
+          isAuthenticated={true}
+          addDiscount={addDiscount}
+          onCheckout={onCheckout}
+        />
+      )
+      const clearCouponField = sandbox.stub(
+        wrapper.instance(),
+        "clearCouponField"
+      )
+      wrapper.setState({ submittingPlaceOrder })
+      const helpers = { setErrors: sandbox.stub() }
+      await wrapper.find("Formik").prop("onSubmit")(
+        { couponCode: "CODE" },
+        helpers
+      )
+      sinon.assert.calledWith(addDiscount, { couponCode: "CODE" }, helpers)
+      return { wrapper, clearCouponField, onCheckout }
+    }
+
+    it("keeps the field and its error when the code is rejected", async () => {
+      const { clearCouponField, onCheckout } = await submitCoupon(false, false)
+      sinon.assert.notCalled(clearCouponField)
+      sinon.assert.notCalled(onCheckout)
+    })
+
+    it("does not go to checkout from Place Order when the code is rejected", async () => {
+      const { wrapper, clearCouponField, onCheckout } = await submitCoupon(
+        false,
+        true
+      )
+      sinon.assert.notCalled(clearCouponField)
+      sinon.assert.notCalled(onCheckout)
+      assert.isFalse(wrapper.state("submittingPlaceOrder"))
+    })
+
+    it("clears the field when the code is applied", async () => {
+      const { clearCouponField, onCheckout } = await submitCoupon(true, false)
+      sinon.assert.calledOnce(clearCouponField)
+      sinon.assert.notCalled(onCheckout)
+    })
+
+    it("goes to checkout from Place Order when the code is applied", async () => {
+      const { clearCouponField, onCheckout } = await submitCoupon(true, true)
+      sinon.assert.calledOnce(clearCouponField)
+      sinon.assert.calledOnce(onCheckout)
+      sinon.assert.calledWithExactly(onCheckout, "/checkout/to_payment")
+    })
   })
 })

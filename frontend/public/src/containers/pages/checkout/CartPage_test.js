@@ -1,6 +1,8 @@
 // @flow
+import React from "react"
 import { assert } from "chai"
 import sinon from "sinon"
+import { mount } from "enzyme"
 
 import CartPage, {
   CartPage as InnerCartPage,
@@ -292,5 +294,103 @@ describe("CartPage", () => {
       sinon.assert.calledWith(setErrors, fieldErrors)
       assert.notEqual(window.location, "/checkout/to_payment")
     })
+  })
+
+  describe("addDiscount", () => {
+    const callAddDiscount = async (code, resp) => {
+      const page = {
+        props: {
+          applyDiscountCode: sinon.stub().resolves(resp),
+          forceRequest:      sinon.stub()
+        },
+        setState: sinon.stub()
+      }
+      const setErrors = sinon.stub()
+      const result = await InnerCartPage.prototype.addDiscount.call(
+        page,
+        { couponCode: code },
+        { setErrors }
+      )
+      return { result, setErrors, page }
+    }
+
+    it("returns true and refetches the cart when the code applies", async () => {
+      const { result, setErrors, page } = await callAddDiscount(" GOOD ", {
+        status: 200
+      })
+      assert.isTrue(result)
+      sinon.assert.calledWith(page.props.applyDiscountCode, "GOOD")
+      sinon.assert.calledOnce(page.props.forceRequest)
+      sinon.assert.notCalled(setErrors)
+    })
+
+    it("returns false and sets the field error when the code is rejected", async () => {
+      const { result, setErrors, page } = await callAddDiscount("BAD", {
+        status: 404
+      })
+      assert.isFalse(result)
+      sinon.assert.notCalled(page.props.forceRequest)
+      sinon.assert.calledWith(setErrors, {
+        couponCode: "Discount code BAD is invalid."
+      })
+    })
+
+    it("returns false without calling the API for a blank code", async () => {
+      const { result, page } = await callAddDiscount("  ", { status: 200 })
+      assert.isFalse(result)
+      sinon.assert.notCalled(page.props.applyDiscountCode)
+    })
+  })
+
+  // Real CartPage state and real Formik, rendering only the order summary
+  class CouponHarness extends InnerCartPage {
+    render() {
+      return this.renderOrderSummaryCard()
+    }
+  }
+
+  const submitCouponThroughForm = async (code, status) => {
+    const applyDiscountCode = sinon.stub().resolves({ status })
+    const wrapper = mount(
+      // $FlowFixMe: the harness renders only the order summary, so it needs only these props
+      <CouponHarness
+        {...{
+          totalPrice:      100,
+          discountedPrice: 100,
+          discounts:       [],
+          currentUser:     loggedInUser,
+          applyDiscountCode,
+          forceRequest:    sinon.stub()
+        }}
+      />
+    )
+
+    wrapper
+      .find("input#couponCode")
+      .simulate("change", { target: { name: "couponCode", value: code } })
+    wrapper.find("form").simulate("submit")
+    // Let Formik's async submit and the API call settle
+    await new Promise(resolve => setTimeout(resolve, 0))
+    wrapper.update()
+    sinon.assert.calledWith(applyDiscountCode, code)
+    return wrapper
+  }
+
+  it("shows the error under the coupon field when the code is rejected", async () => {
+    const wrapper = await submitCouponThroughForm("BAD", 404)
+    assert.equal(
+      wrapper.find("#couponCodeError").hostNodes().text(),
+      "Discount code BAD is invalid."
+    )
+    assert.equal(wrapper.find("input#couponCode").prop("value"), "BAD")
+    wrapper.unmount()
+  })
+
+  it("empties the coupon field as soon as a code applies", async () => {
+    // The cart refetch is stubbed, so this checks the field before it lands
+    const wrapper = await submitCouponThroughForm("GOOD", 200)
+    assert.equal(wrapper.find("input#couponCode").prop("value"), "")
+    assert.equal(wrapper.find("#couponCodeError").hostNodes().length, 0)
+    wrapper.unmount()
   })
 })

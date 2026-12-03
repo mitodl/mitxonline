@@ -14,7 +14,6 @@ type Props = {
   discounts: Array<Discount>,
   refunds: Array<Refund>,
   addDiscount?: Function,
-  discountCode: string,
   cardTitle?: string,
   isAuthenticated: boolean,
   onCheckout?: (checkoutUrl: string) => void
@@ -190,7 +189,6 @@ export class OrderSummaryCard extends React.Component<Props, State> {
       totalPrice,
       discounts,
       addDiscount,
-      discountCode,
       cardTitle,
       refunds,
       isAuthenticated
@@ -199,10 +197,6 @@ export class OrderSummaryCard extends React.Component<Props, State> {
     const fmtPrice = formatLocalePrice(totalPrice)
     const fmtDiscountPrice = formatLocalePrice(discountedPrice)
     const title = cardTitle ? cardTitle : "Order Summary"
-
-    // Only show discount code in field if there's no discount already applied
-    const initialCouponCode =
-      discounts && discounts.length > 0 ? "" : discountCode
 
     return (
       <div className="order-summary container std-card" key="ordersummarycard">
@@ -233,17 +227,13 @@ export class OrderSummaryCard extends React.Component<Props, State> {
           {!orderFulfilled && isAuthenticated ? (
             <Formik
               innerRef={this.formikRef}
-              initialValues={{ couponCode: initialCouponCode }}
+              initialValues={{ couponCode: "" }}
               enableReinitialize={true}
               onSubmit={async (values, formikHelpers) => {
                 if (addDiscount) {
-                  await addDiscount(values, formikHelpers)
+                  const applied = await addDiscount(values, formikHelpers)
 
-                  const hasErrors =
-                    Object.keys(formikHelpers.errors).length > 0 ||
-                    (formikHelpers.status && formikHelpers.status.error)
-
-                  if (!hasErrors) {
+                  if (applied) {
                     // Clear the coupon code field after successful application
                     this.clearCouponField()
 

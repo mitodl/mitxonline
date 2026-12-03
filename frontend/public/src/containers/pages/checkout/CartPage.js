@@ -56,7 +56,6 @@ type Props = {
 }
 
 type CartState = {
-  discountCode: string,
   checkoutUrl: string
 }
 
@@ -77,8 +76,7 @@ export const rejectedFieldsFromLocation = (
 
 export class CartPage extends React.Component<Props, CartState> {
   state = {
-    discountCode: "",
-    checkoutUrl:  ""
+    checkoutUrl: ""
   }
 
   componentDidMount() {
@@ -176,27 +174,26 @@ export class CartPage extends React.Component<Props, CartState> {
     )
   }
 
-  async addDiscount(ev: Object, { setErrors }: any) {
+  async addDiscount(ev: Object, { setErrors }: any): Promise<boolean> {
     const subbedCode = String(ev.couponCode || "").trim()
     const { applyDiscountCode, forceRequest } = this.props
 
     if (!subbedCode) {
-      return
+      return false
     }
-
-    this.setState({ discountCode: subbedCode })
 
     const resp = await applyDiscountCode(subbedCode)
 
     if (isSuccessResponse(resp)) {
       // Discount successfully applied, re-fetch cart
       forceRequest()
-    } else {
-      // Show error in the input field
-      setErrors({
-        couponCode: `Discount code ${subbedCode} is invalid.`
-      })
+      return true
     }
+    // Show error in the input field
+    setErrors({
+      couponCode: `Discount code ${subbedCode} is invalid.`
+    })
+    return false
   }
   renderCartItemCard(cartItem: BasketItem) {
     return (
@@ -234,7 +231,6 @@ export class CartPage extends React.Component<Props, CartState> {
         discounts={discounts}
         refunds={refunds}
         addDiscount={this.addDiscount.bind(this)}
-        discountCode={this.state.discountCode}
         isAuthenticated={Boolean(currentUser && currentUser.is_authenticated)}
         onCheckout={this.handleCheckout.bind(this)}
       />
