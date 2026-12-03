@@ -7,9 +7,12 @@ from django.contrib import admin, messages
 from django.contrib.admin.decorators import display
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
 from django.core.exceptions import ObjectDoesNotExist
+from django.db.models import Q
 from django.http import HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
+from django.utils.html import format_html
+from django.utils.http import urlencode
 from django.views.generic import TemplateView
 from mitol.common.admin import TimestampedModelAdmin
 from mitol.payment_gateway.models import (
@@ -80,6 +83,55 @@ class TransactionAdmin(VersionAdmin):
         return False
 
 
+class YesNoAllListFilter(admin.SimpleListFilter):
+    """
+    Base for a list filter with "Yes" and "No" options; "All" applies no filter.
+
+    Subclasses set title and parameter_name, and implement get_q to return the
+    Q object that matches the "Yes" case. "No" excludes those rows.
+    """
+
+    def lookups(self, request, model_admin):  # noqa: ARG002
+        """Return the Yes/No options; Django adds "All" itself."""
+        return (("yes", "Yes"), ("no", "No"))
+
+    def get_q(self):
+        """Return the Q object matching the "Yes" case."""
+        raise NotImplementedError
+
+    def queryset(self, request, queryset):  # noqa: ARG002
+        """Filter the queryset by the selected option."""
+        if self.value() == "yes":
+            return queryset.filter(self.get_q())
+        if self.value() == "no":
+            return queryset.exclude(self.get_q())
+        return queryset
+
+
+class ZeroValueProductFilter(YesNoAllListFilter):
+    """Filter products by whether their price is zero."""
+
+    title = "zero value"
+    parameter_name = "zero_value"
+
+    def get_q(self):
+        return Q(price=0)
+
+
+class B2BProductFilter(YesNoAllListFilter):
+    """
+    Filter products by whether their purchasable object is B2B only.
+
+    Products have no B2B flag of their own; course runs and programs do.
+    """
+
+    title = "B2B"
+    parameter_name = "b2b"
+
+    def get_q(self):
+        return Q(courserunproducts__b2b_only=True) | Q(programs__b2b_only=True)
+
+
 @admin.register(Product)
 class ProductAdmin(VersionAdmin):
     """Admin for Product"""
@@ -92,8 +144,20 @@ class ProductAdmin(VersionAdmin):
         "courserunproducts__courseware_id",
         "programruns__program__readable_id",
     )
-    list_display = ("id", "content_object", "description", "price", "is_active")
-    list_filter = ("content_type", "is_active")
+    list_display = (
+        "id",
+        "content_object",
+        "description",
+        "price",
+        "is_active",
+        "checkout_link",
+    )
+    list_filter = (
+        "content_type",
+        "is_active",
+        ZeroValueProductFilter,
+        B2BProductFilter,
+    )
 
     def change_view(self, request, object_id, form_url="", extra_context=None):
         product = Product.all_objects.get(id=object_id)
@@ -106,11 +170,38 @@ class ProductAdmin(VersionAdmin):
         """Return the content object details"""
         return str(obj.purchasable_object)
 
+    @display(description="Checkout")
+    def checkout_link(self, obj):
+        """
+        Link to checkout for the product, opened in a new tab.
+
+        The link goes to the same URL as the storefront's Enroll buttons
+        (CheckoutProductView), so it behaves the same way for the staff user
+        who clicks it:
+        - It replaces the cart: the basket's items and discounts are removed
+          before the product is added, whatever ENABLE_MULTIPLE_CART_ITEMS says.
+        - For a course run product, if the user holds a paid verified
+          enrollment in a program the run's course belongs to, it enrolls them
+          in the run and redirects to the dashboard instead of the cart.
+
+        Inactive products get no link: the cart view empties the basket and
+        then skips inactive products, so the link would only clear the cart.
+        """
+        if not obj.is_active:
+            return self.get_empty_value_display()
+        return format_html(
+            '<a href="{}?{}" target="_blank" rel="noopener">Checkout</a>',
+            reverse("checkout-product"),
+            urlencode({"product_id": obj.id}),
+        )
+
     def get_queryset(self, request):  # noqa: ARG002
         """
         Return the all objects for the Product Admin
         """
-        return self.model.all_objects.get_queryset()
+        return self.model.all_objects.get_queryset().prefetch_related(
+            "purchasable_object"
+        )
 
     def save_model(self, request, obj, form, change):
         """Ensure Product saves via admin always produce a reversion entry."""
