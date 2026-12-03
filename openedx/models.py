@@ -74,7 +74,8 @@ def describe_clone_error(exc: Exception) -> str:
     message, and a Studio 500 answers with its HTML error page, which the staff
     dashboard would show as the run's error. Any other body (e.g. a 400 saying
     why edX refused the request) is kept, cut to CLONE_ERROR_BODY_MAX_LENGTH
-    characters; the worker log keeps the whole body.
+    characters; the worker log keeps the whole body. A body is treated as HTML
+    when its Content-Type says so or when it starts with "<".
 
     Args:
     - exc (Exception): what the attempt raised
@@ -98,7 +99,11 @@ def describe_clone_error(exc: Exception) -> str:
         path = urlparse(response.request.url).path
         summary += f" for {response.request.method} {path}"
     body = response.text.strip()
-    if body and "html" not in response.headers.get("Content-Type", ""):
+    # An error page can arrive as text/plain or with no Content-Type at all.
+    is_markup = body.startswith("<") or "html" in response.headers.get(
+        "Content-Type", ""
+    )
+    if body and not is_markup:
         if len(body) > CLONE_ERROR_BODY_MAX_LENGTH:
             body = f"{body[:CLONE_ERROR_BODY_MAX_LENGTH]}…"
         summary += f": {body}"

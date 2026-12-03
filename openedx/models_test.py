@@ -85,6 +85,19 @@ def test_mark_error_stores_the_summary_not_the_error_page():
     )
 
 
+@pytest.mark.parametrize("content_type", ["text/plain", None])
+def test_describe_clone_error_drops_markup_without_an_html_content_type(content_type):
+    """An error page sent as text/plain, or with no Content-Type, is still dropped."""
+    exc = _clone_api_error(
+        _response(500, "Internal Server Error", content_type=content_type)
+    )
+
+    assert (
+        describe_clone_error(exc)
+        == "CourseRunAPIError: edX returned HTTP 500 Internal Server Error"
+    )
+
+
 @pytest.mark.parametrize(
     ("body", "content_type", "shown"),
     [
