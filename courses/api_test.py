@@ -82,6 +82,7 @@ from courses.api import (
     process_course_run_grade_certificate,
     pull_course_modes,
     rerun_course_run,
+    revoke_program_certificates_if_requirements_unmet,
     summarize_verifiable_credential_certificate_statuses,
     sync_course_mode,
     sync_course_runs,
@@ -6955,3 +6956,58 @@ def test_generate_program_certificate_with_result_skip_reasons(
         None,
         False,
     )
+
+
+def test_revoke_program_certificates_if_requirements_unmet_empty():
+    """No programs means nothing is revoked."""
+    assert (
+        revoke_program_certificates_if_requirements_unmet(UserFactory.create(), [])
+        == []
+    )
+
+
+def test_revoke_program_certificates_if_requirements_unmet_revokes_unmet():
+    """A certificate whose requirements are unmet is revoked and returned."""
+    program_cert = ProgramCertificateFactory.create()
+    program, user = program_cert.program, program_cert.user
+    program.add_requirement(CourseRunFactory.create().course)
+
+    revoked = revoke_program_certificates_if_requirements_unmet(user, [program])
+
+    program_cert.refresh_from_db()
+    assert program_cert.is_revoked is True
+    assert [cert.id for cert in revoked] == [program_cert.id]
+
+
+def test_revoke_program_certificates_if_requirements_unmet_keeps_earned():
+    """A certificate whose requirements are still met is left alone."""
+    program_cert = ProgramCertificateFactory.create()
+    program, user = program_cert.program, program_cert.user
+    run = CourseRunFactory.create()
+    CourseRunEnrollmentFactory.create(user=user, run=run)
+    CourseRunCertificateFactory.create(user=user, course_run=run)
+    program.add_requirement(run.course)
+
+    assert revoke_program_certificates_if_requirements_unmet(user, [program]) == []
+
+    program_cert.refresh_from_db()
+    assert program_cert.is_revoked is False
+
+
+def test_revoke_program_certificates_if_requirements_unmet_cascades_to_parents():
+    """Programs requiring a re-checked program are revoked too, even transitively."""
+    child_cert = ProgramCertificateFactory.create()
+    child, user = child_cert.program, child_cert.user
+    parent_cert = ProgramCertificateFactory.create(user=user)
+    parent_cert.program.add_program_requirement(child)
+    grandparent_cert = ProgramCertificateFactory.create(user=user)
+    grandparent_cert.program.add_program_requirement(parent_cert.program)
+    child.add_requirement(CourseRunFactory.create().course)
+
+    revoked = revoke_program_certificates_if_requirements_unmet(user, [child])
+
+    assert {cert.id for cert in revoked} == {
+        child_cert.id,
+        parent_cert.id,
+        grandparent_cert.id,
+    }
