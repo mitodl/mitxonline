@@ -149,7 +149,14 @@ export class OrderSummaryCard extends React.Component<Props, State> {
     }
   }
 
+  // True while a coupon request is out. One at a time, so an earlier code's
+  // response can't send a later Place Order to checkout before its code applies.
+  couponSubmitPending = false
+
   handlePlaceOrder = async () => {
+    if (this.couponSubmitPending) {
+      return
+    }
     const formik = this.formikRef.current
     const { discounts } = this.props
 
@@ -229,9 +236,18 @@ export class OrderSummaryCard extends React.Component<Props, State> {
               innerRef={this.formikRef}
               initialValues={{ couponCode: "" }}
               enableReinitialize={true}
+              // No validators: blur validation would only wipe the server's
+              // error, and the layout shift makes the click after it miss.
+              validateOnBlur={false}
               onSubmit={async (values, formikHelpers) => {
-                if (addDiscount) {
-                  const applied = await addDiscount(values, formikHelpers)
+                if (this.couponSubmitPending) {
+                  return
+                }
+                this.couponSubmitPending = true
+                try {
+                  const applied = addDiscount ?
+                    await addDiscount(values, formikHelpers) :
+                    false
 
                   if (applied) {
                     // Clear the coupon code field after successful application
@@ -242,8 +258,8 @@ export class OrderSummaryCard extends React.Component<Props, State> {
                       this.goToCheckout()
                     }
                   }
-
-                  // Reset flag
+                } finally {
+                  this.couponSubmitPending = false
                   this.setState({ submittingPlaceOrder: false })
                 }
               }}

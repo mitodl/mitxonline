@@ -335,6 +335,16 @@ describe("CartPage", () => {
       })
     })
 
+    it("doesn't call the code invalid when the request fails for another reason", async () => {
+      const { result, setErrors } = await callAddDiscount("GOOD", {
+        status: 406
+      })
+      assert.isFalse(result)
+      sinon.assert.calledWith(setErrors, {
+        couponCode: "We couldn't apply that code right now. Please try again."
+      })
+    })
+
     it("returns false without calling the API for a blank code", async () => {
       const { result, page } = await callAddDiscount("  ", { status: 200 })
       assert.isFalse(result)
@@ -383,6 +393,20 @@ describe("CartPage", () => {
       "Discount code BAD is invalid."
     )
     assert.equal(wrapper.find("input#couponCode").prop("value"), "BAD")
+    wrapper.unmount()
+  })
+
+  it("keeps the coupon error when the field loses focus", async () => {
+    // Clicking Place Order blurs the field first; dropping the error there
+    // moves the button out from under the click.
+    const wrapper = await submitCouponThroughForm("BAD", 404)
+    wrapper.find("input#couponCode").simulate("blur")
+    await new Promise(resolve => setTimeout(resolve, 0))
+    wrapper.update()
+    assert.equal(
+      wrapper.find("#couponCodeError").hostNodes().text(),
+      "Discount code BAD is invalid."
+    )
     wrapper.unmount()
   })
 

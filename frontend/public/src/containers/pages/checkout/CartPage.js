@@ -189,9 +189,13 @@ export class CartPage extends React.Component<Props, CartState> {
       forceRequest()
       return true
     }
-    // Show error in the input field
+    // Show error in the input field. Only a 404 means the code was rejected;
+    // anything else (no basket, server error) says nothing about the code.
     setErrors({
-      couponCode: `Discount code ${subbedCode} is invalid.`
+      couponCode:
+        resp.status === 404 ?
+          `Discount code ${subbedCode} is invalid.` :
+          "We couldn't apply that code right now. Please try again."
     })
     return false
   }

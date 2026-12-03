@@ -152,6 +152,54 @@ describe("OrderSummaryCard", () => {
       return { wrapper, clearCouponField, onCheckout }
     }
 
+    it("ignores a second submit while a coupon request is out", async () => {
+      // Apply code A, then Place Order with code B before A answers: A's
+      // success must not send B's order to checkout.
+      let resolveFirst = (applied: boolean) => {} // eslint-disable-line no-unused-vars
+      const addDiscount = sandbox.stub()
+      addDiscount.onFirstCall().returns(
+        new Promise(resolve => {
+          resolveFirst = resolve
+        })
+      )
+      addDiscount.resolves(true)
+      const onCheckout = sandbox.stub()
+      const wrapper = shallow(
+        <OrderSummaryCard
+          {...baseProps}
+          isAuthenticated={true}
+          addDiscount={addDiscount}
+          onCheckout={onCheckout}
+        />
+      )
+      sandbox.stub(wrapper.instance(), "clearCouponField")
+      const submitForm = sandbox.stub()
+      wrapper.instance().formikRef = {
+        current: { values: { couponCode: "B" }, submitForm }
+      }
+      const onSubmit = wrapper.find("Formik").prop("onSubmit")
+      const first = onSubmit({ couponCode: "A" }, {})
+
+      await wrapper.instance().handlePlaceOrder()
+      await onSubmit({ couponCode: "B" }, {})
+      sinon.assert.notCalled(submitForm)
+      sinon.assert.calledOnce(addDiscount)
+
+      resolveFirst(true)
+      await first
+      sinon.assert.notCalled(onCheckout)
+      assert.isFalse(wrapper.instance().couponSubmitPending)
+    })
+
+    it("resets the Place Order flag without an addDiscount handler", async () => {
+      const wrapper = shallow(
+        <OrderSummaryCard {...baseProps} isAuthenticated={true} />
+      )
+      wrapper.setState({ submittingPlaceOrder: true })
+      await wrapper.find("Formik").prop("onSubmit")({ couponCode: "X" }, {})
+      assert.isFalse(wrapper.state("submittingPlaceOrder"))
+    })
+
     it("keeps the field and its error when the code is rejected", async () => {
       const { clearCouponField, onCheckout } = await submitCoupon(false, false)
       sinon.assert.notCalled(clearCouponField)
