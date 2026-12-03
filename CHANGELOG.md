@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [2026.12.3.1] - 2026-12-03
+
+### Changes
+
+- **Add zero-value/B2B filters and add-to-cart link to Product admin** (#4384) by jkachel@mit.edu
+- **revoke course reevaluate program cert** (#4368) by collinp@mit.edu
+- **Remove two Celery tasks that nothing queues or schedules** (#4348) by asad.ali@arbisoft.com
+- **Remove three unused flexible pricing serializers** (#4345) by asad.ali@arbisoft.com
+- **Show a short clone error instead of Studio's error page** (#4333) by tmacey@mit.edu
+- **Build the production image in CI and smoke-test it** (#4365) by tmacey@mit.edu
+- **Test course run selection in the verifiable credential backfill** (#4341) by ahiguera@mit.edu
+- **Add Optibot configuration** (#4383) by tmacey@mit.edu
+- **Move four mitol packages off the pkg_resources namespace** (#4364) by tmacey@mit.edu
+- **Let staff correct an organization's courseware ID prefix before it has runs** (#4334) by tmacey@mit.edu
+
 ## [2026.12.2.1] - 2026-12-02
 
 ### Changes
