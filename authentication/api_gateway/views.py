@@ -1,6 +1,9 @@
 """Authentication views"""
 
+import hashlib
 import logging
+import secrets
+from base64 import urlsafe_b64encode
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from django.conf import settings
@@ -278,12 +281,24 @@ class AccountActionStartView(RedirectView):
         }
         callback_url = f"{settings.SITE_BASE_URL.removesuffix('/')}{reverse('account-action-complete')}?{urlencode(callback_qs)}"
 
+        # Keycloak rejects an authorization request without an S256 challenge
+        # once the client requires PKCE. The callback never redeems the code,
+        # so the verifier isn't kept.
+        code_verifier = secrets.token_urlsafe(64)
+        code_challenge = (
+            urlsafe_b64encode(hashlib.sha256(code_verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
+
         qs = {
             "client_id": settings.KEYCLOAK_CLIENT_ID,
             "response_type": "code",
             "redirect_uri": callback_url,
             "scope": "openid",
             "kc_action": self.ACTION_MAPPING[action],
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
         }
 
         return f"{keycloak_realm_url()}/protocol/openid-connect/auth?{urlencode(qs)}"
