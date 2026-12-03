@@ -285,7 +285,7 @@ def _run_checkout_preflight(
     return pm.hook.checkout_finalize_basket(request=request, basket=basket)
 
 
-def generate_checkout_payload(  # noqa: PLR0913
+def generate_checkout_payload(  # noqa: C901, PLR0913
     request,
     *,
     basket=None,

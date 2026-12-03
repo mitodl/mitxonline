@@ -3889,10 +3889,6 @@ def test_generate_checkout_payload_retries_without_payment_method_types(  # noqa
         assert last.kwargs["merchant_fields"] == first.kwargs["merchant_fields"]
 
 
-def _create_stripe_checkout_order(user, product, session_id="cs_test_open"):
-    """Create a pending Stripe order for the product, with its CheckoutSession logged."""
-
-
 def _create_stripe_order(user, product):
     """Create a pending Stripe order for the product."""
 

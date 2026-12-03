@@ -2341,13 +2341,21 @@ def test_checkout_result_success_ignores_other_users_orders(
     ],
 )
 def test_checkout_result_cancel_redirects_to_cart(  # noqa: PLR0913
-    mocker, user, user_client, own_order, state, gateway_type, signed, expect_expire
+    caplog,
+    mocker,
+    user,
+    user_client,
+    own_order,
+    state,
+    gateway_type,
+    signed,
+    expect_expire,
 ):
     """
     The cancel handler redirects to the cart with the cancelled message, and
     queues expiring the checkout session of the user's pending Stripe order,
     but only from the signed URL given to Stripe. The order itself is left for
-    the webhook.
+    the queued task.
     """
 
     mock_expire = mocker.patch(
@@ -2364,16 +2372,9 @@ def test_checkout_result_cancel_redirects_to_cart(  # noqa: PLR0913
             reverse(
                 "checkout-result-cancel",
                 kwargs={"reference_number": order.reference_number},
-            )
+            ),
+            {"token": sign_checkout_cancel(order.reference_number) if signed else "x"},
         )
-
-    resp = user_client.get(
-        reverse(
-            "checkout-result-cancel",
-            kwargs={"reference_number": order.reference_number},
-        ),
-        {"token": sign_checkout_cancel(order.reference_number) if signed else "x"},
-    )
 
     assert resp.status_code == 302
     assert resp.url == reverse("cart")
@@ -2381,15 +2382,14 @@ def test_checkout_result_cancel_redirects_to_cart(  # noqa: PLR0913
         {"type": USER_MSG_TYPE_PAYMENT_CANCELLED}
     )
     order.refresh_from_db()
-    assert order.state == OrderStatus.PENDING
-    assert (
-        f"CheckoutResultCancelView: order={order.reference_number} user={user.id}"
-    ) in caplog.text
     assert order.state == state
     if expect_expire:
         mock_expire.assert_called_once_with(order.id)
     else:
         mock_expire.assert_not_called()
+    assert (
+        f"CheckoutResultCancelView: order={order.reference_number} user={user.id}"
+    ) in caplog.text
 
 
 def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):
