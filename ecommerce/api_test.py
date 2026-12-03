@@ -5100,6 +5100,49 @@ def test_deleting_basket_with_discount(mocker, user, taxed_locale, delete_via):
     assert not BasketItemTax.objects.filter(basket_item_id=item.id).exists()
 
 
+def test_recalculate_basket_tax_uses_saved_location(user, taxed_locale):
+    """Tax uses the location saved on the basket, not a stale copy of it."""
+
+    stale = _located_basket(user, country_code="US")
+    item = BasketItemFactory.create(
+        basket=stale, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    # Another request re-locates the basket after this one loaded it.
+    _located = Basket.objects.get(pk=stale.pk)
+    _located.set_location(
+        [UserCalculatedLocation("IN", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
+    )
+    _located.save()
+
+    recalculate_basket_tax(stale)
+
+    assert item.taxes.get().tax_amount == Decimal("18.00")
+
+
+def test_deleting_discount_retaxes_baskets(user, taxed_locale):
+    """Deleting a Discount re-taxes the baskets its redemptions were on."""
+
+    basket = _located_basket(user)
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    discount = UnlimitedUseDiscountFactory.create(
+        discount_type=DISCOUNT_TYPE_DOLLARS_OFF, amount=Decimal(50)
+    )
+    BasketDiscount.objects.create(
+        redeemed_basket=basket,
+        redeemed_discount=discount,
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+    )
+    assert item.taxes.get().tax_amount == Decimal("9.00")
+
+    discount.delete()
+
+    assert Basket.objects.filter(pk=basket.pk).exists()
+    assert item.taxes.get().tax_amount == Decimal("18.00")
+
+
 def test_deleting_basket_discounts_retaxes(mocker, user):
     """Deleting the discount itself, singly or in bulk, re-taxes the basket."""
 
