@@ -24,6 +24,7 @@ from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
     MITOL_PAYMENT_GATEWAY_STRIPE,
 )
+from reversion.models import Version
 
 from b2b.api import (
     get_active_contracts_from_basket_items,
@@ -328,7 +329,9 @@ def generate_checkout_payload(  # noqa: PLR0913
     # request can't re-tax the basket while its tax is copied into the order.
     checkout_update = BasketUpdate(operation=BASKET_UPDATE_CHECKOUT)
     with transaction.atomic():
-        lock_basket(basket)
+        # Another request may have re-located the basket while this one waited
+        # for the lock; use the location it saved.
+        lock_basket(basket, refresh_location=True)
         run_basket_pre_update_hooks(request, basket, checkout_update)
         run_basket_post_update_hooks(request, basket, checkout_update)
 
@@ -808,18 +811,34 @@ def add_product_to_basket(
     return item, created
 
 
-def lock_basket(basket: Basket):
+def lock_basket(basket: Basket, *, refresh_location: bool = False):
     """
     Lock the basket's row until the end of the current transaction.
 
     Serializes changes to what's derived from the basket (such as its tax), so
     concurrent requests for the same basket take turns. Must be called inside
     a transaction; taking the lock again in the same transaction is a no-op.
+
+    Kwargs:
+    - refresh_location (bool): also reload the basket's location fields from
+      the locked row, in case another request saved a new location while this
+      one waited for the lock
     """
 
-    Basket.objects.select_for_update().filter(pk=basket.pk).values_list(
-        "pk", flat=True
-    ).first()
+    if not refresh_location:
+        Basket.objects.select_for_update().filter(pk=basket.pk).values_list(
+            "pk", flat=True
+        ).first()
+        return
+
+    location = (
+        Basket.objects.select_for_update()
+        .filter(pk=basket.pk)
+        .values(*basket.LOCATION_FIELDS)
+        .first()
+    )
+    for field, value in (location or {}).items():
+        setattr(basket, field, value)
 
 
 def recalculate_basket_tax(basket: Basket):
@@ -840,12 +859,20 @@ def recalculate_basket_tax(basket: Basket):
         # Two requests replacing the same basket's tax at once could each
         # delete and then insert, leaving both sets; checkout would copy both
         # into the order. Every tax writer takes the basket lock first.
-        lock_basket(basket)
+        # The location may have been saved by another request while this one
+        # waited for the lock.
+        lock_basket(basket, refresh_location=True)
 
         # Read the rate under the lock, so a rate change made while this
-        # request waited for it is the one used.
+        # request waited for it is the one used. The version is the one read
+        # with the rate (latest_version_id), not looked up again, so the two
+        # come from the same snapshot.
         tax_rate = get_tax_rate_for_locations(basket.user_locations)
-        version = tax_rate.current_version if tax_rate else None
+        version = (
+            Version.objects.get(pk=tax_rate.latest_version_id)
+            if tax_rate and tax_rate.latest_version_id is not None
+            else None
+        )
 
         BasketItemTax.objects.filter(basket_item__basket=basket).delete()
 
