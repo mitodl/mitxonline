@@ -2838,6 +2838,56 @@ def test_cull_stale_pending_orders_checks_stripe(mocker, settings, user, stripe_
         mock_fulfill.assert_not_called()
 
 
+@pytest.mark.django_db(transaction=True)
+def test_cull_stale_pending_orders_fulfills_paid_order_outside_transaction(
+    mocker, settings
+):
+    """
+    The cull runs from a Celery task, which isn't in a transaction. Fulfilling a
+    paid stale order there should work, so its row lock needs a transaction of
+    its own. The other tests can't catch this: each runs in a transaction.
+    """
+    settings.PENDING_ORDER_CULL_AGE_DAYS = 60
+    mocker.patch(
+        "ecommerce.api.process_stripe_checkout_session_status",
+        return_value={
+            "status": STRIPE_OVERALL_CHECKOUT_STATUS_PAID,
+            "transaction": {
+                "id": "cs_test_stale_paid",
+                "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+                "payment_status": STRIPE_PAYMENT_STATUS_PAID,
+                "payment_record": STRIPE_TEST_PAYMENT_RECORD_ID,
+                "amount_total": 1000,
+            },
+        },
+    )
+    mocker.patch("ecommerce.api.sync_hubspot_deal")
+    mock_receipt = mocker.patch("ecommerce.models.send_ecommerce_order_receipt")
+
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    TransactionFactory.create(
+        order=order,
+        transaction_id="cs_test_stale_paid",
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+        data={"object": STRIPE_OBJECT_CHECKOUT_SESSION, "id": "cs_test_stale_paid"},
+    )
+    Order.objects.filter(pk=order.pk).update(
+        created_on=now_in_utc() - timedelta(days=61)
+    )
+
+    cull_stale_pending_orders()
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.FULFILLED
+    assert order.transactions.get().amount == Decimal("10.00")
+    assert find_order_for_stripe_payment_record(STRIPE_TEST_PAYMENT_RECORD_ID) == order
+    mock_receipt.delay.assert_called_once_with(order.id)
+
+
 def test_log_stripe_event():
     """Test that the event logging functionality works as expected."""
 
@@ -3611,11 +3661,53 @@ def test_stripe_order_fulfilled_from_session_can_be_found_for_refund(
     assert find_order(payment_id) is None
 
     PendingOrder.objects.get(pk=order.id).get_object_flow().fulfill(
-        {**session, **paid_session_payment}
+        {
+            **session,
+            **paid_session_payment,
+            "payment_status": STRIPE_PAYMENT_STATUS_PAID,
+            "amount_total": 1000,
+        }
     )
 
     assert find_order(payment_id) == order
     assert order.transactions.count() == 1
+    assert order.transactions.get().amount == Decimal("10.00")
+
+
+def test_stripe_order_cancelled_from_session_records_no_amount():
+    """
+    The pending order check cancels an order whose CheckoutSession expired, and
+    passes that session along. Nothing was paid, so the transaction logged at
+    checkout shouldn't pick up the session's total as its amount.
+    """
+
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    session = {
+        "id": "cs_test_cancelled_from_session",
+        "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+        "payment_intent": None,
+        "amount_total": 1000,
+    }
+    order.get_object_flow().create_transaction(
+        {**session, "status": "open", "payment_status": STRIPE_PAYMENT_STATUS_UNPAID},
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+    )
+
+    PendingOrder.objects.get(pk=order.id).get_object_flow().cancel(
+        api_response_data={
+            **session,
+            "status": "expired",
+            "payment_status": STRIPE_PAYMENT_STATUS_UNPAID,
+        }
+    )
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.CANCELED
+    assert order.transactions.get().amount == Decimal(0)
 
 
 def test_find_order_for_stripe_payment_intent_no_match():

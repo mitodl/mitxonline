@@ -46,6 +46,7 @@ from ecommerce.constants import (
     REFERENCE_NUMBER_PREFIX,
     REFUND_WINDOW_DAYS,
     STRIPE_OBJECT_CHECKOUT_SESSION,
+    STRIPE_PAYMENT_STATUS_PAID,
     STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
     TRANSACTION_TYPE_PAYMENT,
     TRANSACTION_TYPE_REFUND,
@@ -1021,7 +1022,18 @@ class OrderFlow:
             # Keep the paid copy: it has the PaymentIntent or PaymentRecord
             # that refunds are matched on, and the one from checkout doesn't.
             order_transaction.data = payment_data
-            order_transaction.save(update_fields=["data", "updated_on"])
+            update_fields = ["data", "updated_on"]
+            # Only a paid session has an amount to record. The pending order
+            # check also sends the session here when it cancels an order whose
+            # session expired, and nothing was paid for that one. amount_total
+            # is in cents, like the Event's.
+            if (
+                payment_data.get("payment_status") == STRIPE_PAYMENT_STATUS_PAID
+                and payment_data.get("amount_total") is not None
+            ):
+                order_transaction.amount = Decimal(payment_data["amount_total"]) / 100
+                update_fields.append("amount")
+            order_transaction.save(update_fields=update_fields)
 
         return order_transaction, created
 

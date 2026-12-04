@@ -874,22 +874,23 @@ def _check_stale_stripe_orders(orders):  # noqa: C901
             )
             continue
 
-        locked_order = Order.objects.select_for_update().get(pk=order.id)
-        if locked_order.state in [
-            OrderStatus.FULFILLED,
-            OrderStatus.CANCELED,
-            OrderStatus.ERRORED,
-            OrderStatus.REFUNDED,
-            OrderStatus.DECLINED,
-        ]:
-            continue
-
-        log.debug(
-            "Stale order %s was paid in Stripe, fulfilling it",
-            locked_order.reference_number,
-        )
-
+        # The row lock only works inside a transaction, and the Celery task
+        # that runs this isn't in one.
         with transaction.atomic():
+            locked_order = Order.objects.select_for_update().get(pk=order.id)
+            if locked_order.state in [
+                OrderStatus.FULFILLED,
+                OrderStatus.CANCELED,
+                OrderStatus.ERRORED,
+                OrderStatus.REFUNDED,
+                OrderStatus.DECLINED,
+            ]:
+                continue
+
+            log.debug(
+                "Stale order %s was paid in Stripe, fulfilling it",
+                locked_order.reference_number,
+            )
             fulfill_completed_order(locked_order, session["transaction"])
 
     return keep_ids
