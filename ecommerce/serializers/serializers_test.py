@@ -193,7 +193,7 @@ def test_basket_serializer(mock_context):
     """
     Tests serialization of a Basket with products for a user.
     """
-    basket_item = BasketItemFactory.create()
+    basket_item = BasketItemFactory.create(basket__located=False)
     basket = basket_item.basket
     basket_serialized = BasketSerializer(instance=basket).data
     basket_item_serialized = BasketItemSerializer(basket_item).data

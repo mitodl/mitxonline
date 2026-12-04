@@ -66,6 +66,7 @@ from ecommerce.factories import (
     ProgramProductFactory,
     TransactionFactory,
     UnlimitedUseDiscountFactory,
+    locate_test_basket,
     make_paid_amount_off_offer,
     make_purchase,
 )
@@ -142,6 +143,7 @@ def create_basket(user, products):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(
         product=products[random.randrange(0, len(products))],  # noqa: S311
@@ -159,6 +161,7 @@ def create_basket_with_product(user, product):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(product=product, basket=basket, quantity=1)
     basket_item.save()
@@ -3089,7 +3092,7 @@ def test_basket_add_records_location(settings, user, user_client, multiple):
 def test_add_basket_item_to_another_users_basket(user_drf_client, user):
     """Naming someone else's basket adds the item to the requester's own instead."""
 
-    other_basket = BasketFactory.create()
+    other_basket = BasketFactory.create(located=False)
     BasketFactory.create(user=user)
     product = ProductFactory.create()
 

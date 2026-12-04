@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 import faker
 import reversion
-from factory import LazyAttribute, SubFactory, fuzzy
+from django.test import RequestFactory
+from factory import LazyAttribute, SubFactory, fuzzy, post_generation
 from factory.django import DjangoModelFactory
 from reversion.models import Version
 
@@ -101,6 +102,25 @@ class InternalDiscountFactory(DiscountFactory):
     redemption_type = REDEMPTION_TYPE_INTERNAL
 
 
+def locate_test_basket(basket):
+    """
+    Give a test basket the location checkout will find for its user.
+
+    The app locates a basket when an item goes into it, and checkout sends a
+    basket whose location has changed back to the cart. A test that builds a
+    basket directly skips the first, so it needs this to get past the second.
+    Test requests don't geolocate, so this is usually the profile country.
+    """
+
+    # location.api imports users.models, which pulls in ecommerce models.
+    from location.api import determine_user_location  # noqa: PLC0415
+
+    request = RequestFactory().get("/")
+    request.user = basket.user
+    basket.set_location(determine_user_location(request))
+    basket.save(update_fields=[*basket.LOCATION_FIELDS])
+
+
 class BasketFactory(DjangoModelFactory):
     """Factory for Basket"""
 
@@ -108,6 +128,14 @@ class BasketFactory(DjangoModelFactory):
 
     class Meta:
         model = models.Basket
+        skip_postgeneration_save = True
+
+    @post_generation
+    def located(self, create, extracted, **kwargs):  # noqa: ARG002
+        """Locate the basket as the app would; pass located=False to skip."""
+
+        if create and extracted is not False and self.user_id:
+            locate_test_basket(self)
 
 
 class BasketItemFactory(DjangoModelFactory):

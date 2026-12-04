@@ -1,7 +1,5 @@
 """Tests for the basket location hook."""
 
-from datetime import timedelta
-
 import pytest
 from django.contrib.auth.models import AnonymousUser
 from django.test import RequestFactory
@@ -48,7 +46,7 @@ def test_basket_location_hook(
     mock_locate = mocker.patch(
         "location.api.determine_user_location", return_value=locations
     )
-    basket = BasketFactory.create(user=user)
+    basket = BasketFactory.create(user=user, located=False)
     request = RequestFactory().get("/")
     request.user = user
 
@@ -96,7 +94,7 @@ def test_basket_location_hook_lookup_error(mocker, user, caplog):
         "location.api.determine_user_location",
         side_effect=RuntimeError("duplicate NetBlock rows"),
     )
-    basket = BasketFactory.create(user=user)
+    basket = BasketFactory.create(user=user, located=False)
     request = RequestFactory().get("/")
     request.user = user
 
@@ -115,9 +113,8 @@ def test_basket_location_hook_lookup_error(mocker, user, caplog):
     assert f"Couldn't determine the location for basket {basket.id}" in caplog.text
 
 
-@pytest.mark.parametrize("stale", [True, False])
-def test_basket_location_hook_checkout(mocker, settings, user, stale):
-    """At checkout the hook re-locates a stale basket and keeps a fresh one."""
+def test_basket_location_hook_checkout(mocker, user):
+    """At checkout the hook leaves the basket alone: checkout locates it itself."""
 
     mock_locate = mocker.patch(
         "location.api.determine_user_location",
@@ -125,13 +122,10 @@ def test_basket_location_hook_checkout(mocker, settings, user, stale):
     )
     basket = BasketFactory.create(
         user=user,
+        located=False,
         location_country_code="US",
         location_source=GEOLOCATION_TYPE_GEOIP,
-        location_determined_on=now_in_utc()
-        - timedelta(
-            hours=settings.ECOMMERCE_BASKET_LOCATION_MAX_AGE_HOURS
-            + (1 if stale else -1)
-        ),
+        location_determined_on=now_in_utc(),
     )
     request = RequestFactory().get("/")
     request.user = user
@@ -143,5 +137,5 @@ def test_basket_location_hook_checkout(mocker, settings, user, stale):
     )
 
     basket.refresh_from_db()
-    assert mock_locate.called is stale
-    assert basket.location_country_code == ("IN" if stale else "US")
+    mock_locate.assert_not_called()
+    assert basket.location_country_code == "US"

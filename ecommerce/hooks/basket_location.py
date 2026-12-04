@@ -2,8 +2,8 @@
 Basket hook that records where the user is.
 
 Runs before each basket change so the location is in place for anything
-that needs it later in the change (tax, blocked-country checks). At checkout
-it keeps a location that's still fresh (see basket_location_is_stale).
+that needs it later in the change (tax, blocked-country checks). Checkout
+locates the basket itself (see generate_checkout_payload), so this skips it.
 """
 
 import pluggy
@@ -22,16 +22,11 @@ class BasketLocation:
 
         # ecommerce.api imports this module's plugin manager; import here to
         # avoid the cycle.
-        from ecommerce.api import (  # noqa: PLC0415
-            basket_location_is_stale,
-            locate_basket,
-        )
+        from ecommerce.api import locate_basket  # noqa: PLC0415
 
-        # Checkout uses the location the basket already has unless it's stale,
-        # so the user is taxed where they were when they filled the basket.
-        if update.operation == BASKET_UPDATE_CHECKOUT and not basket_location_is_stale(
-            basket
-        ):
+        # Checkout has already located the basket, before its pre-flight
+        # checks, and compared it with the location the cart was taxed on.
+        if update.operation == BASKET_UPDATE_CHECKOUT:
             return
 
         # The location can't change within a request, so a request that adds
