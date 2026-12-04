@@ -68,6 +68,7 @@ from ecommerce.api import (
     establish_basket,
     establish_basket_for_request,
     find_order_for_stripe_payment_intent,
+    find_order_for_stripe_payment_record,
     find_paid_program_order_for_zero_value_order,
     fulfill_completed_order,
     fulfill_order_from_cybersource_transaction,
@@ -97,6 +98,8 @@ from ecommerce.constants import (
     STRIPE_CHECKOUT_SESSION_STATUS_EXPIRED,
     STRIPE_CHECKOUT_SESSION_STATUS_OPEN,
     STRIPE_EVENT_CHARGE_REFUND_UPDATED,
+    STRIPE_EVENT_CHECKOUT_SESSION_ASYNC_PAYMENT_SUCCEEDED,
+    STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED,
     STRIPE_EVENT_CHECKOUT_SESSION_EXPIRED,
     STRIPE_EVENT_REFUND_UPDATED,
     STRIPE_OBJECT_CHECKOUT_SESSION,
@@ -2835,6 +2838,56 @@ def test_cull_stale_pending_orders_checks_stripe(mocker, settings, user, stripe_
         mock_fulfill.assert_not_called()
 
 
+@pytest.mark.django_db(transaction=True)
+def test_cull_stale_pending_orders_fulfills_paid_order_outside_transaction(
+    mocker, settings
+):
+    """
+    The cull runs from a Celery task, which isn't in a transaction. Fulfilling a
+    paid stale order there should work, so its row lock needs a transaction of
+    its own. The other tests can't catch this: each runs in a transaction.
+    """
+    settings.PENDING_ORDER_CULL_AGE_DAYS = 60
+    mocker.patch(
+        "ecommerce.api.process_stripe_checkout_session_status",
+        return_value={
+            "status": STRIPE_OVERALL_CHECKOUT_STATUS_PAID,
+            "transaction": {
+                "id": "cs_test_stale_paid",
+                "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+                "payment_status": STRIPE_PAYMENT_STATUS_PAID,
+                "payment_record": STRIPE_TEST_PAYMENT_RECORD_ID,
+                "amount_total": 1000,
+            },
+        },
+    )
+    mocker.patch("ecommerce.api.sync_hubspot_deal")
+    mock_receipt = mocker.patch("ecommerce.models.send_ecommerce_order_receipt")
+
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    TransactionFactory.create(
+        order=order,
+        transaction_id="cs_test_stale_paid",
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+        data={"object": STRIPE_OBJECT_CHECKOUT_SESSION, "id": "cs_test_stale_paid"},
+    )
+    Order.objects.filter(pk=order.pk).update(
+        created_on=now_in_utc() - timedelta(days=61)
+    )
+
+    cull_stale_pending_orders()
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.FULFILLED
+    assert order.transactions.get().amount == Decimal("10.00")
+    assert find_order_for_stripe_payment_record(STRIPE_TEST_PAYMENT_RECORD_ID) == order
+    mock_receipt.delay.assert_called_once_with(order.id)
+
+
 def test_log_stripe_event():
     """Test that the event logging functionality works as expected."""
 
@@ -2918,13 +2971,14 @@ class MockedCheckoutSessionClient:
     cancel_reason = ""
     reference_number = ""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         session_status,
         payment_status,
         payment_intent_status,
         cancel_reason,
         ref_no,
+        payment_record_id="",
     ):
         """Set up the session with the noted statuses."""
 
@@ -2934,9 +2988,14 @@ class MockedCheckoutSessionClient:
         # These get ignored later on if expand doesn't get set.
         self.payment_intent_status = payment_intent_status
         self.cancel_reason = cancel_reason
+        # Only returned when retrieved with a preview API version, like Stripe.
+        self.payment_record_id = payment_record_id
+        self.retrieve_options = None
 
-    def retrieve(self, session_id, options=None):
+    def retrieve(self, session_id, params=None, options=None):
         """Retrieve the (fake) checkout session."""
+
+        self.retrieve_options = options
 
         session = stripe_checkout_session()
         session.id = session_id
@@ -2944,10 +3003,15 @@ class MockedCheckoutSessionClient:
         session.payment_status = self.payment_status
         session.client_reference_id = self.reference_number
 
+        if self.payment_record_id and str(
+            (options or {}).get("stripe_version", "")
+        ).endswith(".preview"):
+            session.payment_record = self.payment_record_id
+
         if (
-            isinstance(options, dict)
-            and "expand" in options
-            and "payment_intent" in options["expand"]
+            isinstance(params, dict)
+            and "expand" in params
+            and "payment_intent" in params["expand"]
             and len(self.payment_intent_status) > 0
         ):
             session.payment_intent = stripe_payment_intent()
@@ -3112,6 +3176,73 @@ def test_process_stripe_checkout_completed(  # noqa: PLR0913
         assert updated_order.state == OrderStatus.CANCELED
     else:
         assert updated_order.state == OrderStatus.ERRORED
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED,
+        STRIPE_EVENT_CHECKOUT_SESSION_ASYNC_PAYMENT_SUCCEEDED,
+    ],
+)
+@pytest.mark.parametrize("payment_method_types_enabled", [True, False])
+def test_process_stripe_checkout_completed_custom_payment_method(
+    mocker,
+    settings,
+    bootstrapped_verified_program,
+    payment_method_types_enabled,
+    event_type,
+):
+    """
+    A custom payment method (e.g. PayPal) checkout has no PaymentIntent, just a
+    PaymentRecord. The order should be fulfilled, and the PaymentRecord saved
+    with the payment so the refund can be matched to it later. The PaymentRecord
+    is only on preview API versions, so it's only requested if custom payment
+    method types are turned on. Delayed payments are fulfilled from the async
+    payment succeeded event the same way.
+    """
+
+    settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = (
+        payment_method_types_enabled
+    )
+    *_, cr_product = bootstrapped_verified_program
+    order_line = LineFactory.create(
+        product_version=Version.objects.get_for_object(cr_product).get(),
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+    )
+    cs_client = MockedCheckoutSessionClient(
+        STRIPE_CHECKOUT_SESSION_STATUS_COMPLETE,
+        STRIPE_PAYMENT_STATUS_PAID,
+        "",
+        "",
+        order_line.order.reference_number,
+        payment_record_id=STRIPE_TEST_PAYMENT_RECORD_ID,
+    )
+    mocker.patch(
+        "ecommerce.api._get_stripe_checkout_session_v1", return_value=cs_client
+    )
+
+    event = _configure_checkout_session_object(order_line)
+    event.type = event_type
+    updated_order = process_stripe_checkout_completed(event)
+
+    assert updated_order.state == OrderStatus.FULFILLED
+    payment_data = updated_order.transactions.get(
+        transaction_type=TRANSACTION_TYPE_PAYMENT
+    ).data
+    if payment_method_types_enabled:
+        assert cs_client.retrieve_options["stripe_version"].endswith(".preview")
+        assert (
+            payment_data["data"]["object"]["payment_record"]
+            == STRIPE_TEST_PAYMENT_RECORD_ID
+        )
+        assert (
+            find_order_for_stripe_payment_record(STRIPE_TEST_PAYMENT_RECORD_ID)
+            == updated_order
+        )
+    else:
+        assert cs_client.retrieve_options is None
+        assert "payment_record" not in payment_data["data"]["object"]
 
 
 def test_process_stripe_checkout_expired(bootstrapped_verified_program):
@@ -3350,6 +3481,7 @@ def test_revalidation_passes_a_resolvable_program_child_purchase_discount(
 
 
 STRIPE_TEST_PAYMENT_INTENT_ID = "pi_1GszsK2eZvKYlo2CfhZyoZLp"
+STRIPE_TEST_PAYMENT_RECORD_ID = "pr_test_65Vn0dl402JSKo4eCDq41Ae4ZdXmfNLVJQ"
 
 
 def _stripe_payment_transaction_data(data_shape, payment_intent_id):
@@ -3360,7 +3492,32 @@ def _stripe_payment_transaction_data(data_shape, payment_intent_id):
     - session: a CheckoutSession with an unexpanded PaymentIntent
     - session_expanded: a CheckoutSession with the PaymentIntent expanded
       (from the pending order check)
+    - record_event / record_session: the event or CheckoutSession for a custom
+      payment method payment, which has a PaymentRecord and no PaymentIntent
+      (payment_intent_id is used as the PaymentRecord ID)
     """
+
+    if data_shape == "record_event":
+        return {
+            "id": f"evt_{uuid.uuid4().hex}",
+            "object": "event",
+            "data": {
+                "object": {
+                    "id": "cs_test",
+                    "object": "checkout.session",
+                    "payment_intent": None,
+                    "payment_record": payment_intent_id,
+                }
+            },
+        }
+
+    if data_shape == "record_session":
+        return {
+            "id": f"cs_{uuid.uuid4().hex}",
+            "object": "checkout.session",
+            "payment_intent": None,
+            "payment_record": payment_intent_id,
+        }
 
     if data_shape == "event":
         return {
@@ -3418,6 +3575,7 @@ def _configure_refund_event(
     *,
     status="succeeded",
     payment_intent_id=STRIPE_TEST_PAYMENT_INTENT_ID,
+    payment_record_id=None,
     amount=1000,
 ):
     """Generate a Stripe refund event."""
@@ -3425,6 +3583,7 @@ def _configure_refund_event(
     refund = stripe_refund()
     refund.status = status
     refund.payment_intent = payment_intent_id
+    refund.payment_record = payment_record_id
     refund.amount = amount
 
     event = stripe_event()
@@ -3443,6 +3602,112 @@ def test_find_order_for_stripe_payment_intent(data_shape):
     _create_stripe_order_with_payment(payment_intent_id="pi_someotherintent")
 
     assert find_order_for_stripe_payment_intent(STRIPE_TEST_PAYMENT_INTENT_ID) == order
+
+
+@pytest.mark.parametrize("data_shape", ["record_event", "record_session"])
+def test_find_order_for_stripe_payment_record(data_shape):
+    """The order should be found from the PaymentRecord of a custom payment."""
+
+    order = _create_stripe_order_with_payment(
+        data_shape=data_shape, payment_intent_id=STRIPE_TEST_PAYMENT_RECORD_ID
+    )
+    _create_stripe_order_with_payment(
+        data_shape=data_shape, payment_intent_id="pr_test_someotherrecord"
+    )
+    _create_stripe_order_with_payment()
+
+    assert find_order_for_stripe_payment_record(STRIPE_TEST_PAYMENT_RECORD_ID) == order
+    assert find_order_for_stripe_payment_record("pr_test_nomatch") is None
+
+
+@pytest.mark.parametrize(
+    ("paid_session_payment", "find_order", "payment_id"),
+    [
+        (
+            {"payment_intent": None, "payment_record": STRIPE_TEST_PAYMENT_RECORD_ID},
+            find_order_for_stripe_payment_record,
+            STRIPE_TEST_PAYMENT_RECORD_ID,
+        ),
+        (
+            {"payment_intent": {"id": STRIPE_TEST_PAYMENT_INTENT_ID}},
+            find_order_for_stripe_payment_intent,
+            STRIPE_TEST_PAYMENT_INTENT_ID,
+        ),
+    ],
+)
+def test_stripe_order_fulfilled_from_session_can_be_found_for_refund(
+    paid_session_payment, find_order, payment_id
+):
+    """
+    The pending and stale order checks fulfill an order with its CheckoutSession,
+    which has the same ID as the session logged at checkout. The paid session
+    should replace that one, since only it has the PaymentIntent or
+    PaymentRecord that refunds are matched on.
+    """
+
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    session = {
+        "id": "cs_test_fulfilled_from_session",
+        "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+    }
+    order.get_object_flow().create_transaction(
+        {**session, "payment_intent": None},
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+    )
+    assert find_order(payment_id) is None
+
+    PendingOrder.objects.get(pk=order.id).get_object_flow().fulfill(
+        {
+            **session,
+            **paid_session_payment,
+            "payment_status": STRIPE_PAYMENT_STATUS_PAID,
+            "amount_total": 1000,
+        }
+    )
+
+    assert find_order(payment_id) == order
+    assert order.transactions.count() == 1
+    assert order.transactions.get().amount == Decimal("10.00")
+
+
+def test_stripe_order_cancelled_from_session_records_no_amount():
+    """
+    The pending order check cancels an order whose CheckoutSession expired, and
+    passes that session along. Nothing was paid, so the transaction logged at
+    checkout shouldn't pick up the session's total as its amount.
+    """
+
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    session = {
+        "id": "cs_test_cancelled_from_session",
+        "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+        "payment_intent": None,
+        "amount_total": 1000,
+    }
+    order.get_object_flow().create_transaction(
+        {**session, "status": "open", "payment_status": STRIPE_PAYMENT_STATUS_UNPAID},
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+    )
+
+    PendingOrder.objects.get(pk=order.id).get_object_flow().cancel(
+        api_response_data={
+            **session,
+            "status": "expired",
+            "payment_status": STRIPE_PAYMENT_STATUS_UNPAID,
+        }
+    )
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.CANCELED
+    assert order.transactions.get().amount == Decimal(0)
 
 
 def test_find_order_for_stripe_payment_intent_no_match():
@@ -3481,6 +3746,36 @@ def test_process_stripe_refund_updated(
     assert refund_transaction.amount == Decimal(amount) / 100
     assert refund_transaction.data == event.data.object.to_dict(for_json=True)
 
+    downgrade_task_mock.assert_called_once_with(order.id)
+
+
+def test_process_stripe_refund_updated_payment_record(
+    mocker, django_capture_on_commit_callbacks
+):
+    """
+    A refund for a custom payment method (e.g. PayPal) has a PaymentRecord and
+    no PaymentIntent; it should refund the order paid with that PaymentRecord.
+    """
+
+    downgrade_task_mock = mocker.patch(
+        "ecommerce.tasks.perform_downgrade_from_order.delay"
+    )
+    order = _create_stripe_order_with_payment(
+        data_shape="record_event", payment_intent_id=STRIPE_TEST_PAYMENT_RECORD_ID
+    )
+    event = _configure_refund_event(
+        payment_intent_id=None, payment_record_id=STRIPE_TEST_PAYMENT_RECORD_ID
+    )
+
+    with django_capture_on_commit_callbacks(execute=True):
+        result = process_stripe_refund_updated(event)
+
+    assert result == order
+    assert result.state == OrderStatus.REFUNDED
+    assert (
+        order.transactions.get(transaction_type=TRANSACTION_TYPE_REFUND).transaction_id
+        == event.data.object.id
+    )
     downgrade_task_mock.assert_called_once_with(order.id)
 
 
@@ -3562,8 +3857,17 @@ def test_process_stripe_refund_updated_wrong_order_state(
     downgrade_task_mock.assert_not_called()
 
 
-@pytest.mark.parametrize("payment_intent_id", [None, "pi_nomatchingorder"])
-def test_process_stripe_refund_updated_no_order(mocker, payment_intent_id):
+@pytest.mark.parametrize(
+    ("payment_intent_id", "payment_record_id"),
+    [
+        (None, None),
+        ("pi_nomatchingorder", None),
+        (None, "pr_test_nomatchingorder"),
+    ],
+)
+def test_process_stripe_refund_updated_no_order(
+    mocker, payment_intent_id, payment_record_id
+):
     """The refund should fail if there's no order for it."""
 
     downgrade_task_mock = mocker.patch(
@@ -3573,7 +3877,10 @@ def test_process_stripe_refund_updated_no_order(mocker, payment_intent_id):
 
     assert (
         process_stripe_refund_updated(
-            _configure_refund_event(payment_intent_id=payment_intent_id)
+            _configure_refund_event(
+                payment_intent_id=payment_intent_id,
+                payment_record_id=payment_record_id,
+            )
         )
         is False
     )
