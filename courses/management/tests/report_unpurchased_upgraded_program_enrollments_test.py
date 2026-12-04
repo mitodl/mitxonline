@@ -89,6 +89,18 @@ def test_report_unpurchased_upgraded_program_enrollments():
         ),
     )
 
+    # So does buying a program two levels up
+    grandparent_program = ProgramFactory.create()
+    grandparent_program.add_program_requirement(parent_program)
+    grandparent_buyer = _upgraded_enrollment(program)
+    PaidProgram.objects.create(
+        user=grandparent_buyer.user,
+        program=grandparent_program,
+        order=OrderFactory.create(
+            purchaser=grandparent_buyer.user, state=OrderStatus.FULFILLED
+        ),
+    )
+
     # A purchase of an unrelated program doesn't
     other_buyer = _upgraded_enrollment(program)
     PaidProgram.objects.create(

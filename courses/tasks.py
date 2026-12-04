@@ -139,7 +139,7 @@ def send_partner_school_email(record_uuid):
 @app.task
 def generate_program_certificates(batch_size=500):
     """
-    Task to create program certificates for verified enrollments that have
+    Task to create program certificates for active enrollments that have
     earned them but were not issued a certificate (e.g. due to a missed signal).
 
     Args:

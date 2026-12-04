@@ -448,15 +448,15 @@ def reconcile_verified_program_enrollments(
     user, courserun_id, root_program, verified_program_enrollments, programs
 ):
     """
-    Create audit/verified program enrollments as needed to reconcile the
-    learner's verified enrollment state before enrolling them in the course run.
+    Create audit/upgraded program enrollments as needed to reconcile the
+    learner's upgraded enrollment state before enrolling them in the course run.
 
     Raises:
         EnrollmentError: if reconciliation failed
         ExportComplianceCheckError: if the export compliance check failed
     """
     if len(verified_program_enrollments) == 0:
-        # No verified enrollments, so it doesn't matter - the user will get an
+        # No upgraded enrollments, so it doesn't matter - the user will get an
         # audit one. (But make the audit enrollment to not confuse the course run
         # process later.)
         create_program_enrollments(
@@ -475,10 +475,10 @@ def reconcile_verified_program_enrollments(
         len(verified_program_enrollments) == 1
         and verified_program_enrollments[0].program != root_program
     ):
-        # The verified enrollment that's here is _not_ for the root program, so
+        # The upgraded enrollment that's here is _not_ for the root program, so
         # we should stop.
         log.error(
-            "reconcile_verified_program_enrollments: user %s enrolling in %s has no verified enrollment in %s",
+            "reconcile_verified_program_enrollments: user %s enrolling in %s has no upgraded enrollment in %s",
             user,
             courserun_id,
             root_program,
