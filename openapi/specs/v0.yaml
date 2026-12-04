@@ -5047,6 +5047,7 @@ components:
             * `b2b-invalid-basket` - b2b-invalid-basket
             * `basket-empty` - basket-empty
             * `profile-incomplete` - profile-incomplete
+            * `location-changed` - location-changed
         missing_fields:
           type: array
           items:
@@ -6050,6 +6051,7 @@ components:
       - b2b-invalid-basket
       - basket-empty
       - profile-incomplete
+      - location-changed
       type: string
       description: |-
         * `enroll-blocked` - enroll-blocked
@@ -6061,6 +6063,7 @@ components:
         * `b2b-invalid-basket` - b2b-invalid-basket
         * `basket-empty` - basket-empty
         * `profile-incomplete` - profile-incomplete
+        * `location-changed` - location-changed
       x-enum-descriptions:
       - enroll-blocked
       - enroll-compliance-declined
@@ -6071,6 +6074,7 @@ components:
       - b2b-invalid-basket
       - basket-empty
       - profile-incomplete
+      - location-changed
     ExpiredEnrollmentCode:
       type: object
       description: An unused enrollment code taken out of a contract.

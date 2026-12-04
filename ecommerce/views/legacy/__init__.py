@@ -101,6 +101,7 @@ from main.constants import (
     USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
     USER_MSG_TYPE_ENROLL_DUPLICATED,
     USER_MSG_TYPE_ENROLL_FAILED,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_CANCELLED,
     USER_MSG_TYPE_PAYMENT_DECLINED,
     USER_MSG_TYPE_PAYMENT_ERROR,
@@ -1286,6 +1287,13 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
             return redirect_with_user_message(
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_DISCOUNT_INVALID},
+            )
+        if "location_changed" in checkout_payload:
+            # The basket was re-taxed for where the user is now; show them the
+            # new total before they pay it.
+            return redirect_with_user_message(
+                reverse("cart"),
+                {"type": USER_MSG_TYPE_LOCATION_CHANGED},
             )
         if "basket_empty" in checkout_payload:
             return redirect_with_user_message(

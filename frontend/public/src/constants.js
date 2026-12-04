@@ -121,6 +121,7 @@ export const USER_MSG_TYPE_PAYMENT_ERROR_UNKNOWN = "payment-error-unknown"
 export const USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING =
   "payment-pending-processing"
 export const USER_MSG_TYPE_DISCOUNT_INVALID = "discount-invalid"
+export const USER_MSG_TYPE_LOCATION_CHANGED = "location-changed"
 export const USER_MSG_TYPE_REQUIRED_ENROLLMENT_CODE_EMPTY =
   "required-enrollment-code-empty"
 
