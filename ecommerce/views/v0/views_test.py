@@ -1601,11 +1601,14 @@ def test_start_checkout(user, user_drf_client, products):
 
 
 @pytest.mark.skip_nplusone_check
-def test_start_checkout_with_discounts(user, user_drf_client, products, discounts):
+def test_start_checkout_with_discounts(user, user_drf_client, products):
     """
     Applies a discount, then hits the start checkout view, which should create
     an Order record and its associated line items.
     """
+    # A dollars-off discount can exceed the product's price, and checkout
+    # fulfills a zero-total order on the spot instead of leaving it pending.
+    discounts = [DiscountFactory.create(discount_type=DISCOUNT_TYPE_PERCENT_OFF)]
     test_redeem_discount(user, user_drf_client, products, discounts, False, False)  # noqa: FBT003
 
     resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
