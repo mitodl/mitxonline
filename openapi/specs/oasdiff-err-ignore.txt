@@ -71,3 +71,23 @@ GET /api/v2/pages/{id}/ the `oneOf[#/components/schemas/ProgramPageItem]/video_u
 # Delete this block once the change has shipped to `release`.
 POST /api/v0/b2b/enroll/{readable_id}/ the response body was restructured into a oneOf, so a field that was previously guaranteed may no longer be present
 POST /api/v0/b2b/enroll/{readable_id}/ removed the required property `order` from the response with the `400` status
+
+# A v0 basket's `total_price` and `discounted_price` are decimal strings, as
+# the `price` of each product in the basket is (PR #4385). This does change
+# what is sent: the totals were JSON numbers. No client reads either field.
+# MIT Learn takes only the basket's `id` from these responses, and MITx
+# Online's own cart page uses /api/checkout/cart/, whose totals are unchanged.
+#
+# Delete this block once the change has shipped to `release`.
+GET /api/v0/baskets/ the `items/discounted_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+GET /api/v0/baskets/ the `items/total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+POST /api/v0/baskets/add_discount/ the `discounted_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+POST /api/v0/baskets/add_discount/ the `total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+POST /api/v0/baskets/create_from_product/{product_id}/ the `discounted_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+POST /api/v0/baskets/create_from_product/{product_id}/ the `total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+POST /api/v0/baskets/create_from_product/{product_id}/{discount_code}/ the `discounted_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+POST /api/v0/baskets/create_from_product/{product_id}/{discount_code}/ the `total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+POST /api/v0/baskets/create_with_products/ the `discounted_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+POST /api/v0/baskets/create_with_products/ the `total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+GET /api/v0/baskets/{id}/ the `discounted_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+GET /api/v0/baskets/{id}/ the `total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`

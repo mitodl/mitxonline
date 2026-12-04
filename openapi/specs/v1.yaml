@@ -449,6 +449,7 @@ components:
           readOnly: true
         length:
           type: string
+          nullable: true
           description: Get cleaned length text.
           readOnly: true
         effort:
@@ -461,10 +462,12 @@ components:
           format: uri
           readOnly: true
         current_price:
-          type: integer
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,5}(?:\.\d{0,2})?$
+          readOnly: true
           nullable: true
           description: Get the current price of the course product.
-          readOnly: true
         instructors:
           type: array
           items: {}
@@ -1054,6 +1057,7 @@ components:
           maxLength: 100
         price:
           type: string
+          nullable: true
           description: Get the price text from the program page.
           readOnly: true
         list_price:
@@ -1061,6 +1065,7 @@ components:
           format: decimal
           pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
           readOnly: true
+          nullable: true
       required:
       - description
       - feature_image_src

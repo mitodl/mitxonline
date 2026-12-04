@@ -390,6 +390,7 @@ def test_line_serializer_course_run_rows_carry_the_course_without_its_page():
 
     run = product.purchasable_object
     assert purchasable_object["id"] == run.id
+    assert purchasable_object["type"] == "courserun"
     assert purchasable_object["course"] == {
         "id": run.course.id,
         "title": run.course.title,
@@ -398,10 +399,7 @@ def test_line_serializer_course_run_rows_carry_the_course_without_its_page():
 
 
 def test_line_serializer_program_rows_carry_neither_course_nor_page():
-    """
-    A program line names the program. A consumer tells it from a run by the
-    absent `course` and `run_tag`, so neither may appear.
-    """
+    """A program line names the program, and carries no course or CMS page."""
     with reversion.create_revision():
         product = ProgramProductFactory.create()
     line = LineFactory.create(
@@ -415,6 +413,7 @@ def test_line_serializer_program_rows_carry_neither_course_nor_page():
     program = product.purchasable_object
     assert purchasable_object == {
         "id": program.id,
+        "type": "program",
         "title": program.title,
         "readable_id": program.readable_id,
     }

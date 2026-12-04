@@ -77,10 +77,9 @@ from ecommerce.models import (
 )
 from ecommerce.serializers import (
     BasketItemSerializer,
-    BasketWithProductSerializer,
     DiscountSerializer,
-    ProductSerializer,
 )
+from ecommerce.serializers.v0 import BasketWithProductSerializer, ProductSerializer
 from flexiblepricing.constants import FlexiblePriceStatus
 from flexiblepricing.factories import (
     FlexiblePriceFactory,
@@ -192,6 +191,22 @@ def test_get_products_inactive(user_drf_client, products):
     assert_drf_json_equal(
         resp.json(), {"detail": "No Product matches the given query."}
     )
+
+
+def test_get_product_for_deleted_courseware(user_drf_client):
+    """
+    A product whose courseware was deleted sends a null `purchasable_object`,
+    which the spec allows.
+    """
+    product = ProductFactory.create()
+    product.purchasable_object.delete()
+
+    resp = user_drf_client.get(
+        reverse("v0:products_api-detail", kwargs={"pk": product.id})
+    )
+
+    assert resp.json()["purchasable_object"] is None
+    assert_matches_openapi_response(resp, "/api/v0/products/{id}/", "get")
 
 
 def test_product_user_flexible_price(user_drf_client, user, products):
@@ -362,12 +377,50 @@ def test_user_pricing_404s_for_a_product_the_queryset_excludes(user_client):
     assert resp.status_code == 404
 
 
-def test_get_basket(user_drf_client, user):
-    """Test the view that returns a state of Basket"""
+@pytest.mark.parametrize(
+    ("purchasable_object_factory", "expected_type"),
+    [
+        (CourseRunFactory, "courserun"),
+        (ProgramFactory, "program"),
+    ],
+)
+def test_get_basket(user_drf_client, user, purchasable_object_factory, expected_type):
+    """
+    The basket's state, where each item's product says what kind of courseware
+    it sells.
+    """
     basket = BasketFactory.create(user=user)
-    BasketItemFactory.create(basket=basket)
+    BasketItemFactory.create(
+        basket=basket,
+        product__purchasable_object=purchasable_object_factory.create(),
+    )
     resp = user_drf_client.get(reverse("v0:baskets_api-detail", args=[basket.id]))
     assert_drf_json_equal(resp.json(), BasketWithProductSerializer(basket).data)
+    item = resp.json()["basket_items"][0]
+    assert item["basket"] == basket.id
+    assert item["product"]["purchasable_object"]["type"] == expected_type
+    assert_matches_openapi_response(resp, "/api/v0/baskets/{id}/", "get")
+
+
+def test_get_basket_course_without_cms_page(user_drf_client, user):
+    """A course with no CMS page sends `page` as null, which the spec allows."""
+    basket = BasketFactory.create(user=user)
+    BasketItemFactory.create(
+        basket=basket, product__purchasable_object__course__page=None
+    )
+    resp = user_drf_client.get(reverse("v0:baskets_api-detail", args=[basket.id]))
+    purchasable_object = resp.json()["basket_items"][0]["product"]["purchasable_object"]
+    assert purchasable_object["course"]["page"] is None
+    assert_matches_openapi_response(resp, "/api/v0/baskets/{id}/", "get")
+
+
+def test_get_basket_totals_are_decimal_strings(user_drf_client, user):
+    """The basket's totals are sent as its products' prices are: decimal strings."""
+    basket = BasketFactory.create(user=user)
+    item = BasketItemFactory.create(basket=basket)
+    resp = user_drf_client.get(reverse("v0:baskets_api-detail", args=[basket.id]))
+    assert resp.json()["total_price"] == str(item.product.price)
+    assert resp.json()["discounted_price"] == str(item.product.price)
 
 
 def test_get_basket_items(user_drf_client, user):
@@ -2006,6 +2059,26 @@ def test_order_history_titles_follow_the_snapshotted_product(user, user_drf_clie
 
     assert resp.status_code == 200
     assert resp.json()["results"][0]["titles"] == [f"No Title - {product.id}"]
+
+
+def test_order_history_line_for_deleted_courseware(user, user_drf_client):
+    """
+    A line whose courseware was deleted sends a null `purchasable_object`, which
+    the spec allows.
+    """
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    LineFactory.create(
+        order=order, product_version=Version.objects.get_for_object(product).last()
+    )
+    product.purchasable_object.delete()
+
+    resp = user_drf_client.get(reverse("v0:orderhistory_api-list"))
+
+    line = resp.json()["results"][0]["lines"][0]
+    assert line["product"]["purchasable_object"] is None
+    assert_matches_openapi_response(resp, "/api/v0/orders/history/", "get")
 
 
 @pytest.mark.skip_nplusone_check

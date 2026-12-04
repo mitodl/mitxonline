@@ -17,6 +17,24 @@ class WriteableSerializerMethodField(serializers.SerializerMethodField):
         return data
 
 
+class DecimalMethodField(serializers.DecimalField):
+    """
+    A read-only DecimalField whose value is what the serializer's
+    `get_<field_name>` method returns.
+
+    A SerializerMethodField returns its method's Decimal as it is, and DRF's JSON
+    encoder writes a bare Decimal as a float. This sends the Decimal as a
+    string, as a DecimalField on a model field does, and is documented as one.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(source="*", read_only=True, **kwargs)
+
+    def to_representation(self, instance):
+        amount = getattr(self.parent, f"get_{self.field_name}")(instance)
+        return None if amount is None else super().to_representation(amount)
+
+
 class StrictFieldsSerializer(serializers.Serializer):
     """A serializer that validates that only fields defined on the serializer are used"""
 

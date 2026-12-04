@@ -5,11 +5,21 @@ MITxOnline ecommerce serializers
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
-from drf_spectacular.utils import extend_schema_field, extend_schema_serializer
+from drf_spectacular.extensions import OpenApiSerializerFieldExtension
+from drf_spectacular.utils import (
+    PolymorphicProxySerializer,
+    extend_schema_field,
+    extend_schema_serializer,
+)
 from rest_framework import serializers
 
 from cms.serializers import CoursePageSerializer, ProgramPageSerializer
-from courses.constants import CONTENT_TYPE_MODEL_COURSE, CONTENT_TYPE_MODEL_PROGRAM
+from courses.constants import (
+    CONTENT_TYPE_MODEL_COURSE,
+    CONTENT_TYPE_MODEL_COURSERUN,
+    CONTENT_TYPE_MODEL_PROGRAM,
+    CONTENT_TYPE_MODEL_PROGRAMRUN,
+)
 from courses.models import Course, CourseRun, Program, ProgramRun
 from ecommerce import models
 from ecommerce.constants import (
@@ -49,6 +59,7 @@ from main.constants import (
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
     USER_MSG_TYPE_PROFILE_INCOMPLETE,
 )
+from main.serializers import DecimalMethodField
 from users.serializers import (
     ExtendedLegalAddressSerializer,
     PublicUserSerializer,
@@ -140,24 +151,49 @@ class TransactionLineSerializer(serializers.Serializer):
         return line  # noqa: RET504
 
 
+class PurchasableObjectTypeField(serializers.Field):
+    """
+    A purchasable object's `type`, which says which purchasable_object variant
+    a client has. Always `value`, the variant model's ContentType name.
+    """
+
+    def __init__(self, value, **kwargs):
+        self.value = value
+        super().__init__(source="*", read_only=True, **kwargs)
+
+    def to_representation(self, _instance):
+        return self.value
+
+
+class PurchasableObjectTypeFieldExtension(OpenApiSerializerFieldExtension):
+    """
+    Documents `type` as an enum of its one value. JSON Schema validators ignore
+    the purchasable_object oneOf's `discriminator`, and the variants share
+    fields, so the single value is what lets a validator match exactly one.
+    """
+
+    target_class = PurchasableObjectTypeField
+
+    def map_serializer_field(self, auto_schema, direction):  # noqa: ARG002
+        return {"type": "string", "enum": [self.target.value]}
+
+
 class ProgramRunProductPurchasableObjectSerializer(serializers.ModelSerializer):
+    type = PurchasableObjectTypeField(CONTENT_TYPE_MODEL_PROGRAMRUN)
+
     class Meta:
         model = ProgramRun
         fields = [
             "id",
+            "type",
             "run_tag",
             "start_date",
             "end_date",
         ]
 
 
-class CoursePageObjectField(serializers.RelatedField):
-    def to_representation(self, value):
-        return CoursePageSerializer(instance=value).data
-
-
 class CourseProductPurchasableObjectSerializer(serializers.ModelSerializer):
-    page = CoursePageObjectField(read_only=True)
+    page = CoursePageSerializer(read_only=True, allow_null=True)
 
     class Meta:
         model = Course
@@ -165,6 +201,7 @@ class CourseProductPurchasableObjectSerializer(serializers.ModelSerializer):
 
 
 class CourseRunProductPurchasableObjectSerializer(serializers.ModelSerializer):
+    type = PurchasableObjectTypeField(CONTENT_TYPE_MODEL_COURSERUN)
     course = CourseProductPurchasableObjectSerializer(read_only=True)
     readable_id = serializers.CharField(source="text_id")
 
@@ -172,6 +209,7 @@ class CourseRunProductPurchasableObjectSerializer(serializers.ModelSerializer):
         model = CourseRun
         fields = [
             "id",
+            "type",
             "title",
             "run_tag",
             "start_date",
@@ -184,72 +222,23 @@ class CourseRunProductPurchasableObjectSerializer(serializers.ModelSerializer):
         ]
 
 
-class ProgramPageObjectField(serializers.RelatedField):
-    def to_representation(self, value):
-        return ProgramPageSerializer(instance=value).data
-
-
 class ProgramProductPurchasableObjectSerializer(serializers.ModelSerializer):
-    page = ProgramPageObjectField(read_only=True)
+    type = PurchasableObjectTypeField(CONTENT_TYPE_MODEL_PROGRAM)
+    page = ProgramPageSerializer(read_only=True, allow_null=True)
 
     class Meta:
         model = Program
-        fields = ["id", "title", "readable_id", "page"]
+        fields = ["id", "type", "title", "readable_id", "page"]
 
 
 class InvalidPurchasableObjectTypeError(Exception):
     """Exception raised for invalid purchasable object types."""
 
 
-@extend_schema_field(
-    {
-        "oneOf": [
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "run_tag": {"type": "string"},
-                    "start_date": {"type": "string", "format": "date-time"},
-                    "end_date": {"type": "string", "format": "date-time"},
-                },
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "title": {"type": "string"},
-                    "run_tag": {"type": "string"},
-                    "start_date": {"type": "string", "format": "date-time"},
-                    "end_date": {"type": "string", "format": "date-time"},
-                    "course": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "integer"},
-                            "title": {"type": "string"},
-                            "page": {"type": "object"},
-                        },
-                    },
-                    "readable_id": {"type": "string"},
-                    "enrollment_start": {"type": "string", "format": "date-time"},
-                    "enrollment_end": {"type": "string", "format": "date-time"},
-                    "course_number": {"type": "string"},
-                },
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "title": {"type": "string"},
-                    "readable_id": {"type": "string"},
-                    "page": {"type": "object"},
-                },
-            },
-        ]
-    }
-)
 class ProductPurchasableObjectField(serializers.RelatedField):
     """Field for serializing purchasable objects (CourseRun, ProgramRun, or Program)"""
 
+    schema_component_name = "ProductPurchasableObject"
     serializer_classes = {
         ProgramRun: ProgramRunProductPurchasableObjectSerializer,
         CourseRun: CourseRunProductPurchasableObjectSerializer,
@@ -268,6 +257,34 @@ class ProductPurchasableObjectField(serializers.RelatedField):
         raise InvalidPurchasableObjectTypeError(error_message)
 
 
+class PurchasableObjectFieldExtension(OpenApiSerializerFieldExtension):
+    """
+    Documents a purchasable-object field as a oneOf of its serializers, told
+    apart by `type`.
+
+    The field is read-only, so it has no request schema. Resolving the variant
+    serializers for the request direction anyway (as @extend_schema_field does)
+    publishes a set of *Request components that nothing references.
+    """
+
+    target_class = ProductPurchasableObjectField
+    match_subclasses = True
+
+    def map_serializer_field(self, auto_schema, direction):
+        if direction == "request":
+            return None
+        field = self.target
+        proxy = PolymorphicProxySerializer(
+            component_name=field.schema_component_name,
+            serializers={
+                serializer_class().fields["type"].value: serializer_class
+                for serializer_class in field.serializer_classes.values()
+            },
+            resource_type_field_name="type",
+        )
+        return auto_schema.resolve_serializer(proxy, direction).ref
+
+
 class BaseProductSerializer(serializers.ModelSerializer):
     """Simple serializer for Product without related purchasable objects"""
 
@@ -284,7 +301,10 @@ class BaseProductSerializer(serializers.ModelSerializer):
 class ProductSerializer(BaseProductSerializer):
     """Serializes a product, including the purchasable object."""
 
-    purchasable_object = ProductPurchasableObjectField(read_only=True)
+    # Deleting a run or program leaves its product in place and active: the
+    # `delete_protect` rule on `ecommerce_product` discards the cascade's
+    # DELETE. Such a product has no `purchasable_object`.
+    purchasable_object = ProductPurchasableObjectField(read_only=True, allow_null=True)
 
     class Meta:
         fields = [
@@ -358,48 +378,33 @@ class RedeemedDiscountSerializer(serializers.ModelSerializer):
 
 
 class BasketItemWithProductSerializer(serializers.ModelSerializer):
-    product = serializers.SerializerMethodField()
-
-    def get_product(self, instance):
-        return ProductSerializer(instance=instance.product, context=self.context).data
+    product = ProductSerializer(read_only=True)
 
     class Meta:
         model = models.BasketItem
         fields = ["basket", "product", "id"]
-        depth = 1
 
 
 class BasketWithProductSerializer(serializers.ModelSerializer):
     """Serializer for Basket model with product details"""
 
     basket_items = serializers.SerializerMethodField()
-    total_price = serializers.SerializerMethodField()
-    discounted_price = serializers.SerializerMethodField()
+    # No max_digits: a total grows with each item's quantity, so it has no
+    # ceiling to document.
+    total_price = DecimalMethodField(
+        max_digits=None,
+        decimal_places=2,
+        help_text="Get total price of all items in basket before discounts",
+    )
+    discounted_price = DecimalMethodField(
+        max_digits=None,
+        decimal_places=2,
+        help_text="Get total price after any discounts are applied",
+    )
     discounts = serializers.SerializerMethodField()
 
-    @extend_schema_field(
-        {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "basket": {"type": "integer"},
-                    "product": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "integer"},
-                            "price": {"type": "number"},
-                            "description": {"type": "string"},
-                            "is_active": {"type": "boolean"},
-                            "purchasable_object": {"type": "object"},
-                        },
-                    },
-                    "id": {"type": "integer"},
-                },
-            },
-        }
-    )
-    def get_basket_items(self, instance) -> list[BasketItemWithProductSerializer]:
+    @extend_schema_field(BasketItemWithProductSerializer(many=True))
+    def get_basket_items(self, instance):
         """
         Get items in the basket with their associated product details
 
@@ -414,7 +419,6 @@ class BasketWithProductSerializer(serializers.ModelSerializer):
             for basket in instance.basket_items.select_related("product")
         ]
 
-    @extend_schema_field(Decimal)
     def get_total_price(self, instance) -> Decimal:
         """Get total price of all items in basket before discounts"""
         return Decimal(
@@ -424,7 +428,6 @@ class BasketWithProductSerializer(serializers.ModelSerializer):
             )
         )
 
-    @extend_schema_field(Decimal)
     def get_discounted_price(self, instance) -> Decimal:
         """Get total price after any discounts are applied"""
         discounts = instance.discounts.all()
@@ -488,56 +491,13 @@ class LineCourseRunSerializer(CourseRunProductPurchasableObjectSerializer):
 class LineProgramSerializer(serializers.ModelSerializer):
     """A purchased program, without its CMS page."""
 
+    type = PurchasableObjectTypeField(CONTENT_TYPE_MODEL_PROGRAM)
+
     class Meta:
         model = Program
-        fields = ["id", "title", "readable_id"]
+        fields = ["id", "type", "title", "readable_id"]
 
 
-@extend_schema_field(
-    {
-        "oneOf": [
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "run_tag": {"type": "string"},
-                    "start_date": {"type": "string", "format": "date-time"},
-                    "end_date": {"type": "string", "format": "date-time"},
-                },
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "title": {"type": "string"},
-                    "run_tag": {"type": "string"},
-                    "start_date": {"type": "string", "format": "date-time"},
-                    "end_date": {"type": "string", "format": "date-time"},
-                    "course": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "integer"},
-                            "title": {"type": "string"},
-                            "readable_id": {"type": "string"},
-                        },
-                    },
-                    "readable_id": {"type": "string"},
-                    "enrollment_start": {"type": "string", "format": "date-time"},
-                    "enrollment_end": {"type": "string", "format": "date-time"},
-                    "course_number": {"type": "string"},
-                },
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "title": {"type": "string"},
-                    "readable_id": {"type": "string"},
-                },
-            },
-        ]
-    }
-)
 class LinePurchasableObjectField(ProductPurchasableObjectField):
     """
     The courseware a line bought: a CourseRun, ProgramRun or Program.
@@ -549,6 +509,7 @@ class LinePurchasableObjectField(ProductPurchasableObjectField):
     would mean carrying the course API's page prefetches into the order views.
     """
 
+    schema_component_name = "LineProductPurchasableObject"
     serializer_classes = {
         ProgramRun: ProgramRunProductPurchasableObjectSerializer,
         CourseRun: LineCourseRunSerializer,
@@ -559,7 +520,9 @@ class LinePurchasableObjectField(ProductPurchasableObjectField):
 class LineProductSerializer(BaseProductSerializer):
     """A line's product and the courseware it bought, without the CMS page."""
 
-    purchasable_object = LinePurchasableObjectField(read_only=True)
+    # Deleting a run or program leaves the lines that bought it in place, so
+    # the product of such a line has no `purchasable_object`.
+    purchasable_object = LinePurchasableObjectField(read_only=True, allow_null=True)
 
     class Meta:
         fields = [
