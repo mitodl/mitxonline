@@ -7,6 +7,7 @@ from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.models import (
     CourseRunCertificate,
     CourseRunEnrollment,
@@ -28,6 +29,10 @@ User = get_user_model()
 # Course runs whose courseware_id contains this get an edX enrollment created
 # for the destination user after their enrollment is transferred.
 EDX_SYNC_COURSEWARE_ID_MARKER = "MITxT"
+
+# Enrollment modes a merge upgrades the destination's enrollment to: the paid
+# edX modes for course run enrollments, and "upgrade" for program enrollments.
+PAID_ENROLLMENT_MODES = (*EDX_ENROLLMENTS_PAID_MODES, PROGRAM_ENROLLMENT_UPGRADE_MODE)
 
 APPROVED_FLEXIBLE_PRICE_STATUSES = (
     FlexiblePriceStatus.APPROVED,
@@ -231,8 +236,8 @@ class Command(BaseCommand):
         """
         changed = False
         if (
-            source_enrollment.enrollment_mode in EDX_ENROLLMENTS_PAID_MODES
-            and destination_enrollment.enrollment_mode not in EDX_ENROLLMENTS_PAID_MODES
+            source_enrollment.enrollment_mode in PAID_ENROLLMENT_MODES
+            and destination_enrollment.enrollment_mode not in PAID_ENROLLMENT_MODES
         ):
             destination_enrollment.enrollment_mode = source_enrollment.enrollment_mode
             changed = True
