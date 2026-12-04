@@ -382,6 +382,115 @@ paths:
               schema:
                 $ref: '#/components/schemas/V1Program'
           description: ''
+  /api/v1/records/:
+    get:
+      operationId: learner_records_list
+      description: List the user's learner records, one per enrolled program
+      tags:
+      - records
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/V1LearnerRecord'
+          description: ''
+  /api/v1/records/program/{id}/:
+    get:
+      operationId: learner_record_retrieve_by_id
+      description: Get learner record using program ID
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - records
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1LearnerRecord'
+          description: ''
+  /api/v1/records/program/{id}/revoke/:
+    post:
+      operationId: learner_record_revoke
+      description: |-
+        Disables sharing links for the learner's record. This only applies to the
+        anonymous ones; shares sent to partner schools are always allowed once they
+        are sent.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - records
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1LearnerRecord'
+          description: ''
+  /api/v1/records/program/{id}/share/:
+    post:
+      operationId: learner_record_share
+      description: |-
+        Sets up a sharing link for the learner's record. Returns back the entire
+        learner record.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - records
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartnerSchoolRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PartnerSchoolRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PartnerSchoolRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1LearnerRecord'
+          description: ''
+  /api/v1/records/shared/{uuid}/:
+    get:
+      operationId: learner_record_retrieve_by_uuid
+      description: Get learner record using share UUID
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - records
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1LearnerRecord'
+          description: ''
 components:
   schemas:
     BlankEnum:
@@ -863,6 +972,36 @@ components:
       - zh_CN
       - zh_HANS
       - zh_HK
+    LearnerProgramRecordShare:
+      type: object
+      properties:
+        share_uuid:
+          type: string
+          format: uuid
+          readOnly: true
+        created_on:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_on:
+          type: string
+          format: date-time
+          readOnly: true
+        is_active:
+          type: boolean
+        user:
+          type: integer
+        program:
+          type: integer
+        partner_school:
+          type: integer
+          nullable: true
+      required:
+      - created_on
+      - program
+      - share_uuid
+      - updated_on
+      - user
     NodeTypeEnum:
       enum:
       - operator
@@ -929,6 +1068,27 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/V1Program'
+    PartnerSchool:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        name:
+          type: string
+          maxLength: 255
+      required:
+      - id
+      - name
+    PartnerSchoolRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+      required:
+      - name
     PatchedUpdateCourseRunEnrollmentRequest:
       type: object
       properties:
@@ -1728,6 +1888,103 @@ components:
       - programs
       - readable_id
       - title
+    V1LearnerRecord:
+      type: object
+      description: |-
+        Gathers the various data needed to display the learner's program record.
+        Pass the program you want the record for and attach the learner via context
+        object.
+
+        The declared fields only describe the output for the OpenAPI schema;
+        `to_representation` builds the response itself.
+      properties:
+        user:
+          allOf:
+          - $ref: '#/components/schemas/V1LearnerRecordUser'
+          description: User information including name, email, and username
+        program:
+          allOf:
+          - $ref: '#/components/schemas/V1LearnerRecordProgram'
+          description: Program details including title, readable_id, courses, and
+            requirements
+        sharing:
+          type: array
+          items:
+            $ref: '#/components/schemas/LearnerProgramRecordShare'
+          description: Active program record shares for this user
+        partner_schools:
+          type: array
+          items:
+            $ref: '#/components/schemas/PartnerSchool'
+          description: List of partner schools
+      required:
+      - partner_schools
+      - program
+      - sharing
+      - user
+    V1LearnerRecordCourse:
+      type: object
+      description: A program course with the learner's best grade and latest certificate
+      properties:
+        title:
+          type: string
+        id:
+          type: integer
+        readable_id:
+          type: string
+        reqtype:
+          type: string
+        grade:
+          allOf:
+          - $ref: '#/components/schemas/CourseRunGrade'
+          nullable: true
+        certificate:
+          allOf:
+          - $ref: '#/components/schemas/CourseRunCertificate'
+          nullable: true
+      required:
+      - certificate
+      - grade
+      - id
+      - readable_id
+      - reqtype
+      - title
+    V1LearnerRecordProgram:
+      type: object
+      description: Program details shown on a program record
+      properties:
+        title:
+          type: string
+        readable_id:
+          type: string
+        courses:
+          type: array
+          items:
+            $ref: '#/components/schemas/V1LearnerRecordCourse'
+        requirements:
+          type: array
+          items:
+            $ref: '#/components/schemas/V1ProgramRequirement'
+      required:
+      - courses
+      - readable_id
+      - requirements
+      - title
+    V1LearnerRecordUser:
+      type: object
+      description: Learner details shown on a program record
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+        username:
+          type: string
+          nullable: true
+      required:
+      - email
+      - name
+      - username
     V1Program:
       type: object
       description: Program model serializer

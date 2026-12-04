@@ -663,6 +663,32 @@ def get_enrolled_program_or_404(user, program_id: int) -> Program:
     return enrollment.program
 
 
+class ListLearnerRecordsView(APIView):
+    """View to list the learner records for every program the user is enrolled in"""
+
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="learner_records_list",
+        description="List the user's learner records, one per enrolled program",
+        responses={200: LearnerRecordSerializer(many=True)},
+    )
+    def get(self, request):
+        """
+        Retrieve the learner record for each program the user is enrolled in.
+        """
+        programs = [
+            enrollment.program
+            for enrollment in ProgramEnrollment.objects.filter(
+                user=request.user
+            ).select_related("program")
+        ]
+        serializer = LearnerRecordSerializer(
+            programs, many=True, context={"request": request}
+        )
+        return Response(serializer.data)
+
+
 class GetLearnerRecordView(APIView):
     """View to get learner record by program ID"""
 
@@ -686,6 +712,7 @@ class LearnerRecordShareView(APIView):
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
+        operation_id="learner_record_share",
         request=PartnerSchoolSerializer,
         responses={200: LearnerRecordSerializer},
     )
@@ -732,6 +759,7 @@ class RevokeLearnerRecordShareView(APIView):
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
+        operation_id="learner_record_revoke",
         request=None,  # No request body for this view
         responses={200: LearnerRecordSerializer},  # Specify the response serializer
     )

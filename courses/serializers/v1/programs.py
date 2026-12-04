@@ -1,3 +1,5 @@
+from collections import defaultdict
+
 from django.db.models import Q
 from drf_spectacular.utils import extend_schema_field, extend_schema_serializer
 from mitol.common.utils import now_in_utc
@@ -187,19 +189,52 @@ class UserProgramEnrollmentDetailSerializer(serializers.Serializer):
         return ProgramCertificateSerializer(certificate).data if certificate else None
 
 
+@extend_schema_serializer(component_name="V1LearnerRecordUser")
+class LearnerRecordUserSerializer(serializers.Serializer):
+    """Learner details shown on a program record"""
+
+    name = serializers.CharField()
+    email = serializers.CharField()
+    username = serializers.CharField(allow_null=True)
+
+
+@extend_schema_serializer(component_name="V1LearnerRecordCourse")
+class LearnerRecordCourseSerializer(serializers.Serializer):
+    """A program course with the learner's best grade and latest certificate"""
+
+    title = serializers.CharField()
+    id = serializers.IntegerField()
+    readable_id = serializers.CharField()
+    reqtype = serializers.CharField()
+    grade = CourseRunGradeSerializer(allow_null=True)
+    certificate = CourseRunCertificateSerializer(allow_null=True)
+
+
+@extend_schema_serializer(component_name="V1LearnerRecordProgram")
+class LearnerRecordProgramSerializer(serializers.Serializer):
+    """Program details shown on a program record"""
+
+    title = serializers.CharField()
+    readable_id = serializers.CharField()
+    courses = LearnerRecordCourseSerializer(many=True)
+    requirements = ProgramRequirementSerializer(many=True)
+
+
+@extend_schema_serializer(component_name="V1LearnerRecord")
 class LearnerRecordSerializer(serializers.Serializer):
     """
     Gathers the various data needed to display the learner's program record.
     Pass the program you want the record for and attach the learner via context
     object.
+
+    The declared fields only describe the output for the OpenAPI schema;
+    `to_representation` builds the response itself.
     """
 
-    user = serializers.DictField(
-        child=serializers.CharField(),
+    user = LearnerRecordUserSerializer(
         help_text="User information including name, email, and username",
     )
-    program = serializers.DictField(
-        child=serializers.DictField(),
+    program = LearnerRecordProgramSerializer(
         help_text="Program details including title, readable_id, courses, and requirements",
     )
     sharing = LearnerProgramRecordShareSerializer(
@@ -222,8 +257,49 @@ class LearnerRecordSerializer(serializers.Serializer):
         if not isinstance(user, User):
             raise ValidationError("Valid user object not found")  # noqa: EM101
 
+        program_courses = instance.courses
+        course_ids = [course.id for course, _ in program_courses]
+
+        # Fetch certificates, verified enrollments and grades for every course in
+        # three queries, then pick per course in Python. Certificates are newest first.
+        certs_by_course = defaultdict(list)
+        for cert in (
+            models.CourseRunCertificate.objects.filter(
+                user=user, course_run__course__in=course_ids, is_revoked=False
+            )
+            .select_related("course_run")
+            .order_by("-created_on")
+        ):
+            certs_by_course[cert.course_run.course_id].append(cert)
+
+        # if there are no certificates then show verified enrollment grades that either
+        # certificate available date has passed or course has ended if no certificate available date
+        now = now_in_utc()
+        enrolled_runs_by_course = defaultdict(set)
+        for course_id, run_id in models.CourseRunEnrollment.objects.filter(
+            Q(user=user)
+            & Q(run__course__in=[c for c in course_ids if c not in certs_by_course])
+            & Q(enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE)
+            & Q(change_status=None)
+            & (
+                Q(run__certificate_available_date__lt=now)
+                | (Q(run__certificate_available_date=None) & Q(run__end_date__lt=now))
+            )
+        ).values_list("run__course_id", "run__id"):
+            enrolled_runs_by_course[course_id].add(run_id)
+
+        grades_by_course = defaultdict(list)
+        for grade in (
+            models.CourseRunGrade.objects.filter(
+                user=user, course_run__course__in=course_ids
+            )
+            .select_related("course_run")
+            .order_by("-grade")
+        ):
+            grades_by_course[grade.course_run.course_id].append(grade)
+
         courses = []
-        for course, requirement_type in instance.courses:
+        for course, requirement_type in program_courses:
             fmt_course = {
                 "title": course.title,
                 "id": course.id,
@@ -232,33 +308,21 @@ class LearnerRecordSerializer(serializers.Serializer):
                 "grade": None,
                 "certificate": None,
             }
-            certs = models.CourseRunCertificate.objects.filter(
-                user=user, course_run__course=course, is_revoked=False
-            ).order_by("-created_on")
-            runs_ids = [c.course_run_id for c in certs]
+            certs = certs_by_course.get(course.id)
+            runs_ids = (
+                {c.course_run_id for c in certs}
+                if certs
+                else enrolled_runs_by_course.get(course.id, set())
+            )
 
-            if not runs_ids:
-                # if there are no certificates then show verified enrollment grades that either
-                # certificate available date has passed or course has ended if no certificate available date
-                now = now_in_utc()
-                runs_ids = models.CourseRunEnrollment.objects.filter(
-                    Q(user=user)
-                    & Q(run__course=course)
-                    & Q(enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE)
-                    & Q(change_status=None)
-                    & (
-                        Q(run__certificate_available_date__lt=now)
-                        | (
-                            Q(run__certificate_available_date=None)
-                            & Q(run__end_date__lt=now)
-                        )
-                    )
-                ).values_list("run__id", flat=True)
-
-            grade = (
-                models.CourseRunGrade.objects.filter(user=user, course_run__in=runs_ids)
-                .order_by("-grade")
-                .first()
+            # grades are ordered highest first, so the first match is the best
+            grade = next(
+                (
+                    g
+                    for g in grades_by_course.get(course.id, [])
+                    if g.course_run_id in runs_ids
+                ),
+                None,
             )
 
             if grade:
