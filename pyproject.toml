@@ -343,6 +343,8 @@ filterwarnings = [
     "ignore:invalid escape sequence '\\\\R'",
     # cybersource
     "ignore:'imghdr' is deprecated and slated for removal in Python 3\\.13",
+    # cybersource (via pgpy) on Python >= 3.13, where standard-imghdr replaces imghdr
+    "ignore:imghdr was removed in Python 3\\.13:DeprecationWarning",
     # factoryboy
     "ignore:.*\\._after_postgeneration will stop saving the instance after postgeneration hooks in the next major release",
     "ignore:authlib\\.jose module is deprecated, please use joserfc instead:authlib.deprecate.AuthlibDeprecationWarning",
