@@ -19,6 +19,7 @@ import {
   USER_MSG_TYPE_PAYMENT_REVIEW,
   USER_MSG_TYPE_COURSE_NON_UPGRADABLE,
   USER_MSG_TYPE_DISCOUNT_INVALID,
+  USER_MSG_TYPE_LOCATION_CHANGED,
   USER_MSG_TYPE_PROFILE_CREATED,
   USER_MSG_TYPE_PROFILE_INCOMPLETE,
   USER_MSG_TYPE_REQUIRED_ENROLLMENT_CODE_EMPTY
@@ -121,6 +122,11 @@ export function parseStoredUserMessage(
   case USER_MSG_TYPE_DISCOUNT_INVALID:
     alertType = ALERT_TYPE_DANGER
     msgText = `The discount that was applied to your cart is no longer valid. If this is unexpected, please contact customer support at ${SETTINGS.support_email}.`
+    break
+  case USER_MSG_TYPE_LOCATION_CHANGED:
+    alertType = ALERT_TYPE_DANGER
+    msgText =
+        "Your location has changed, so we've updated the tax on your order. Please review your order total before you continue."
     break
   case USER_MSG_TYPE_REQUIRED_ENROLLMENT_CODE_EMPTY:
     alertType = ALERT_TYPE_DANGER

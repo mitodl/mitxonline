@@ -60,6 +60,7 @@ from ecommerce.factories import (
     PaidAmountOffDiscountFactory,
     ProductFactory,
     UnlimitedUseDiscountFactory,
+    locate_test_basket,
 )
 from ecommerce.models import (
     Basket,
@@ -89,6 +90,7 @@ from main.constants import (
     USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
     USER_MSG_TYPE_ENROLL_DUPLICATED,
     USER_MSG_TYPE_ENROLL_FAILED,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_CANCELLED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
@@ -248,6 +250,7 @@ def create_basket(user, products):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(
         product=products[random.randrange(0, len(products))],  # noqa: S311
@@ -265,6 +268,7 @@ def create_basket_with_product(user, product):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(product=product, basket=basket, quantity=1)
     basket_item.save()
@@ -1803,6 +1807,27 @@ def test_checkout_interstitial_compliance_declined(
     assert resp.url == reverse("cart")
     assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
         {"type": USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED, "code": "CS_700"}
+    )
+    assert not PendingOrder.objects.filter(purchaser=user).exists()
+
+
+@pytest.mark.skip_nplusone_check
+def test_checkout_interstitial_location_changed(settings, user, user_client, products):
+    """
+    A learner whose location changed since the cart was taxed goes back to the
+    cart to see the new total, and no order is made.
+    """
+    basket = create_basket_with_product(user, products[0])
+    settings.LOCATION_FORCE_COUNTRY = (
+        "IN" if basket.location_country_code != "IN" else "US"
+    )
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    assert resp.status_code == 302
+    assert resp.url == reverse("cart")
+    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
+        {"type": USER_MSG_TYPE_LOCATION_CHANGED}
     )
     assert not PendingOrder.objects.filter(purchaser=user).exists()
 

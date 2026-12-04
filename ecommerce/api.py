@@ -132,6 +132,7 @@ from main.constants import (
     USER_MSG_TYPE_B2B_INVALID_BASKET,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+    USER_MSG_TYPE_LOCATION_CHANGED,
 )
 from main.plugin_manager import get_plugin_manager
 from main.utils import parse_supplied_date
@@ -344,8 +345,9 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
         else:
             gateway_type = settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
 
-    if basket_location_is_stale(basket):
-        locate_basket(request, basket)
+    # Look the user up again, so the pre-flight checks (blocked countries) use
+    # where they are now.
+    shown_location, checked_location = _relocate_basket_for_checkout(request, basket)
 
     preflight_error = _run_checkout_preflight(
         request,
@@ -358,16 +360,23 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     if preflight_error:
         return preflight_error
 
-    # Run the basket hooks once more: this records where the user is as they
-    # check out, and works out the tax again on the final prices (pre-flight
-    # can change the basket's discounts).
+    # If they've moved, or the lookup failed, send them back to the cart to
+    # see the new total, rather than charge an amount they weren't shown.
+    if location_error := _checkout_location_error(basket, shown_location):
+        return location_error
+
+    # Run the basket hooks once more: this works out the tax again on the
+    # final prices (pre-flight can change the basket's discounts).
     # Hold the basket lock from here until the order is created, so another
     # request can't re-tax the basket while its tax is copied into the order.
     checkout_update = BasketUpdate(operation=BASKET_UPDATE_CHECKOUT)
     with transaction.atomic():
         # Another request may have re-located the basket while this one waited
-        # for the lock; use the location it saved.
+        # for the lock; use the location it saved, and send the user back to
+        # the cart if it isn't the one just checked.
         lock_basket(basket, refresh_location=True)
+        if location_error := _checkout_location_error(basket, checked_location):
+            return location_error
         run_basket_pre_update_hooks(request, basket, checkout_update)
         run_basket_post_update_hooks(request, basket, checkout_update)
 
@@ -777,8 +786,11 @@ def locate_basket(request, basket: Basket):
     """
     Determine where the user is and record it on their basket.
 
-    Nothing acts on the location yet, so a failed lookup (a GeoIP table with
-    duplicate rows, say) records no location rather than stopping the caller.
+    A failed lookup (a GeoIP table with duplicate rows, say) records no
+    location rather than stopping the caller, so the user isn't taxed: tax is
+    only charged where we can tell the user is. Checkout looks the user up
+    again and sends them back to the cart if the result differs from what the
+    basket was taxed on.
 
     Args:
     - request (HttpRequest): the current request
@@ -810,23 +822,82 @@ def locate_basket(request, basket: Basket):
     )
 
 
-def basket_location_is_stale(basket: Basket) -> bool:
+def basket_location_key(basket: Basket) -> tuple:
     """
-    Whether the basket's location is too old (or too empty) to check out with.
+    Where the basket's location says the user is, for telling if it changed.
 
-    Checkout runs no basket hooks, so a basket filled before locations were
-    recorded, or left sitting a while, would otherwise carry an old location
-    onto its order.
+    Leaves out when the location was determined and the IP it came from, which
+    change without the user moving.
     """
 
-    if (
-        basket.location_source == GEOLOCATION_TYPE_NONE
-        or basket.location_determined_on is None
+    return (
+        basket.location_country_code,
+        basket.location_source,
+        tuple(
+            sorted(
+                (location.country_code or "", location.lookup_type)
+                for location in basket.user_locations
+            )
+        ),
+    )
+
+
+def basket_charges_user(basket: Basket) -> bool:
+    """Whether checking the basket out would charge the user anything."""
+
+    items = list(basket.basket_items.select_related("product"))
+    for item in items:
+        # The item's discounted price reads its basket; reuse this one.
+        item.basket = basket
+    return any(item.discounted_price > 0 for item in items)
+
+
+def _relocate_basket_for_checkout(request, basket: Basket) -> tuple[tuple, tuple]:
+    """
+    Look the user up again at checkout, and re-tax the basket if they moved.
+
+    The re-tax happens straight away, so the cart shows the right tax
+    whichever checkout check sends the user back to it.
+
+    Returns:
+    - tuple: the location the basket was taxed on, and the one found now
+      (see basket_location_key)
+    """
+
+    shown_location = basket_location_key(basket)
+    locate_basket(request, basket)
+    checked_location = basket_location_key(basket)
+    if checked_location != shown_location:
+        recalculate_basket_tax(basket)
+    return shown_location, checked_location
+
+
+def _checkout_location_error(basket: Basket, expected_location: tuple) -> dict | None:
+    """
+    The checkout error for a basket that isn't where it's expected to be.
+
+    The user was shown tax for expected_location, so a basket somewhere else
+    can't be charged. One that costs nothing can: it has no tax to get wrong.
+
+    Returns:
+    - dict|None: the error payload, or None if checkout can go on
+    """
+
+    if basket_location_key(basket) == expected_location or not basket_charges_user(
+        basket
     ):
-        return True
+        return None
 
-    max_age = timedelta(hours=settings.ECOMMERCE_BASKET_LOCATION_MAX_AGE_HOURS)
-    return now_in_utc() - basket.location_determined_on > max_age
+    log.info(
+        "Basket %s location changed at checkout from %s to %s; back to the cart",
+        basket.id,
+        expected_location,
+        basket_location_key(basket),
+    )
+    return {
+        "location_changed": True,
+        "error": USER_MSG_TYPE_LOCATION_CHANGED,
+    }
 
 
 def add_product_to_basket(
