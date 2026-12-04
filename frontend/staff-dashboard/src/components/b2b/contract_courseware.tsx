@@ -29,21 +29,28 @@ interface IContractCoursewareProps {
 
 // Zero runs is not a failure: a program added again is still linked, and a
 // course whose run is already in the contract is left as it is.
-const additionSummary = ({ data }: { data: ICoursewareAddition }) => ({
-    type: "success" as const,
-    message: data.runs_added
-        ? `${data.runs_added} contract run${data.runs_added === 1 ? "" : "s"} added`
-        : "No new contract runs",
-    description:
-        [
-            data.courses_without_source_run
-                ? `${data.courses_without_source_run} course${data.courses_without_source_run === 1 ? " has" : "s have"} no source run to clone.`
-                : "",
-            data.skipped_reason,
-        ]
-            .filter(Boolean)
-            .join(" ") || (data.runs_added ? undefined : "The contract already has a run for this courseware."),
-});
+const additionSummary = ({ data }: { data: ICoursewareAddition }) => {
+    const invalidKeys = data.courses_with_invalid_key;
+
+    return {
+        type: "success" as const,
+        message: data.runs_added
+            ? `${data.runs_added} contract run${data.runs_added === 1 ? "" : "s"} added`
+            : "No new contract runs",
+        description:
+            [
+                data.courses_without_source_run
+                    ? `${data.courses_without_source_run} course${data.courses_without_source_run === 1 ? " has" : "s have"} no source run to clone.`
+                    : "",
+                invalidKeys
+                    ? `${invalidKeys} course${invalidKeys === 1 ? " was" : "s were"} skipped because no valid contract run ID could be built for ${invalidKeys === 1 ? "it" : "them"}.`
+                    : "",
+                data.skipped_reason,
+            ]
+                .filter(Boolean)
+                .join(" ") || (data.runs_added ? undefined : "The contract already has a run for this courseware."),
+    };
+};
 
 const removalSummary = ({ data }: { data: IRemovedContractRun[] }) => {
     const kept = data.filter((run) => !run.unlinked);
@@ -277,7 +284,19 @@ export const ContractCourseware: React.FC<IContractCoursewareProps> = ({ contrac
                     <Table.Column dataIndex="clone_attempts" title="Attempts" />
                     <Table.Column<IContractRunSetup>
                         title="Last error"
-                        render={(_, run) => <Typography.Text style={{ wordBreak: "break-word" }}>{run.clone_error}</Typography.Text>}
+                        render={(_, run) =>
+                            run.clone_error ? (
+                                <Typography.Paragraph
+                                    style={{ wordBreak: "break-word", marginBottom: 0 }}
+                                    ellipsis={{ rows: 2, expandable: true }}
+                                >
+                                    {/* Until the status is "failed" the clone task still owns
+                                        the run, so the error is from an earlier attempt. */}
+                                    {run.clone_status === "failed" ? "" : "An earlier attempt failed: "}
+                                    {run.clone_error}
+                                </Typography.Paragraph>
+                            ) : null
+                        }
                     />
                     <Table.Column<IContractRunSetup>
                         title="Actions"

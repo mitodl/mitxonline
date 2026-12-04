@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import logging
 import operator
 import re
@@ -44,7 +45,6 @@ from rest_framework.status import (
 
 from cms.api import create_default_courseware_page
 from compliance.api import (
-    get_unresolved_export_compliance_decline,
     verify_user_with_exports,
 )
 from compliance.exceptions import (
@@ -83,6 +83,7 @@ from courses.requirement_tree import (
     RequirementResult,
     explain_requirement_tree,
     is_requirement_tree_satisfied,
+    programs_requiring,
 )
 from courses.serializers.base import get_thumbnail_url
 from courses.tasks import subscribe_edx_course_emails
@@ -608,27 +609,6 @@ def _verify_exports_compliance_for_enrollment(user, courseware_object) -> None:
     raise ExportComplianceError(user, result.decision, result.reason_code)
 
 
-def _verify_no_export_compliance_decline(user, courseware_object) -> None:
-    """Refuse a user CyberSource declined, without running a new check."""
-    if not is_enabled(
-        features.EXPORT_COMPLIANCE_CHECK_ENABLED,
-        default=False,
-        opt_unique_id=user.global_id,
-    ):
-        return
-
-    decline = get_unresolved_export_compliance_decline(user)
-    if decline is not None:
-        log.warning(
-            "Prior export compliance decline blocks enrollment for user=%s "
-            "courseware_object=%s: reason_code=%r",
-            user.id,
-            courseware_object,
-            decline.reason_code,
-        )
-        raise ExportComplianceError(user, decline.decision, decline.reason_code)
-
-
 @dataclass(frozen=True)
 class EnrollmentEligibility:
     """Whether a user may enroll in a courseware object, and why not if they can't."""
@@ -1031,6 +1011,9 @@ def defer_enrollment(  # noqa: C901
         force (bool): If True, the deferral will be completed even if the current enrollment is inactive
             or the desired enrollment is in a different course
 
+    Deferrals are done by support for a learner who is already enrolled, so
+    they skip the export compliance check, including any prior decline on file.
+
     Returns:
         (CourseRunEnrollment, CourseRunEnrollment): The deactivated enrollment paired with the
             new enrollment that was the target of the deferral
@@ -1046,10 +1029,6 @@ def defer_enrollment(  # noqa: C901
     )
 
     if to_run is None:
-        if not from_enrollment.active:
-            # create_run_enrollments reactivates an inactive enrollment, so this
-            # grants access like enrolling in a new run would.
-            _verify_no_export_compliance_decline(user, from_enrollment.run)
         deferred_enrollments, _ = create_run_enrollments(
             user=user,
             runs=[from_enrollment.run],
@@ -1084,13 +1063,6 @@ def defer_enrollment(  # noqa: C901
             f"Cannot defer to a course run of a different course ('{from_enrollment.run.course.title}' -> '{to_run.course.title}'). "  # noqa: EM102
             "Set force=True to defer anyway."
         )
-
-    # Support-initiated, so the learner isn't there to complete their profile:
-    # skip the live check (hq#13766). Their next self-service enrollment goes
-    # through the normal check (possibly using a cached result). This happens
-    # before the existing deferment check so even if the learner already has a
-    # deferment we catch that they failed the export check.
-    _verify_no_export_compliance_decline(user, to_run)
 
     if already_deferred_from:
         # check if user was already enrolled in verified track
@@ -2162,7 +2134,7 @@ def generate_program_certificate(user, program, force_create=False):  # noqa: FB
     return certificate, created
 
 
-def generate_program_certificate_with_result(user, program, force_create=False):  # noqa: FBT002, PLR0911
+def generate_program_certificate_with_result(user, program, force_create=False):  # noqa: FBT002
     """
     Same as generate_program_certificate, but also says why no certificate was
     returned.
@@ -2172,6 +2144,17 @@ def generate_program_certificate_with_result(user, program, force_create=False):
         newly created, and a ProgramCertificateSkipReason when the certificate
         is None.
     """
+    # Held from the eligibility check through the certificate write so a
+    # concurrent revocation can't slip between them.
+    with transaction.atomic():
+        _lock_user_for_program_certificates(user)
+        return _generate_program_certificate_locked(
+            user, program, force_create=force_create
+        )
+
+
+def _generate_program_certificate_locked(user, program, force_create=False):  # noqa: FBT002, PLR0911
+    """Body of generate_program_certificate_with_result; the caller holds the lock."""
     from hubspot_sync.task_helpers import sync_hubspot_user  # noqa: PLC0415
 
     if (
@@ -2269,6 +2252,64 @@ def generate_program_certificate_with_result(user, program, force_create=False):
             create_verifiable_credential(program_cert)
 
     return ProgramCertificateResult(program_cert, created)
+
+
+def _lock_user_for_program_certificates(user):
+    """
+    Take a row lock on the user so certificate issuance and revocation for one
+    learner run one at a time. Must be called inside transaction.atomic().
+    """
+    type(user).objects.select_for_update().filter(pk=user.pk).first()
+
+
+def revoke_program_certificates_if_requirements_unmet(user, programs):
+    """
+    Revoke the user's program certificates for the given programs, and for every
+    program that requires one of them, when the program requirements are no
+    longer met (e.g. a course certificate was revoked).
+
+    Takes the same per-learner lock as certificate issuance, and revokes all of
+    the certificates in one transaction.
+
+    Args:
+        user (User): a Django user.
+        programs (iterable of courses.models.Program): programs to re-check.
+
+    Returns:
+        list of ProgramCertificate: the certificates that were revoked.
+    """
+    program_ids = {program.id for program in programs}
+    if not program_ids:
+        return []
+    program_ids |= set(
+        itertools.chain.from_iterable(
+            programs_requiring(program_id) for program_id in list(program_ids)
+        )
+    )
+    revoked = []
+    with transaction.atomic():
+        _lock_user_for_program_certificates(user)
+        # A parent can be affected by a prerequisite revoked later in the pass,
+        # so repeat until a pass revokes nothing.
+        changed = True
+        while changed:
+            changed = False
+            certificates = ProgramCertificate.all_objects.filter(
+                user=user, program_id__in=program_ids, is_revoked=False
+            ).select_related("program")
+            for certificate in certificates:
+                if _has_earned_program_cert(user, certificate.program):
+                    continue
+                certificate.is_revoked = True
+                certificate.save()
+                log.info(
+                    "Revoked program certificate for [%s] in program [%s]: requirements no longer met.",
+                    user.edx_username,
+                    certificate.program.title,
+                )
+                revoked.append(certificate)
+                changed = True
+    return revoked
 
 
 def generate_multiple_programs_certificate(user, programs):
@@ -2797,7 +2838,7 @@ def get_verifiable_credentials_payload(
                     "narrative": narrative
                 },
                 "description": cert_page_description
-                or f"{user_name} has successfully completed all modules and earned a {achievement_type} Certificate in {certificate_name}.",
+                or f"The learner has successfully completed all modules and earned a {achievement_type} Certificate in {certificate_name}.",
                 "name": certificate_name,
             },
         },

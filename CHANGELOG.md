@@ -4,6 +4,45 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [2026.12.2.1] - 2026-12-02
+
+### Changes
+
+- **Incorporate custom payment type support from payment-gateway to allow PayPal transactions via Stripe** (#4312) by jkachel@mit.edu
+- **Remove Export compliance check from deferrals** (#4381) by annagav@users.noreply.github.com
+- **Fail the verifiable credential backfill when any certificate fails** (#4372) by ahiguera@mit.edu
+- **Drop the home page's leftover columns and featured-products table** (#4301) by christopher.chudzicki@gmail.com
+- **Remove public frontend files and constants that nothing imports** (#4352) by asad.ali@arbisoft.com
+- **Quiet django.template DEBUG logging** (#4378) by jkachel@mit.edu
+- **Remove the unrouted learners pages from the staff dashboard** (#4353) by asad.ali@arbisoft.com
+- **Move edX enrollment calls to the v2 enrollment API with a JWT** (#4183) by tmacey@mit.edu
+- **Fail the verifiable credential backfill when no certificate matches --uuid** (#4369) by ahiguera@mit.edu
+- **Remove the learner's name from the fallback description** (#4282) by dsubak@users.noreply.github.com
+- **Check PaidCourseRun instead of the order line** (#4371) by collinp@mit.edu
+- **Log checkout progression by order reference** (#4373) by christopher.chudzicki@gmail.com
+- **Retry apt downloads longer in CI** (#4367) by tmacey@mit.edu
+- **Remove the unused queue_fastly_purge_url task** (#4346) by asad.ali@arbisoft.com
+- **Error when the verifiable credential backfill is given no ids or uuid** (#4342) by ahiguera@mit.edu
+- **Test program certificates in the verifiable credential backfill** (#4340) by ahiguera@mit.edu
+- **Update dependency cryptography to v50 [SECURITY]** (#4261) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency urllib3 to v2.8.0 [SECURITY]** (#4058) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency mitol-django-apigateway to v2026.11.24** (#4359) by 29139614+renovate[bot]@users.noreply.github.com
+
+## [2026.11.30.1] - 2026-11-30
+
+### Changes
+
+- **Update dependency mitol-django-mail to v2026.10.30** (#4360) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency faker to >=40.63.0,<=40.63.0** (#4324) by 29139614+renovate[bot]@users.noreply.github.com
+- **Report export compliance declines as CS_700 instead of a country block** (#4315) by ahtisham300@gmail.com
+- **fix: let a manual export compliance approval cover every enrollment** (#4326) by 88967643+Anas12091101@users.noreply.github.com
+- **Update dependency astral-sh/uv to v0.13.9** (#4322) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency prek to v0.5.11** (#4323) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency mitol-django-hubspot-api to v2026.10.30** (#4325) by 29139614+renovate[bot]@users.noreply.github.com
+- **fix: create missing LegalAddress/UserProfile in registration details** (#4316) by asad.ali@arbisoft.com
+- **Show why manage_program_certificates didn't create a certificate** (#4305) by annagav@users.noreply.github.com
+- **Sign before replacing a credential in backfill --force** (#4317) by ahiguera@mit.edu
+
 ## [2026.11.24.1] - 2026-11-24
 
 ### Changes

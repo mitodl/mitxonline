@@ -8,6 +8,7 @@ exposed via the OpenAPI spec.
 """
 
 import logging
+import time
 
 from django.conf import settings
 from django.utils.decorators import method_decorator
@@ -18,7 +19,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ecommerce.exceptions import PaymentGatewayError
-from ecommerce.models import Order
+from ecommerce.models import Order, OrderStatus
 from main.plugin_manager import get_plugin_manager
 
 log = logging.getLogger(__name__)
@@ -67,7 +68,39 @@ class StripeWebhookView(APIView):
         """
 
         pm = get_plugin_manager()
-        results = pm.hook.stripe_event(event=self.event)
+        started = time.monotonic()
+        results = []
+        order = None
+        outcome = "exception"
+        try:
+            results = pm.hook.stripe_event(event=self.event)
+            order = next((r for r in results if isinstance(r, Order)), None)
+            # The hookspec reports an error as False when the hookimpl leaves
+            # the order untouched, and as the order in the errored state when
+            # it doesn't.
+            outcome = (
+                "error"
+                if False in results or (order and order.state == OrderStatus.ERRORED)
+                else "processed"
+            )
+        finally:
+            # One line per event, logged even when a hookimpl raises, so a
+            # single learner's checkout can be followed by order reference.
+            stripe_object = self.event.data.object
+            log.info(
+                "StripeWebhookView: event_id=%s event_type=%s object_id=%s "
+                "order=%s order_state=%s user=%s outcome=%s duration_ms=%d",
+                self.event.id,
+                self.event.type,
+                getattr(stripe_object, "id", None),
+                order.reference_number
+                if order
+                else getattr(stripe_object, "client_reference_id", None),
+                order.state if order else None,
+                order.purchaser_id if order else None,
+                outcome,
+                (time.monotonic() - started) * 1000,
+            )
 
         if settings.DEBUG:
             for i, result in enumerate(results):

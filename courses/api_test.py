@@ -15,7 +15,6 @@ import faker
 import pytest
 import responses
 import reversion
-from dateutil.relativedelta import relativedelta
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import DatabaseError, IntegrityError, connection
@@ -47,7 +46,7 @@ from compliance.exceptions import (
     ExportComplianceError,
 )
 from compliance.factories import ExportComplianceLogFactory
-from compliance.models import ExportComplianceDecision, ExportComplianceLog
+from compliance.models import ExportComplianceDecision
 from courses.api import (
     VERIFIABLE_CREDENTIAL_STATUS_DISABLED,
     VERIFIABLE_CREDENTIAL_STATUS_DISABLED_NO_CRITERIA,
@@ -83,6 +82,7 @@ from courses.api import (
     process_course_run_grade_certificate,
     pull_course_modes,
     rerun_course_run,
+    revoke_program_certificates_if_requirements_unmet,
     summarize_verifiable_credential_certificate_statuses,
     sync_course_mode,
     sync_course_runs,
@@ -2229,95 +2229,46 @@ def test_defer_enrollment_skips_live_compliance_check(settings, mocker, course):
     assert to_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
 
 
-def test_defer_enrollment_blocked_by_prior_decline(settings, mocker, course):
-    """A learner CyberSource declined can't be deferred into a new run."""
-    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
-    from_run, to_run = CourseRunFactory.create_batch(2, course=course)
-    existing_enrollment = CourseRunEnrollmentFactory.create(
-        run=from_run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
-    )
-    user = existing_enrollment.user
-    audit_enrollment = CourseRunEnrollmentFactory.create(
-        user=user, run=to_run, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
-    )
-    ExportComplianceLogFactory.create(
-        user=user, decision=ExportComplianceDecision.DECLINED
-    )
-    patched_verify = mocker.patch("courses.api.verify_user_with_exports")
-    mocker.patch("courses.api.enroll_in_edx_course_runs")
-    mocker.patch("courses.api.mail_api.send_course_run_enrollment_email")
-    mocker.patch("courses.tasks.subscribe_edx_course_emails.delay")
-
-    with pytest.raises(ExportComplianceError):
-        defer_enrollment(user, from_run.courseware_id, to_run.courseware_id, force=True)
-
-    patched_verify.assert_not_called()
-    existing_enrollment.refresh_from_db()
-    assert existing_enrollment.active is True
-    assert existing_enrollment.change_status is None
-    audit_enrollment.refresh_from_db()
-    assert audit_enrollment.active is True
-
-
-@pytest.mark.parametrize("approval_active", [True, False])
-def test_defer_enrollment_with_manual_approval_and_later_decline(
-    settings, mocker, course, approval_active
+@pytest.mark.parametrize("compliance_enabled", [True, False])
+@pytest.mark.parametrize(
+    "compliance_decision",
+    [ExportComplianceDecision.DECLINED, ExportComplianceDecision.INVALID_REQUEST],
+)
+def test_defer_enrollment_ignores_export_compliance(
+    settings, mocker, course, compliance_enabled, compliance_decision
 ):
-    """An unexpired manual approval lets a deferral past a decline; an expired one doesn't."""
-    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
-    settings.EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS = 12
+    """A deferral goes through whatever is on file for export compliance, flag on or off."""
+    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = compliance_enabled
     from_run, to_run = CourseRunFactory.create_batch(2, course=course)
     existing_enrollment = CourseRunEnrollmentFactory.create(
         run=from_run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
     )
     user = existing_enrollment.user
-    approved_on = now_in_utc() - (
-        timedelta(days=30) if approval_active else relativedelta(months=13)
-    )
-    approval = ExportComplianceLogFactory.create(
-        user=user,
-        decision=ExportComplianceDecision.MANUALLY_APPROVED,
-        approved_by=UserFactory.create(),
-        approved_on=approved_on,
-    )
-    # The admin action approves the declined row in place, so it keeps its
-    # original created_on, and a decline logged after that is still DECLINED.
-    decline = ExportComplianceLogFactory.create(
-        user=user, decision=ExportComplianceDecision.DECLINED
-    )
-    ExportComplianceLog.objects.filter(pk=approval.pk).update(
-        created_on=approved_on - timedelta(days=10)
-    )
-    ExportComplianceLog.objects.filter(pk=decline.pk).update(
-        created_on=approved_on - timedelta(days=5)
-    )
+    ExportComplianceLogFactory.create(user=user, decision=compliance_decision)
     patched_verify = mocker.patch("courses.api.verify_user_with_exports")
     mocker.patch("courses.api.enroll_in_edx_course_runs")
     mocker.patch("courses.api.mail_api.send_course_run_enrollment_email")
     mocker.patch("courses.tasks.subscribe_edx_course_emails.delay")
 
-    if approval_active:
-        _, to_enrollment = defer_enrollment(
-            user, from_run.courseware_id, to_run.courseware_id, force=True
-        )
-        assert to_enrollment.run == to_run
-    else:
-        with pytest.raises(ExportComplianceError):
-            defer_enrollment(
-                user, from_run.courseware_id, to_run.courseware_id, force=True
-            )
-        existing_enrollment.refresh_from_db()
-        assert existing_enrollment.active is True
+    _, to_enrollment = defer_enrollment(
+        user, from_run.courseware_id, to_run.courseware_id, force=True
+    )
+
     patched_verify.assert_not_called()
+    assert to_enrollment.run == to_run
+    assert to_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+    existing_enrollment.refresh_from_db()
+    assert existing_enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    assert existing_enrollment.change_status == ENROLL_CHANGE_STATUS_DEFERRED
 
 
 @pytest.mark.parametrize("active", [True, False])
-def test_defer_enrollment_without_target_and_prior_decline(
+def test_defer_enrollment_without_target_ignores_prior_decline(
     settings, mocker, course, active
 ):
     """
-    With no target run, a declined learner's active enrollment is still
-    downgraded, but an inactive one isn't reactivated.
+    With no target run, a declined learner's enrollment is downgraded to audit,
+    and an inactive one is reactivated, as for any other learner.
     """
     settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
     existing_enrollment = CourseRunEnrollmentFactory.create(
@@ -2334,85 +2285,17 @@ def test_defer_enrollment_without_target_and_prior_decline(
     mocker.patch("courses.api.mail_api.send_course_run_enrollment_email")
     mocker.patch("courses.tasks.subscribe_edx_course_emails.delay")
 
-    if active:
-        deferred_enrollment, _ = defer_enrollment(
-            user, existing_enrollment.run.courseware_id, None
-        )
-        assert deferred_enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
-        assert deferred_enrollment.change_status == ENROLL_CHANGE_STATUS_DEFERRED
-    else:
-        with pytest.raises(ExportComplianceError):
-            defer_enrollment(user, existing_enrollment.run.courseware_id, None)
-        existing_enrollment.refresh_from_db()
-        assert existing_enrollment.active is False
-
-    patched_verify.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("compliance_enabled", "compliance_decision"),
-    [
-        (True, ExportComplianceDecision.INVALID_REQUEST),
-        (False, ExportComplianceDecision.INVALID_REQUEST),
-        (False, ExportComplianceDecision.DECLINED),
-    ],
-)
-def test_defer_enrollment_compliance_flag_skipped(
-    settings,
-    mocker,
-    course,
-    compliance_enabled,
-    compliance_decision,
-):
-    """With no decline on file the deferral proceeds, flag on or off."""
-    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = compliance_enabled
-    from_run, to_run = CourseRunFactory.create_batch(2, course=course)
-    existing_enrollment = CourseRunEnrollmentFactory.create(
-        run=from_run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
-    )
-    ExportComplianceLogFactory.create(
-        user=existing_enrollment.user, decision=compliance_decision
-    )
-    patched_verify = mocker.patch("courses.api.verify_user_with_exports")
-    mocker.patch("courses.api.enroll_in_edx_course_runs")
-    mocker.patch("courses.api.mail_api.send_course_run_enrollment_email")
-    mocker.patch("courses.tasks.subscribe_edx_course_emails.delay")
-
-    _, to_enrollment = defer_enrollment(
-        existing_enrollment.user,
-        from_run.courseware_id,
-        to_run.courseware_id,
-        force=True,
+    deferred_enrollment, _ = defer_enrollment(
+        user, existing_enrollment.run.courseware_id, None
     )
 
     patched_verify.assert_not_called()
-    assert to_enrollment.run == to_run
-
-
-def test_defer_enrollment_compliance_flag_enabled(settings, mocker, course):
-    """If the learner has a denial on file, then decline the deferement."""
-    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
-    from_run, to_run = CourseRunFactory.create_batch(2, course=course)
-    existing_enrollment = CourseRunEnrollmentFactory.create(
-        run=from_run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+    assert deferred_enrollment.active is True
+    assert deferred_enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    # Reactivating clears change_status (CourseRunEnrollment.reactivate_and_save).
+    assert deferred_enrollment.change_status == (
+        ENROLL_CHANGE_STATUS_DEFERRED if active else None
     )
-    ExportComplianceLogFactory.create(
-        user=existing_enrollment.user, decision=ExportComplianceDecision.DECLINED
-    )
-    mocker.patch("courses.api.verify_user_with_exports")
-    mocker.patch("courses.api.enroll_in_edx_course_runs")
-    mocker.patch("courses.api.mail_api.send_course_run_enrollment_email")
-    mocker.patch("courses.tasks.subscribe_edx_course_emails.delay")
-
-    with pytest.raises(ExportComplianceError) as exc:
-        defer_enrollment(
-            existing_enrollment.user,
-            from_run.courseware_id,
-            to_run.courseware_id,
-            force=True,
-        )
-
-    assert "did not accept enrollment" in str(exc)
 
 
 def test_defer_enrollment_validation(mocker, user):
@@ -5799,7 +5682,7 @@ def test_course_run_certificate_verifiable_credentials_signing_payload(
                 "criteria": {
                     "narrative": mock_certificate_page.verifiable_credential_criteria
                 },
-                "description": "John Doe has successfully completed all modules and earned a Course Certificate in Introduction to Python.",
+                "description": "The learner has successfully completed all modules and earned a Course Certificate in Introduction to Python.",
                 "name": "Introduction to Python",
                 "image": {
                     "id": "https://example.com/thumbnail.jpg",
@@ -5914,7 +5797,7 @@ def test_program_certificate_verifiable_credentials_signing_payload(
                 "criteria": {
                     "narrative": mock_certificate_page.verifiable_credential_criteria
                 },
-                "description": "Jane Smith has successfully completed all modules and earned a Program Certificate in Universal AI.",
+                "description": "The learner has successfully completed all modules and earned a Program Certificate in Universal AI.",
                 "name": "Universal AI",
                 "image": {
                     "id": "https://example.com/program-thumbnail.jpg",
@@ -6020,7 +5903,7 @@ def test_verifiable_credentials_payload_description(  # noqa: PLR0913
     expected_description = (
         description
         if expect_custom_description
-        else f"{certificate.user.name} has successfully completed all modules and earned a {achievement_type} Certificate in {certificate_name}."
+        else f"The learner has successfully completed all modules and earned a {achievement_type} Certificate in {certificate_name}."
     )
     assert (
         payload["credentialSubject"]["achievement"]["description"]
@@ -7073,3 +6956,58 @@ def test_generate_program_certificate_with_result_skip_reasons(
         None,
         False,
     )
+
+
+def test_revoke_program_certificates_if_requirements_unmet_empty():
+    """No programs means nothing is revoked."""
+    assert (
+        revoke_program_certificates_if_requirements_unmet(UserFactory.create(), [])
+        == []
+    )
+
+
+def test_revoke_program_certificates_if_requirements_unmet_revokes_unmet():
+    """A certificate whose requirements are unmet is revoked and returned."""
+    program_cert = ProgramCertificateFactory.create()
+    program, user = program_cert.program, program_cert.user
+    program.add_requirement(CourseRunFactory.create().course)
+
+    revoked = revoke_program_certificates_if_requirements_unmet(user, [program])
+
+    program_cert.refresh_from_db()
+    assert program_cert.is_revoked is True
+    assert [cert.id for cert in revoked] == [program_cert.id]
+
+
+def test_revoke_program_certificates_if_requirements_unmet_keeps_earned():
+    """A certificate whose requirements are still met is left alone."""
+    program_cert = ProgramCertificateFactory.create()
+    program, user = program_cert.program, program_cert.user
+    run = CourseRunFactory.create()
+    CourseRunEnrollmentFactory.create(user=user, run=run)
+    CourseRunCertificateFactory.create(user=user, course_run=run)
+    program.add_requirement(run.course)
+
+    assert revoke_program_certificates_if_requirements_unmet(user, [program]) == []
+
+    program_cert.refresh_from_db()
+    assert program_cert.is_revoked is False
+
+
+def test_revoke_program_certificates_if_requirements_unmet_cascades_to_parents():
+    """Programs requiring a re-checked program are revoked too, even transitively."""
+    child_cert = ProgramCertificateFactory.create()
+    child, user = child_cert.program, child_cert.user
+    parent_cert = ProgramCertificateFactory.create(user=user)
+    parent_cert.program.add_program_requirement(child)
+    grandparent_cert = ProgramCertificateFactory.create(user=user)
+    grandparent_cert.program.add_program_requirement(parent_cert.program)
+    child.add_requirement(CourseRunFactory.create().course)
+
+    revoked = revoke_program_certificates_if_requirements_unmet(user, [child])
+
+    assert {cert.id for cert in revoked} == {
+        child_cert.id,
+        parent_cert.id,
+        grandparent_cert.id,
+    }
