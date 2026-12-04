@@ -43,6 +43,7 @@ from ecommerce.constants import (
     REDEMPTION_TYPE_PROGRAM_CHILD_PURCHASE,
     REDEMPTION_TYPE_UNLIMITED,
     ZERO_PAYMENT_DATA,
+    DiscountApplication,
 )
 from ecommerce.discounts import DiscountType
 from ecommerce.factories import (
@@ -79,7 +80,11 @@ from ecommerce.serializers import (
     BasketItemSerializer,
     DiscountSerializer,
 )
-from ecommerce.serializers.v0 import BasketWithProductSerializer, ProductSerializer
+from ecommerce.serializers.v0 import (
+    AddDiscountResponseSerializer,
+    BasketWithProductSerializer,
+    ProductSerializer,
+)
 from flexiblepricing.constants import FlexiblePriceStatus
 from flexiblepricing.factories import (
     FlexiblePriceFactory,
@@ -494,6 +499,109 @@ def test_add_basket_item(user_drf_client, user):
 
     assert resp.status_code == 201
     assert BasketItem.objects.filter(basket__user=user).count() == 2
+
+
+@pytest.fixture
+def basket_with_discount(user):
+    """A basket holding one product and a 50%-off discount."""
+    basket = BasketFactory.create(user=user)
+    BasketItemFactory.create(basket=basket)
+    discount = UnlimitedUseDiscountFactory.create(
+        amount=50, discount_type=DISCOUNT_TYPE_PERCENT_OFF
+    )
+    BasketDiscount.objects.create(
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+        redeemed_discount=discount,
+        redeemed_basket=basket,
+    )
+    return basket, discount
+
+
+def _post_discount_code(client, code):
+    """Submit a discount code to the v0 add_discount endpoint."""
+    return client.post(f"{reverse('v0:baskets_api-add_discount')}?discount_code={code}")
+
+
+@pytest.mark.parametrize(
+    ("new_amount", "expected"),
+    [
+        (60, DiscountApplication.APPLIED),
+        (10, DiscountApplication.NOT_BETTER),
+    ],
+)
+# transaction=True so the view's select_for_update() needs its own atomic()
+# block; see the note above the create_basket_from_product tests below.
+@pytest.mark.django_db(transaction=True)
+def test_add_discount_to_basket(
+    mocker, user_drf_client, basket_with_discount, new_amount, expected
+):
+    """
+    A valid code returns the basket and whether the code beat its discount,
+    deciding with the basket locked.
+    """
+    basket, existing_discount = basket_with_discount
+    new_discount = UnlimitedUseDiscountFactory.create(
+        amount=new_amount, discount_type=DISCOUNT_TYPE_PERCENT_OFF
+    )
+    select_for_update_spy = mocker.spy(Basket.objects, "select_for_update")
+
+    resp = _post_discount_code(user_drf_client, new_discount.discount_code)
+
+    select_for_update_spy.assert_called_once()
+    assert resp.status_code == 200
+    assert resp.json()["discount_result"] == expected
+    assert_drf_json_equal(
+        resp.json(),
+        AddDiscountResponseSerializer(
+            basket, context={"discount_result": expected}
+        ).data,
+    )
+    assert_matches_openapi_response(resp, "/api/v0/baskets/add_discount/", "post")
+    applied = (
+        new_discount if expected == DiscountApplication.APPLIED else existing_discount
+    )
+    assert basket.discounts.get().redeemed_discount == applied
+
+
+def test_add_discount_to_basket_first_code(user, user_drf_client):
+    """A basket with no discount takes the first valid code."""
+    basket = BasketFactory.create(user=user)
+    BasketItemFactory.create(basket=basket)
+    discount = UnlimitedUseDiscountFactory.create()
+
+    resp = _post_discount_code(user_drf_client, discount.discount_code)
+
+    assert resp.status_code == 200
+    assert resp.json()["discount_result"] == DiscountApplication.APPLIED
+    assert [d["redeemed_discount"]["id"] for d in resp.json()["discounts"]] == [
+        discount.id
+    ]
+
+
+@pytest.mark.parametrize("code_exists", [True, False])
+def test_add_discount_to_basket_not_found(
+    user_drf_client, basket_with_discount, code_exists
+):
+    """
+    A code that isn't valid for the basket gets the same 404 as a code that
+    doesn't exist, and leaves the basket's discount alone.
+    """
+    basket, existing_discount = basket_with_discount
+    code = "NOT-A-REAL-CODE"
+    if code_exists:
+        code = UnlimitedUseDiscountFactory.create(
+            amount=60,
+            discount_type=DISCOUNT_TYPE_PERCENT_OFF,
+            activation_date=now_in_utc() + timedelta(days=30),
+        ).discount_code
+
+    resp = _post_discount_code(user_drf_client, code)
+
+    assert resp.status_code == 404
+    assert resp.json() == {"error": f"Discount '{code}' not found"}
+    assert_matches_openapi_response(resp, "/api/v0/baskets/add_discount/", "post")
+    assert basket.discounts.get().redeemed_discount == existing_discount
 
 
 @pytest.mark.parametrize("existing_basket", [True, False])

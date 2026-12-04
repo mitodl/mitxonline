@@ -85,11 +85,13 @@ from courses.factories import (
     ProgramFactory,
 )
 from courses.models import CourseRunEnrollment, ProgramEnrollment
+from ecommerce.api import apply_discount_to_basket
 from ecommerce.api_test import create_basket
 from ecommerce.constants import (
     DISCOUNT_TYPE_FIXED_PRICE,
     REDEMPTION_TYPE_ONE_TIME,
     REDEMPTION_TYPE_UNLIMITED,
+    DiscountApplication,
 )
 from ecommerce.factories import (
     BasketFactory,
@@ -3963,6 +3965,42 @@ def test_apply_contract_discounts_to_basket_tied_item(
     assert apply_contract_discounts_to_basket(basket) == []
     assert basket.basket_items.get().b2b_contract == contract
     assert basket.discounts.exists() is user_in_contract
+
+
+@pytest.mark.parametrize("same_contract", [True, False])
+def test_apply_discount_to_basket_keeps_contract_code(
+    public_contract_run, same_contract
+):
+    """
+    A cheaper code replaces the code of a contract an item is tied to only if
+    it's for the same contract, so the basket stays valid for checkout.
+    """
+
+    contract = public_contract_run["contract"]
+    product = public_contract_run["product"]
+    user = _make_contract_user({"c": contract}, ["c"])
+    basket = _basket_with(user, product)
+    apply_contract_discounts_to_basket(basket)
+    contract_code = basket.discounts.get().redeemed_discount
+    cheaper = (
+        _attach_bulk_discount(contract, product, amount=Decimal(5))
+        if same_contract
+        else UnlimitedUseDiscountFactory.create(
+            discount_type=DISCOUNT_TYPE_FIXED_PRICE, amount=Decimal(5)
+        )
+    )
+
+    result = apply_discount_to_basket(basket, cheaper)
+
+    assert result == (
+        DiscountApplication.APPLIED if same_contract else DiscountApplication.NOT_BETTER
+    )
+    assert basket.discounts.get().redeemed_discount == (
+        cheaper if same_contract else contract_code
+    )
+    assert validate_basket_for_b2b_purchase(
+        basket, get_active_contracts_from_basket_items(basket)
+    )
 
 
 def test_apply_user_discounts_applies_contract_code(public_contract_run):
