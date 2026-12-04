@@ -2,11 +2,11 @@
 Serializers for Wagtail API Schema
 """
 
-import bleach
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from cms.models import CoursePage, ProgramPage
+from cms.utils import strip_html
 from courses.serializers.v2.courses import CourseSerializer
 from courses.serializers.v2.programs import ProgramSerializer
 
@@ -300,7 +300,7 @@ class ProgramPageItemSerializer(serializers.ModelSerializer):
     def get_description(self, instance):
         """The description shown on the product page."""
         if instance.description:
-            return bleach.clean(instance.description, tags={}, strip=True)
+            return strip_html(instance.description)
         return ""
 
     meta = PageMetaSerializer()
