@@ -205,11 +205,16 @@ jobs:
           MITOL_PAYMENT_GATEWAY_STRIPE_API_KEY: skc_test_123456  # pragma: allowlist secret
 
       - name: Tests
+        # pytest-split's default algorithm cuts the suite into contiguous
+        # chunks in file order, so neighboring slow files (the 100-course
+        # courses/views tests) all land in one shard. least_duration deals
+        # tests out one at a time to the lightest shard instead, which also
+        # spreads tests that .test_durations doesn't list yet.
         run: |
           MEDIA_ROOT="$(mktemp -d)"
           export MEDIA_ROOT
           cp scripts/test/data/webpack-stats/* webpack-stats/
-          ./scripts/test/python_tests.sh -n logical --splits 4 --group ${{ matrix.group }}
+          ./scripts/test/python_tests.sh -n logical --splits 4 --group ${{ matrix.group }} --splitting-algorithm least_duration
         env: *django-shard-env-vars
 
       - *merge-ref-note
