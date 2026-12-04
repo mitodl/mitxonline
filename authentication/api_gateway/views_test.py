@@ -205,8 +205,13 @@ def test_logout_complete(client):
         for action in AccountActionStartView.ACTION_MAPPING.items()
     ],
 )
-def test_account_action_start(settings, client, action):
+def test_account_action_start(mocker, settings, client, action):
     url_action, kc_action = action
+    # RFC 7636 appendix B's verifier and its S256 challenge
+    mocker.patch(
+        "authentication.api_gateway.views.secrets.token_urlsafe",
+        return_value="dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+    )
 
     resp = client.get(
         f"{reverse('account-action-start', kwargs={'action': url_action})}?next={quote('/dashboard')}"
@@ -227,7 +232,19 @@ def test_account_action_start(settings, client, action):
         "redirect_uri": [
             f"{settings.SITE_BASE_URL}/account/action/complete?{urlencode({'next': '/dashboard'})}"
         ],
+        "code_challenge": ["E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"],
+        "code_challenge_method": ["S256"],
     }
+
+
+def test_account_action_start_fresh_code_challenge(client):
+    url = reverse("account-action-start", kwargs={"action": "update-password"})
+
+    first, second = (
+        parse_qs(urlparse(client.get(url).headers["Location"]).query) for _ in range(2)
+    )
+
+    assert first["code_challenge"] != second["code_challenge"]
 
 
 def test_account_action_callback(client):
