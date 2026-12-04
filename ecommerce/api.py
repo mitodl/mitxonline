@@ -1,5 +1,6 @@
 """Ecommerce APIs"""
 
+import contextlib
 import logging
 import uuid
 from dataclasses import dataclass
@@ -1223,10 +1224,45 @@ def record_order_refund(
     return refund_transaction
 
 
+def _deactivate_refunded_enrollment(enrollment):
+    """
+    Deactivate one enrollment for a refund. If edX refuses the unenrollment,
+    deactivate the local record anyway so the learner isn't left enrolled here.
+    """
+    if deactivate_run_enrollment(enrollment, ENROLL_CHANGE_STATUS_REFUNDED) is None:
+        deactivate_run_enrollment(
+            enrollment,
+            ENROLL_CHANGE_STATUS_REFUNDED,
+            keep_failed_enrollments=True,
+        )
+
+
+def _run_covered_by_other_purchase(order, run):
+    """
+    Whether the purchaser is still entitled to the run through a different
+    fulfilled order: one that includes the run itself, or a program purchase
+    whose program (or a nested one) contains the run's course.
+    """
+    for other in Order.objects.filter(
+        purchaser=order.purchaser, state=OrderStatus.FULFILLED
+    ).exclude(pk=order.pk):
+        if run in other.purchased_runs:
+            return True
+        if any(
+            program.courses_qset_recursive.filter(id=run.course_id).exists()
+            for program in other.purchased_programs
+        ):
+            return True
+    return False
+
+
 def downgrade_learner_from_order(order_id):
     """
     Pulls the learner's enrollments from a specified order and downgrades them
-    to audit.
+    to audit. A run with no audit track is unenrolled instead. A run the learner
+    is still entitled to through another fulfilled order or a fulfilled program
+    purchase is left alone, and B2B-provisioned enrollments are never unenrolled
+    here, since their contract governs them.
     """
 
     order = Order.objects.get(pk=order_id)
@@ -1239,16 +1275,33 @@ def downgrade_learner_from_order(order_id):
         run
         for run in order.enrolled_paid_runs
         if CourseRunEnrollment.objects.filter(user=order.purchaser, run=run).exists()
+        and not _run_covered_by_other_purchase(order, run)
     ]
 
     if not active_runs:
+        return
+
+    # Runs with no audit track have nothing to downgrade to, so the learner
+    # should end up with no active enrollment rather than an audit one.
+    audit_runs = [run for run in active_runs if run.has_free_audit]
+    non_audit_runs = [run for run in active_runs if not run.has_free_audit]
+
+    for run in non_audit_runs:
+        # B2B-provisioned enrollments are governed by their contract, not by
+        # this payment (same rule as the program refund path).
+        for enrollment in CourseRunEnrollment.objects.filter(
+            user=order.purchaser, run=run, b2b_contract__isnull=True
+        ):
+            _deactivate_refunded_enrollment(enrollment)
+
+    if not audit_runs:
         return
 
     # Forcing the enrollment here - if the refund comes after the end date
     # for the course for whatever reason, we still want to revert the mode.
     create_run_enrollments(
         user=order.purchaser,
-        runs=active_runs,
+        runs=audit_runs,
         keep_failed_enrollments=True,
         mode=EDX_ENROLLMENT_AUDIT_MODE,
         change_status=ENROLL_CHANGE_STATUS_REFUNDED,
@@ -1258,7 +1311,8 @@ def downgrade_learner_from_order(order_id):
 
 def downgrade_enrollments_from_order(order_id):
     """
-    Downgrade all enrollments tied to a refunded order back to audit -
+    Downgrade all enrollments tied to a refunded order back to audit (or
+    unenroll them, where there is no audit track or nothing else covers them) -
     course-run enrollments (via downgrade_learner_from_order) and, for a
     program purchase, the ProgramEnrollment and the program's course-run
     enrollments that are verified only because of it (via
@@ -1283,18 +1337,8 @@ def unenroll_learner_from_order(order_id):
 
     for run in order.enrolled_paid_runs:
         for enrollment in run.enrollments.filter(user=order.purchaser).all():
-            try:
-                if (
-                    deactivate_run_enrollment(enrollment, ENROLL_CHANGE_STATUS_REFUNDED)
-                    is None
-                ):
-                    deactivate_run_enrollment(
-                        enrollment,
-                        ENROLL_CHANGE_STATUS_REFUNDED,
-                        keep_failed_enrollments=True,
-                    )
-            except ObjectDoesNotExist:  # noqa: PERF203
-                pass
+            with contextlib.suppress(ObjectDoesNotExist):
+                _deactivate_refunded_enrollment(enrollment)
 
 
 def _retrieve_pending_cybersource_orders(orders):
