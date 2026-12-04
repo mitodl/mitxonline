@@ -6,19 +6,38 @@ from io import StringIO
 
 import pymysql
 import pytest
+from django.core.management import call_command
 from django.core.management.base import CommandError
 
-from cms.factories import SignatoryPageFactory
-from courses.factories import CourseFactory, CourseRunFactory, CourseRunGradeFactory
+from cms.factories import CourseIndexPageFactory, SignatoryPageFactory
+from cms.models import CourseIndexPage
+from courses.factories import (
+    CourseFactory,
+    CourseRunCertificateFactory,
+    CourseRunEnrollmentFactory,
+    CourseRunFactory,
+    CourseRunGradeFactory,
+    ProgramCertificateFactory,
+)
 from courses.management.commands import migrate_edx_data
 from courses.management.commands.migrate_edx_data import (
     MIGRATION_SCHEMA,
     WAREHOUSE_STARROCKS,
     WAREHOUSE_TRINO,
     Command,
+    _warehouse_datetime,
     _warehouse_list,
 )
-from courses.models import CourseRunGrade, CourseRunGradeAudit
+from courses.models import (
+    Course,
+    CourseRun,
+    CourseRunCertificate,
+    CourseRunEnrollment,
+    CourseRunGrade,
+    CourseRunGradeAudit,
+    ProgramCertificate,
+    ProgramEnrollment,
+)
 from users.factories import UserFactory
 from users.models import LegalAddress, User, UserProfile
 
@@ -569,6 +588,61 @@ def test_bulk_create_grades_sets_letter_grade(letter_grade):
     )
 
 
+def test_bulk_create_grades_skips_rows_without_grade():
+    """A row with no grade is skipped, and the rest of the batch is created"""
+    graded_user, ungraded_user = UserFactory.create_batch(2)
+    run = CourseRunFactory.create()
+
+    created = Command._bulk_create_grades(  # noqa: SLF001
+        [
+            {
+                "user_mitxonline_id": user.id,
+                "courserun_id": run.id,
+                "courserungrade_grade": grade,
+                "courserungrade_is_passing": grade is not None,
+                "courserungrade_letter_grade": None,
+            }
+            for user, grade in [(graded_user, 0.9), (ungraded_user, None)]
+        ],
+        batch_size=10,
+    )
+
+    assert created == 1
+    assert CourseRunGrade.objects.filter(user=graded_user, course_run=run).exists()
+    assert not CourseRunGrade.objects.filter(user=ungraded_user).exists()
+
+
+def test_course_certificates_report_rows_without_revision():
+    """An edX.org row with no certificate page revision still gets its enrollment
+    and grade, gets no certificate, and the skip is reported
+    """
+    user = UserFactory.create()
+    run = CourseRunFactory.create()
+    stdout = StringIO()
+    conn = FakeConnection(
+        columns=[
+            "user_mitxonline_id",
+            "courserun_id",
+            "courserunenrollment_enrollment_mode",
+            "courserungrade_grade",
+            "courserungrade_is_passing",
+            "courserungrade_letter_grade",
+            "courseruncertificate_created_on",
+            "certificate_page_revision_id",
+        ],
+        rows=[(user.id, run.id, "verified", 0.9, True, "A", datetime.now(UTC), None)],
+    )
+
+    Command(stdout=stdout)._migrate_course_certificates(conn, {})  # noqa: SLF001
+
+    assert CourseRunEnrollment.objects.filter(user=user, run=run).exists()
+    assert CourseRunGrade.objects.filter(user=user, course_run=run).exists()
+    assert not CourseRunCertificate.all_objects.filter(user=user).exists()
+    assert "Skipped 1 certificates with no certificate_page_revision_id" in (
+        stdout.getvalue()
+    )
+
+
 LETTER_GRADE_COLUMNS = [
     "user_mitxonline_id",
     "courserun_id",
@@ -742,7 +816,8 @@ def test_bulk_create_certificates_reads_naive_issue_date_as_utc(
                 "user_mitxonline_id": 1,
                 id_column: 2,
                 date_column: datetime(2024, 5, 6, 7, 8, 9),  # noqa: DTZ001
-                "certificate_page_revision_id": None,
+                # bulk_create is mocked, so the revision need not exist
+                "certificate_page_revision_id": 3,
             }
         ],
         batch_size=10,
@@ -750,3 +825,377 @@ def test_bulk_create_certificates_reads_naive_issue_date_as_utc(
 
     [certificate] = bulk_create.call_args.args[0]
     assert certificate.issue_date == datetime(2024, 5, 6, 7, 8, 9, tzinfo=UTC)
+
+
+def test_warehouse_datetime_reads_iso_text():
+    """The mitxonline_migration_* tables send timestamps as ISO 8601 text"""
+    assert _warehouse_datetime("2024-05-06T07:08:09Z") == datetime(
+        2024, 5, 6, 7, 8, 9, tzinfo=UTC
+    )
+
+
+def test_handle_rejects_edxorg_only_type_for_platform(mocker):
+    """A type that only the edX.org tables support is an error, before connecting"""
+    connect = mocker.patch.object(Command, "_connect_to_warehouse")
+
+    with pytest.raises(CommandError, match="entitlements is not available"):
+        call_command("migrate_edx_data", platform="xpro", type="entitlements")
+
+    connect.assert_not_called()
+
+
+@pytest.mark.usefixtures("trino_settings")
+@pytest.mark.parametrize(
+    ("method", "table", "expected_where"),
+    [
+        ("_migrate_course_runs", "mitxonline_migration_course_runs", " WHERE "),
+        ("_migrate_users", "mitxonline_migration_users", " WHERE "),
+        (
+            "_migrate_course_certificates",
+            "mitxonline_migration_course_enrollments",
+            " AND ",
+        ),
+        (
+            "_migrate_program_certificates",
+            "mitxonline_migration_program_certificates",
+            "AND ",
+        ),
+    ],
+)
+def test_platform_reads_its_rows_of_migration_tables(method, table, expected_where):
+    """--platform xpro reads the mitxonline_migration_* table, filtered on source"""
+    conn = FakeConnection(columns=[], rows=[])
+
+    getattr(Command(stdout=StringIO()), method)(
+        conn, {"platform": "xpro", "use_default_signatory": False}
+    )
+
+    [(query, _)] = conn.executed
+    assert f"FROM ol_data_lake_production.{MIGRATION_SCHEMA}.{table} " in query
+    assert f"{expected_where}source = 'xpro'" in query
+
+
+@pytest.mark.parametrize("has_matching_signatory", [True, False])
+def test_platform_course_runs_match_signatories(has_matching_signatory):
+    """An xPRO course needs no department or certificate count, but its signatory
+    names must match a MITx Online signatory page, or the course is skipped
+    """
+    if not CourseIndexPage.objects.filter(live=True).exists():
+        CourseIndexPageFactory.create()
+    signatory = SignatoryPageFactory.create()
+    signatory_name = signatory.name if has_matching_signatory else "No Such Signatory"
+    conn = FakeConnection(
+        columns=[
+            "mitxonline_course_id",
+            "course_readable_id",
+            "course_title",
+            "courserun_title",
+            "courseware_id",
+            "run_tag",
+            "start_date",
+            "end_date",
+            "enrollment_start",
+            "enrollment_end",
+            "is_self_paced",
+            "signatory_names",
+        ],
+        rows=[
+            (
+                None,
+                "course-v1:xPRO+PCC",
+                "Course",
+                "Run",
+                "course-v1:xPRO+PCC+R1",
+                "R1",
+                None,
+                None,
+                None,
+                None,
+                False,
+                [signatory_name],
+            )
+        ],
+    )
+
+    Command(stdout=StringIO())._migrate_course_runs(  # noqa: SLF001
+        conn, {"platform": "xpro", "use_default_signatory": False}
+    )
+
+    course = Course.objects.filter(readable_id="course-v1:xPRO+PCC").first()
+    if not has_matching_signatory:
+        assert course is None
+        return
+    assert not course.departments.exists()
+    assert course.certificate_page.signatory_pages == [signatory]
+    assert course.get_certificate_page_revision() is not None
+    assert CourseRun.objects.filter(
+        course=course, courseware_id="course-v1:xPRO+PCC+R1"
+    ).exists()
+
+
+PLATFORM_ENROLLMENT_COLUMNS = [
+    "migration_status",
+    "user_mitxonline_id",
+    "courserun_id",
+    "courserunenrollment_enrollment_mode",
+    "courserunenrollment_is_active",
+    "courserungrade_grade",
+    "courserungrade_letter_grade",
+    "courserungrade_is_passing",
+    "courseruncertificate_is_revoked",
+    "courseruncertificate_created_on",
+    "certificate_page_revision_id",
+]
+
+
+def test_platform_course_certificates_apply_migration_status():
+    """A new row is created, and each other row changes the record MITx Online has"""
+    run = CourseRunFactory.create()
+    revision_id = run.course.get_certificate_page_revision().id
+    new_user = UserFactory.create()
+    enrollment = CourseRunEnrollmentFactory.create(run=run, active=True)
+    grade = CourseRunGradeFactory.create(
+        course_run=run, grade=0.2, passed=False, set_by_admin=False
+    )
+    certificate = CourseRunCertificateFactory.create(course_run=run, is_revoked=False)
+
+    def row(status, user, *, is_active=True, is_revoked=False):
+        return (
+            status,
+            user.id,
+            run.id,
+            "verified",
+            is_active,
+            0.9,
+            "A",
+            True,
+            is_revoked,
+            "2024-05-06T07:08:09Z",
+            revision_id,
+        )
+
+    conn = FakeConnection(
+        columns=PLATFORM_ENROLLMENT_COLUMNS,
+        rows=[
+            row("new", new_user),
+            row("status_changed", enrollment.user, is_active=False),
+            row("grade_changed", grade.user),
+            row("certificate_changed", certificate.user, is_revoked=True),
+        ],
+    )
+
+    Command(stdout=StringIO())._migrate_course_certificates(  # noqa: SLF001
+        conn, {"platform": "xpro"}
+    )
+
+    new_certificate = CourseRunCertificate.objects.get(user=new_user, course_run=run)
+    assert new_certificate.issue_date == datetime(2024, 5, 6, 7, 8, 9, tzinfo=UTC)
+    assert CourseRunEnrollment.objects.filter(user=new_user, run=run).exists()
+    enrollment.refresh_from_db()
+    assert enrollment.active is False
+    grade.refresh_from_db()
+    assert (grade.grade, grade.letter_grade, grade.passed) == (0.9, "A", True)
+    assert CourseRunGradeAudit.objects.filter(course_run_grade=grade).exists()
+    certificate.refresh_from_db()
+    assert certificate.is_revoked is True
+
+
+def test_platform_program_certificates_apply_certificate_changed():
+    """A certificate_changed row sets the revoked status of the existing certificate"""
+    certificate = ProgramCertificateFactory.create(is_revoked=False)
+    conn = FakeConnection(
+        columns=[
+            "migration_status",
+            "user_mitxonline_id",
+            "program_id",
+            "programcertificate_is_revoked",
+            "program_certificate_issued_on",
+            "certificate_page_revision_id",
+        ],
+        rows=[
+            (
+                "certificate_changed",
+                certificate.user_id,
+                certificate.program_id,
+                True,
+                "2024-05-06T07:08:09Z",
+                certificate.certificate_page_revision_id,
+            )
+        ],
+    )
+
+    Command(stdout=StringIO())._migrate_program_certificates(  # noqa: SLF001
+        conn, {"platform": "xpro"}
+    )
+
+    certificate.refresh_from_db()
+    assert certificate.is_revoked is True
+
+
+@pytest.mark.usefixtures("trino_settings")
+@pytest.mark.parametrize(
+    ("platform", "revision_filter"),
+    [
+        ("edxorg", "AND certificate_page_revision_id IS NOT NULL"),
+        (
+            "xpro",
+            "AND (certificate_page_revision_id IS NOT NULL OR migration_status <> 'new') "
+            "AND source = 'xpro'",
+        ),
+    ],
+)
+def test_program_certificates_need_revision_only_for_new_rows(
+    platform, revision_filter
+):
+    """An xPRO revocation reaches the command without a page revision"""
+    conn = FakeConnection(columns=[], rows=[])
+
+    Command(stdout=StringIO())._migrate_program_certificates(  # noqa: SLF001
+        conn, {"platform": platform}
+    )
+
+    [(query, _)] = conn.executed
+    assert query.endswith(revision_filter)
+
+
+@pytest.mark.parametrize(("letter_grade", "expected"), [("B", "B"), (None, "A")])
+def test_grade_changed_keeps_letter_grade_without_one(letter_grade, expected):
+    """A grade_changed row with no letter grade keeps the letter grade MITx Online has"""
+    grade = CourseRunGradeFactory.create(
+        grade=0.2, passed=False, letter_grade="A", set_by_admin=False
+    )
+
+    Command._update_course_run_records(  # noqa: SLF001
+        [
+            {
+                "migration_status": "grade_changed",
+                "user_mitxonline_id": grade.user_id,
+                "courserun_id": grade.course_run_id,
+                "courserungrade_grade": 0.9,
+                "courserungrade_is_passing": True,
+                "courserungrade_letter_grade": letter_grade,
+            }
+        ],
+        dry_run=False,
+    )
+
+    grade.refresh_from_db()
+    assert (grade.grade, grade.passed, grade.letter_grade) == (0.9, True, expected)
+
+
+def test_course_certificates_dry_run_counts_rows_a_real_run_creates():
+    """A dry run does not count a grade or certificate for a row a real run skips"""
+    run = CourseRunFactory.create()
+    revision_id = run.course.get_certificate_page_revision().id
+    stdout = StringIO()
+    conn = FakeConnection(
+        columns=PLATFORM_ENROLLMENT_COLUMNS,
+        rows=[
+            (
+                "new",
+                UserFactory.create().id,
+                run.id,
+                "verified",
+                True,
+                grade,
+                None,
+                True,
+                False,
+                "2024-05-06T07:08:09Z",
+                revision,
+            )
+            for grade, revision in [
+                (0.9, revision_id),
+                (None, revision_id),
+                (0.9, None),
+            ]
+        ],
+    )
+
+    Command(stdout=stdout)._migrate_course_certificates(  # noqa: SLF001
+        conn, {"platform": "xpro", "dry_run": True}
+    )
+
+    assert (
+        "[DRY RUN] Would create 3 enrollments, 2 grades, 2 certificates"
+        in stdout.getvalue()
+    )
+
+
+def test_program_certificates_dry_run_does_not_write():
+    """A dry run counts the program enrollments, certificates and updates, and
+    writes nothing
+    """
+    certificate = ProgramCertificateFactory.create(is_revoked=False)
+    new_user = UserFactory.create()
+    stdout = StringIO()
+    conn = FakeConnection(
+        columns=[
+            "migration_status",
+            "user_mitxonline_id",
+            "program_id",
+            "programcertificate_is_revoked",
+            "program_certificate_issued_on",
+            "certificate_page_revision_id",
+        ],
+        rows=[
+            (
+                status,
+                user_id,
+                certificate.program_id,
+                is_revoked,
+                "2024-05-06T07:08:09Z",
+                certificate.certificate_page_revision_id,
+            )
+            for status, user_id, is_revoked in [
+                ("new", new_user.id, False),
+                ("certificate_changed", certificate.user_id, True),
+            ]
+        ],
+    )
+
+    Command(stdout=stdout)._migrate_program_certificates(  # noqa: SLF001
+        conn, {"platform": "xpro", "dry_run": True}
+    )
+
+    assert not ProgramEnrollment.all_objects.filter(user=new_user).exists()
+    assert not ProgramCertificate.all_objects.filter(user=new_user).exists()
+    certificate.refresh_from_db()
+    assert certificate.is_revoked is False
+    assert "[DRY RUN] Would create 1 enrollments, 1 certificates" in stdout.getvalue()
+    assert "[DRY RUN] Would update: 1 certificate_changed" in stdout.getvalue()
+
+
+def test_course_runs_dry_run_does_not_write():
+    """A dry run counts the courses and runs it would create, and writes nothing"""
+    signatory = SignatoryPageFactory.create()
+    stdout = StringIO()
+    conn = FakeConnection(
+        columns=[
+            "mitxonline_course_id",
+            "course_readable_id",
+            "course_title",
+            "courseware_id",
+            "signatory_names",
+        ],
+        rows=[
+            (
+                None,
+                "course-v1:xPRO+PCC",
+                "Course",
+                f"course-v1:xPRO+PCC+{run}",
+                [signatory.name],
+            )
+            for run in ["R1", "R2"]
+        ],
+    )
+
+    Command(stdout=stdout)._migrate_course_runs(  # noqa: SLF001
+        conn, {"platform": "xpro", "use_default_signatory": False, "dry_run": True}
+    )
+
+    assert not Course.objects.filter(readable_id="course-v1:xPRO+PCC").exists()
+    assert not CourseRun.objects.filter(
+        courseware_id__startswith="course-v1:xPRO+PCC"
+    ).exists()
+    assert "[DRY RUN] Would create 1 courses, 2 course runs" in stdout.getvalue()

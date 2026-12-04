@@ -22,8 +22,7 @@ import type {
   ProgramRequirement,
   LearnerRecordGrade,
   LearnerRecordCourse,
-  LearnerRecordProgram,
-  LearnerRecordShare
+  LearnerRecordProgram
 } from "../flow/courseTypes"
 import { CoursePage } from "../flow/cmsTypes"
 
@@ -326,18 +325,6 @@ export const makeLearnerRecordProgram = (): LearnerRecordProgram => ({
 export const makePartnerSchool = (): PartnerSchool => ({
   id:   genPartnerSchoolId.next().value,
   name: casual.company_name
-})
-
-export const makeLearnerRecordShare = (
-  forPartnerSchool: boolean
-): LearnerRecordShare => ({
-  share_uuid:     casual.uuid,
-  created_on:     casual.date(),
-  updated_on:     casual.date(),
-  is_active:      casual.coin_flip,
-  user:           casual.integer(0, 1000),
-  program:        casual.integer(0, 1000),
-  partner_school: forPartnerSchool ? casual.integer(0, 1000) : null
 })
 
 export const makeLearnerRecordUser = (): LearnerRecordUser => ({

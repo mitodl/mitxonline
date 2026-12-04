@@ -38,15 +38,29 @@ class CheckoutSessionEvents:
 
         This includes these events:
         - checkout.session.completed
+        - checkout.session.async_payment_succeeded
+        - checkout.session.async_payment_failed
         - checkout.session.expired
+
+        Delayed payment methods (e.g. us_bank_account) complete the session
+        before the payment clears, so the order stays pending until one of the
+        async payment events arrives. The completed handler re-checks the
+        session status, so it also handles the success event.
         """
         from ecommerce.api import (  # noqa: PLC0415
+            process_stripe_checkout_async_payment_failed,
             process_stripe_checkout_completed,
             process_stripe_checkout_expired,
         )
 
-        if event.type == constants.STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED:
+        if event.type in (
+            constants.STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED,
+            constants.STRIPE_EVENT_CHECKOUT_SESSION_ASYNC_PAYMENT_SUCCEEDED,
+        ):
             return process_stripe_checkout_completed(event)
+
+        if event.type == constants.STRIPE_EVENT_CHECKOUT_SESSION_ASYNC_PAYMENT_FAILED:
+            return process_stripe_checkout_async_payment_failed(event)
 
         if event.type == constants.STRIPE_EVENT_CHECKOUT_SESSION_EXPIRED:
             return process_stripe_checkout_expired(event)

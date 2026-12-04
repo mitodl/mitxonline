@@ -1,15 +1,5 @@
 // Put constants here
 
-export const ENROLLABLE_ITEM_ID_SEPARATOR = "+"
-export const PRODUCT_TYPE_PROGRAM = "program"
-export const PRODUCT_TYPE_COURSERUN = "courserun"
-
-export const GENDER_CHOICES = [
-  ["m", "Male"],
-  ["f", "Female"],
-  ["o", "Other/Prefer Not to Say"]
-]
-
 export const EMPLOYMENT_INDUSTRY = [
   "Association, Nonprofit Organization, NGO",
   "Business and Professional Services",
@@ -105,6 +95,8 @@ export const USER_MSG_COOKIE_NAME = "user-message"
 export const USER_MSG_TYPE_ENROLLED = "enrolled"
 export const USER_MSG_TYPE_ENROLL_FAILED = "enroll-failed"
 export const USER_MSG_TYPE_ENROLL_BLOCKED = "enroll-blocked"
+export const USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED =
+  "enroll-compliance-declined"
 export const USER_MSG_TYPE_PROFILE_INCOMPLETE = "profile-incomplete"
 export const USER_MSG_TYPE_ENROLL_DUPLICATED = "enroll-duplicated"
 export const USER_MSG_TYPE_COMPLETED_AUTH = "completed-auth"
@@ -168,9 +160,7 @@ export const DISCOUNT_TYPE_PERCENT_OFF = "percent-off"
 export const RECORDS_PAGE_TITLE = "Program Record"
 
 /* Program Requirements constants */
-export const NODETYPE_ROOT = "program_root"
 export const NODETYPE_OPERATOR = "operator"
 export const NODETYPE_COURSE = "course"
 
 export const NODEOPER_ALL = "all_of"
-export const NODEOPER_MIN = "min_number_of"

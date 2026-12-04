@@ -6,14 +6,24 @@ from django.contrib.contenttypes.models import ContentType
 from django.contrib.messages import get_messages
 from django.test import RequestFactory
 from django.urls import NoReverseMatch, reverse
+from mitol.payment_gateway.constants import (
+    MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
+    MITOL_PAYMENT_GATEWAY_STRIPE,
+    STRIPE_PAYMENT_METHOD_TYPE_BUILTIN,
+    STRIPE_PAYMENT_METHOD_TYPE_CUSTOM,
+)
+from mitol.payment_gateway.models import StripePaymentMethodType
 from reversion.models import Version
+from stripe import APIConnectionError, InvalidRequestError
 
-from courses.factories import CourseRunFactory
+from courses.factories import CourseRunFactory, ProgramFactory
 from ecommerce.admin import DiscountAdmin
 from ecommerce.factories import (
     DiscountRedemptionFactory,
     InternalDiscountFactory,
     OrderFactory,
+    ProductFactory,
+    ProgramProductFactory,
     UnlimitedUseDiscountFactory,
 )
 from ecommerce.models import Discount, OrderStatus, Product
@@ -282,6 +292,58 @@ def test_transition_view_ignores_posted_state(client, admin_user):
     assert order.state == OrderStatus.CANCELED
 
 
+@pytest.mark.parametrize(
+    ("gateway_type", "expect_expire"),
+    [(MITOL_PAYMENT_GATEWAY_STRIPE, True), (MITOL_PAYMENT_GATEWAY_CYBERSOURCE, False)],
+)
+def test_pending_order_admin_cancel_expires_stripe_checkout(  # noqa: PLR0913
+    mocker,
+    client,
+    admin_user,
+    django_capture_on_commit_callbacks,
+    gateway_type,
+    expect_expire,
+):
+    """Staff cancelling a Stripe order also expires its payment page."""
+
+    mock_expire = mocker.patch("ecommerce.admin.expire_cancelled_stripe_checkout.delay")
+    _login_admin(client, admin_user)
+    order = OrderFactory.create(state=OrderStatus.PENDING, gateway_type=gateway_type)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        response = client.post(
+            reverse(
+                "admin:ecommerce_pendingorder_transition", args=(order.id, "cancel")
+            ),
+            # An empty POST doesn't bind the confirmation form.
+            data={"confirm": "1"},
+        )
+
+    assert response.status_code == 302
+    order.refresh_from_db()
+    assert order.state == OrderStatus.CANCELED
+    if expect_expire:
+        mock_expire.assert_called_once_with(order.id)
+    else:
+        mock_expire.assert_not_called()
+
+
+def test_pending_order_admin_other_transition_skips_expire(mocker, client, admin_user):
+    """Only cancelling queues expiring the payment page."""
+
+    mock_expire = mocker.patch("ecommerce.admin.expire_cancelled_stripe_checkout.delay")
+    _login_admin(client, admin_user)
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING, gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE
+    )
+
+    client.get(
+        reverse("admin:ecommerce_pendingorder_transition", args=(order.id, "cancel"))
+    )
+
+    mock_expire.assert_not_called()
+
+
 def test_admin_product_create_generates_reversion(client, admin_user):
     """Creating a Product via admin should create an initial reversion entry."""
 
@@ -366,3 +428,345 @@ def test_discount_admin_locks_redemption_type_for_internal_discounts(
     )
 
     assert ("redemption_type" in readonly) is locked
+
+
+@pytest.fixture(autouse=True)
+def _payment_method_types_disabled(settings):
+    """Keep the Stripe check off unless a test turns it on."""
+
+    settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = False
+
+
+def _stripe_payment_method_type_url(obj=None):
+    """Return the admin add URL, or the change URL for the given object."""
+
+    if obj is None:
+        return reverse("admin:payment_gateway_stripepaymentmethodtype_add")
+
+    return reverse(
+        "admin:payment_gateway_stripepaymentmethodtype_change", args=[obj.pk]
+    )
+
+
+def test_stripe_payment_method_type_admin_form_fields(client, admin_user):
+    """The add form should show the Stripe fields, not gateway or gateway_data."""
+
+    _login_admin(client, admin_user)
+
+    response = client.get(_stripe_payment_method_type_url())
+
+    assert response.status_code == 200
+    form_fields = response.context["adminform"].form.fields
+    assert set(form_fields) == {"name", "stripe_type", "stripe_id", "is_default"}
+
+
+def test_stripe_payment_method_type_admin_create(client, admin_user):
+    """Creating a payment method should store the Stripe fields in gateway_data."""
+
+    _login_admin(client, admin_user)
+
+    response = client.post(
+        _stripe_payment_method_type_url(),
+        {
+            "name": "Test method",
+            "stripe_type": STRIPE_PAYMENT_METHOD_TYPE_CUSTOM,
+            "stripe_id": "cpmt_123",
+            "is_default": "on",
+            # These aren't on the form, so they should be ignored.
+            "gateway": "not-stripe",
+            "gateway_data": '{"type": "builtin", "id": "card"}',
+        },
+    )
+
+    assert response.status_code == 302
+    method = StripePaymentMethodType.objects.get(name="Test method")
+    assert method.gateway == MITOL_PAYMENT_GATEWAY_STRIPE
+    assert method.gateway_data == {
+        "type": STRIPE_PAYMENT_METHOD_TYPE_CUSTOM,
+        "id": "cpmt_123",
+    }
+    assert method.is_default is True
+
+
+def test_stripe_payment_method_type_admin_change(client, admin_user):
+    """The change form should load and save the Stripe fields."""
+
+    _login_admin(client, admin_user)
+    method = StripePaymentMethodType.objects.create(
+        name="Card",
+        gateway_data={"type": STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "id": "card"},
+    )
+
+    response = client.get(_stripe_payment_method_type_url(method))
+
+    form = response.context["adminform"].form
+    assert form.initial["stripe_type"] == STRIPE_PAYMENT_METHOD_TYPE_BUILTIN
+    assert form.initial["stripe_id"] == "card"
+
+    response = client.post(
+        _stripe_payment_method_type_url(method),
+        {
+            "name": "Card",
+            "stripe_type": STRIPE_PAYMENT_METHOD_TYPE_BUILTIN,
+            "stripe_id": "us_bank_account",
+        },
+    )
+
+    assert response.status_code == 302
+    method.refresh_from_db()
+    assert method.gateway_data == {
+        "type": STRIPE_PAYMENT_METHOD_TYPE_BUILTIN,
+        "id": "us_bank_account",
+    }
+    assert method.is_default is False
+
+
+@pytest.mark.parametrize(
+    ("stripe_type", "stripe_id"),
+    [
+        (STRIPE_PAYMENT_METHOD_TYPE_CUSTOM, "card"),
+        (STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "cpmt_123"),
+    ],
+)
+def test_stripe_payment_method_type_admin_invalid_data(
+    client, admin_user, stripe_type, stripe_id
+):
+    """Model validation errors should show on the form instead of crashing."""
+
+    _login_admin(client, admin_user)
+
+    response = client.post(
+        _stripe_payment_method_type_url(),
+        {"name": "Bad method", "stripe_type": stripe_type, "stripe_id": stripe_id},
+    )
+
+    assert response.status_code == 200
+    assert response.context["adminform"].form.non_field_errors()
+    assert not StripePaymentMethodType.objects.filter(name="Bad method").exists()
+
+
+def test_stripe_payment_method_type_admin_duplicate_name(client, admin_user):
+    """A name already used by another Stripe payment method should be rejected."""
+
+    _login_admin(client, admin_user)
+    StripePaymentMethodType.objects.create(
+        name="Card",
+        gateway_data={"type": STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "id": "card"},
+    )
+
+    response = client.post(
+        _stripe_payment_method_type_url(),
+        {
+            "name": "Card",
+            "stripe_type": STRIPE_PAYMENT_METHOD_TYPE_BUILTIN,
+            "stripe_id": "card",
+        },
+    )
+
+    assert response.status_code == 200
+    assert "name" in response.context["adminform"].form.errors
+    assert StripePaymentMethodType.objects.filter(name="Card").count() == 1
+
+
+def test_stripe_payment_method_type_admin_changelist_malformed_data(client, admin_user):
+    """A row whose gateway_data isn't a JSON object shouldn't break the changelist."""
+
+    _login_admin(client, admin_user)
+    StripePaymentMethodType.objects.create(
+        name="Card",
+        gateway_data={"type": STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "id": "card"},
+    )
+    StripePaymentMethodType.objects.create(name="Broken", gateway_data=["cpmt_123"])
+
+    response = client.get(
+        reverse("admin:payment_gateway_stripepaymentmethodtype_changelist")
+    )
+
+    assert response.status_code == 200
+    content = response.content.decode()
+    assert "Broken" in content
+    assert "gateway_data must be a JSON object." in content
+    assert "card" in content
+
+
+@pytest.fixture
+def mock_stripe_gateway(mocker, settings):
+    """Turn the Stripe check on and mock the gateway it uses."""
+
+    settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = True
+    gateway = mocker.MagicMock()
+    gateway.prepare_checkout.return_value = {"payload": mocker.Mock(id="cs_test_1")}
+    mocker.patch(
+        "ecommerce.forms.PaymentGateway.get_gateway_class", return_value=gateway
+    )
+    return gateway
+
+
+def _post_default_method(client, stripe_type, stripe_id, *, is_default=True):
+    """Post a new payment method through the admin add form."""
+
+    data = {"name": "New method", "stripe_type": stripe_type, "stripe_id": stripe_id}
+    if is_default:
+        data["is_default"] = "on"
+
+    return client.post(_stripe_payment_method_type_url(), data)
+
+
+def test_stripe_payment_method_type_admin_default_checked_with_stripe(
+    client, admin_user, mock_stripe_gateway
+):
+    """Saving a default should try the resulting defaults with Stripe, then expire the session."""
+
+    _login_admin(client, admin_user)
+    existing = StripePaymentMethodType.objects.create(
+        name="PayPal",
+        gateway_data={"type": STRIPE_PAYMENT_METHOD_TYPE_CUSTOM, "id": "cpmt_123"},
+        is_default=True,
+    )
+    StripePaymentMethodType.objects.create(
+        name="Not default",
+        gateway_data={"type": STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "id": "link"},
+    )
+
+    response = _post_default_method(client, STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "card")
+
+    assert response.status_code == 302
+    assert StripePaymentMethodType.objects.filter(name="New method").exists()
+    sent = mock_stripe_gateway.prepare_checkout.call_args.kwargs["payment_method_types"]
+    assert [method.stripe_id for method in sent] == [existing.stripe_id, "card"]
+    mock_stripe_gateway.stripe_client.v1.checkout.sessions.expire.assert_called_once_with(
+        "cs_test_1"
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (
+            InvalidRequestError("Invalid allowed_payment_method_types[0]", None),
+            "Stripe rejected the default payment methods",
+        ),
+        (
+            APIConnectionError("Network down"),
+            "Couldn't check the default payment methods with Stripe",
+        ),
+    ],
+)
+def test_stripe_payment_method_type_admin_default_rejected(
+    client, admin_user, mock_stripe_gateway, error, message
+):
+    """If Stripe won't accept the defaults, the form should refuse the save."""
+
+    _login_admin(client, admin_user)
+    mock_stripe_gateway.prepare_checkout.side_effect = error
+
+    response = _post_default_method(client, STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "cards")
+
+    assert response.status_code == 200
+    errors = response.context["adminform"].form.non_field_errors()
+    assert any(message in error_text for error_text in errors)
+    assert not StripePaymentMethodType.objects.filter(name="New method").exists()
+
+
+@pytest.mark.parametrize(
+    ("enabled", "is_default", "stripe_type", "stripe_id"),
+    [
+        (False, True, STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "card"),
+        (True, False, STRIPE_PAYMENT_METHOD_TYPE_BUILTIN, "card"),
+        # Invalid data is left to model validation rather than sent to Stripe.
+        (True, True, STRIPE_PAYMENT_METHOD_TYPE_CUSTOM, "card"),
+    ],
+)
+def test_stripe_payment_method_type_admin_default_not_checked(  # noqa: PLR0913
+    client,
+    admin_user,
+    mock_stripe_gateway,
+    settings,
+    enabled,
+    is_default,
+    stripe_type,
+    stripe_id,
+):
+    """Stripe isn't called when the feature is off, the method isn't a default, or the data is invalid."""
+
+    settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = enabled
+    _login_admin(client, admin_user)
+
+    _post_default_method(client, stripe_type, stripe_id, is_default=is_default)
+
+    mock_stripe_gateway.prepare_checkout.assert_not_called()
+
+
+@pytest.fixture
+def filter_products():
+    """Products covering each zero-value and B2B combination."""
+    return {
+        "paid_run": ProductFactory.create(price=10),
+        "free_run": ProductFactory.create(price=0),
+        "b2b_run": ProductFactory.create(
+            price=0, purchasable_object=CourseRunFactory.create(b2b_only=True)
+        ),
+        "paid_program": ProgramProductFactory.create(price=20),
+        "b2b_program": ProgramProductFactory.create(
+            price=30, purchasable_object=ProgramFactory.create(b2b_only=True)
+        ),
+        "inactive_free": ProductFactory.create(price=0, is_active=False),
+    }
+
+
+def _changelist_ids(client, params):
+    """Return the ids of the products the admin changelist shows for params."""
+    response = client.get(reverse("admin:ecommerce_product_changelist"), params)
+    assert response.status_code == 200
+    return {product.id for product in response.context["cl"].result_list}
+
+
+@pytest.mark.parametrize(
+    ("param", "value", "expected"),
+    [
+        ("zero_value", "yes", {"free_run", "b2b_run", "inactive_free"}),
+        ("zero_value", "no", {"paid_run", "paid_program", "b2b_program"}),
+        ("b2b", "yes", {"b2b_run", "b2b_program"}),
+        ("b2b", "no", {"paid_run", "free_run", "paid_program", "inactive_free"}),
+    ],
+)
+def test_product_admin_filters(  # noqa: PLR0913
+    client, admin_user, filter_products, param, value, expected
+):
+    """The zero-value and B2B filters show only the matching products."""
+    _login_admin(client, admin_user)
+
+    assert _changelist_ids(client, {param: value}) == {
+        filter_products[key].id for key in expected
+    }
+
+
+def test_product_admin_filters_all(client, admin_user, filter_products):
+    """With no filter selected every product is listed, inactive ones included."""
+    _login_admin(client, admin_user)
+
+    assert _changelist_ids(client, {}) == {p.id for p in filter_products.values()}
+
+
+def test_product_admin_checkout_link(client, admin_user):
+    """Each product row links to the checkout URL, opening in a new tab."""
+    _login_admin(client, admin_user)
+    product = ProductFactory.create()
+
+    response = client.get(reverse("admin:ecommerce_product_changelist"))
+
+    assert (
+        f'<a href="/cart/add?product_id={product.id}" target="_blank" '
+        'rel="noopener">Checkout</a>'
+    ) in response.content.decode()
+
+
+def test_product_admin_no_cart_link_for_inactive_product(client, admin_user):
+    """Inactive products get no checkout link, since checkout skips them."""
+    _login_admin(client, admin_user)
+    product = ProductFactory.create(is_active=False)
+
+    response = client.get(reverse("admin:ecommerce_product_changelist"))
+
+    assert [row.id for row in response.context["cl"].result_list] == [product.id]
+    assert f"product_id={product.id}" not in response.content.decode()

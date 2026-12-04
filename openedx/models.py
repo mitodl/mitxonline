@@ -1,9 +1,12 @@
 """Courseware models"""
 
+from urllib.parse import urlparse
+
 from django.conf import settings
 from django.db import models
 from mitol.common.models import TimestampedModel
 from mitol.common.utils import now_in_utc
+from requests import Response
 
 from openedx.constants import (
     COURSE_RUN_CLONE_STATUS_CHOICES,
@@ -58,6 +61,53 @@ class OpenEdxUser(TimestampedModel):
                 fields=["has_been_synced", "has_sync_error"], name="sync_state_idx"
             )
         ]
+
+
+CLONE_ERROR_BODY_MAX_LENGTH = 500
+
+
+def describe_clone_error(exc: Exception) -> str:
+    """
+    Summarize a failed clone attempt for staff, without an edX error page.
+
+    edx-api-client puts the whole response body in a CourseRunAPIError's
+    message, and a Studio 500 answers with its HTML error page, which the staff
+    dashboard would show as the run's error. Any other body (e.g. a 400 saying
+    why edX refused the request) is kept, cut to CLONE_ERROR_BODY_MAX_LENGTH
+    characters; the worker log keeps the whole body. A body is treated as HTML
+    when its Content-Type says so or when it starts with "<".
+
+    Args:
+    - exc (Exception): what the attempt raised
+    Returns:
+    - str: the exception type and, for an HTTP failure, the status and its
+      reason, the method and path when the response has its request, and the
+      start of any body that isn't HTML
+    """
+
+    response = getattr(exc, "response", None)
+    if not isinstance(response, Response):
+        response = getattr(exc.__cause__, "response", None)
+    # Anything else (e.g. a dict) would raise here and leave the run cloning.
+    if not isinstance(response, Response):
+        return f"{type(exc).__name__}: {exc}"
+
+    summary = f"{type(exc).__name__}: edX returned HTTP {response.status_code}"
+    if response.reason:
+        summary += f" {response.reason}"
+    if response.request is not None:
+        path = urlparse(response.request.url).path
+        summary += f" for {response.request.method} {path}"
+    body = response.text.strip()
+    # An error page can arrive as text/plain or with no Content-Type at all.
+    is_markup = body.startswith("<") or "html" in response.headers.get(
+        "Content-Type", ""
+    )
+    if body and not is_markup:
+        if len(body) > CLONE_ERROR_BODY_MAX_LENGTH:
+            body = f"{body[:CLONE_ERROR_BODY_MAX_LENGTH]}…"
+        summary += f": {body}"
+    return summary
 
 
 class CourseRunClone(TimestampedModel):
@@ -123,7 +173,7 @@ class CourseRunClone(TimestampedModel):
         - final (bool): whether no further attempt is coming
         """
 
-        self.error = f"{type(exc).__name__}: {exc}"
+        self.error = describe_clone_error(exc)
         update_fields = ["error", "updated_on"]
         if final:
             self.status = COURSE_RUN_CLONE_STATUS_FAILED

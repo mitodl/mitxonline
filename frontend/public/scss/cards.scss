@@ -308,8 +308,19 @@ div.std-card {
             }
 
             div.coupon-form {
-                div.form-group, input {
+                div.form-group, input, > div.d-flex {
                     margin-bottom: 0;
+                }
+
+                // Sits below the input/Apply row, outside .form-group
+                .form-error {
+                    color: $primary;
+                    margin-top: 5px;
+                }
+
+                // The row has no bottom margin, so the warning keeps its gap here
+                #codeApplicationWarning {
+                    margin-top: 20px;
                 }
 
                 button.btn-apply-coupon {

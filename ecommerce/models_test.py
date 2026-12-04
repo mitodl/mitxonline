@@ -17,7 +17,7 @@ from reversion.models import Version
 
 from b2b.factories import ContractPageFactory
 from compliance.api import ExportComplianceResult
-from compliance.exceptions import ExportComplianceDataError
+from compliance.exceptions import ExportComplianceDataError, ExportComplianceError
 from courses.factories import (
     BlockedCountryFactory,
     CourseRunEnrollmentFactory,
@@ -1025,7 +1025,9 @@ def test_fulfill_skip_receipt(
     mocker, fake, django_capture_on_commit_callbacks, skip_receipt, email_sent
 ):
     """Test that fulfill respects the skip_receipt flag for sending receipt email."""
-    mocker.patch("courses.api.create_run_enrollments", autospec=True)
+    mocker.patch(
+        "courses.api.create_run_enrollments", autospec=True, return_value=([], True)
+    )
     mock_send_receipt = mocker.patch(
         "ecommerce.tasks.send_ecommerce_order_receipt.delay"
     )
@@ -2029,9 +2031,12 @@ def test_has_user_blocked_products(mocker, blocked_country, compliance):
     )
     user.save()
 
-    assert basket_item.basket.has_user_blocked_products(user) == (
-        blocked_country or compliance
-    )
+    if compliance:
+        # A decline is raised, not reported as a country block (mitodl/hq#14499)
+        with pytest.raises(ExportComplianceError):
+            basket_item.basket.has_user_blocked_products(user)
+    else:
+        assert basket_item.basket.has_user_blocked_products(user) == blocked_country
     mocked_compliance_check.assert_called_once_with(user, courserun)
 
 

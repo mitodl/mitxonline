@@ -259,7 +259,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CreateB2BEnrollment'
+                $ref: '#/components/schemas/CreateB2BEnrollmentError'
           description: ''
   /api/v0/b2b/manager/organizations/:
     get:
@@ -949,7 +949,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '409':
           content:
@@ -981,7 +981,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '502':
           content:
@@ -1017,9 +1017,15 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisioningDetail'
+          description: ''
+        '409':
           content:
             application/json:
               schema:
@@ -1096,7 +1102,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
     delete:
       operationId: b2b_provisioning_organizations_logo_destroy
@@ -1115,7 +1121,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
   /api/v0/b2b/provisioning/organizations/{org_key}/onboarding/:
     post:
@@ -2360,6 +2366,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CheckoutPayload'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - $ref: '#/components/schemas/CheckoutPayload'
+                - type: string
+                  enum:
+                  - No basket
           description: ''
   /api/v0/baskets/clear/:
     delete:
@@ -4382,6 +4398,17 @@ components:
           maxLength: 255
       required:
       - email
+    B2BEnrollRequestFieldErrors:
+      type: object
+      properties:
+        program_id:
+          type: array
+          items:
+            type: string
+        contract_slug:
+          type: array
+          items:
+            type: string
     B2BEnrollRequestRequest:
       type: object
       description: |-
@@ -4399,6 +4426,31 @@ components:
         contract_slug:
           type: string
           description: The slug for the contract the user is in.
+    B2BEnrollRequestValidationError:
+      type: object
+      description: Default DRF is_valid(raise_exception=True) error shape for B2BEnrollRequestSerializer.
+      properties:
+        errors:
+          $ref: '#/components/schemas/B2BEnrollRequestFieldErrors'
+      required:
+      - errors
+    B2BEnrollmentFailure:
+      type: object
+      description: |-
+        A create_b2b_enrollment result that isn't a success, for the API docs.
+
+        Only result is always there. A b2b-error-requires-checkout result adds
+        price, and checkout_result when the checkout attempt itself failed.
+      properties:
+        result:
+          $ref: '#/components/schemas/ResultEnum'
+        price:
+          type: string
+          format: decimal
+        checkout_result:
+          $ref: '#/components/schemas/GenerateCheckoutPayload'
+      required:
+      - result
     BaseContractPage:
       type: object
       description: Simplified serializer for the ContractPage model.
@@ -4957,6 +5009,7 @@ components:
             Error message for the order, if there is one.
 
             * `enroll-blocked` - enroll-blocked
+            * `enroll-compliance-declined` - enroll-compliance-declined
             * `enroll-duplicated` - enroll-duplicated
             * `course-non-upgradable` - course-non-upgradable
             * `discount-invalid` - discount-invalid
@@ -4964,12 +5017,20 @@ components:
             * `b2b-invalid-basket` - b2b-invalid-basket
             * `basket-empty` - basket-empty
             * `profile-incomplete` - profile-incomplete
+            * `payment-pending-processing` - payment-pending-processing
+            * `payment-error` - payment-error
         missing_fields:
           type: array
           items:
             type: string
           readOnly: true
           description: With a profile-incomplete error, the profile fields to fix.
+        reason_code:
+          type: string
+          readOnly: true
+          nullable: true
+          description: With an enroll-compliance-declined error, the support code
+            (CS_700).
       required:
       - error
       - method
@@ -4977,6 +5038,7 @@ components:
       - no_checkout
       - order_id
       - payload
+      - reason_code
       - url
     CompanySizeEnum:
       enum:
@@ -5433,6 +5495,11 @@ components:
       - order
       - price
       - result
+    CreateB2BEnrollmentError:
+      oneOf:
+      - $ref: '#/components/schemas/B2BEnrollmentFailure'
+      - $ref: '#/components/schemas/EnrollmentError'
+      - $ref: '#/components/schemas/B2BEnrollRequestValidationError'
     CreateBasketWithProductIDRequest:
       type: object
       description: Defines the schema for a product ID and quantity in the CreateBasketWithProductsSerializer.
@@ -5926,9 +5993,28 @@ components:
       - clicked
       - failed
       - pending
+    EnrollmentError:
+      type: object
+      description: |-
+        Body of a courses.exceptions.EnrollmentError, for the API docs.
+
+        reason_code and missing_fields are only there when the cause declares
+        them (e.g. CS_700 for a compliance decline, CS_701 for profile fields).
+      properties:
+        detail:
+          type: string
+        reason_code:
+          type: string
+        missing_fields:
+          type: array
+          items:
+            type: string
+      required:
+      - detail
     ErrorEnum:
       enum:
       - enroll-blocked
+      - enroll-compliance-declined
       - enroll-duplicated
       - course-non-upgradable
       - discount-invalid
@@ -5936,9 +6022,12 @@ components:
       - b2b-invalid-basket
       - basket-empty
       - profile-incomplete
+      - payment-pending-processing
+      - payment-error
       type: string
       description: |-
         * `enroll-blocked` - enroll-blocked
+        * `enroll-compliance-declined` - enroll-compliance-declined
         * `enroll-duplicated` - enroll-duplicated
         * `course-non-upgradable` - course-non-upgradable
         * `discount-invalid` - discount-invalid
@@ -5946,8 +6035,11 @@ components:
         * `b2b-invalid-basket` - b2b-invalid-basket
         * `basket-empty` - basket-empty
         * `profile-incomplete` - profile-incomplete
+        * `payment-pending-processing` - payment-pending-processing
+        * `payment-error` - payment-error
       x-enum-descriptions:
       - enroll-blocked
+      - enroll-compliance-declined
       - enroll-duplicated
       - course-non-upgradable
       - discount-invalid
@@ -5955,6 +6047,8 @@ components:
       - b2b-invalid-basket
       - basket-empty
       - profile-incomplete
+      - payment-pending-processing
+      - payment-error
     ExpiredEnrollmentCode:
       type: object
       description: An unused enrollment code taken out of a contract.
@@ -8203,6 +8297,15 @@ components:
           items:
             type: string
             minLength: 1
+        org_key_prefix:
+          description: Courseware ID prefix. Changeable only until the organization
+            has a contract run; blank means no prefix.
+          oneOf:
+          - type: string
+            pattern: ^[A-Za-z0-9_.\-]+$
+            maxLength: 30
+          - type: string
+            maxLength: 0
     PatchedUserDiscountMetaRequest:
       type: object
       description: Serializes UserDiscount but only allows depth = 1
@@ -8611,6 +8714,93 @@ components:
             $ref: '#/components/schemas/OrganizationIdentityProvider'
           readOnly: true
       required:
+      - description
+      - domains
+      - id
+      - identity_providers
+      - logo
+      - name
+      - onboarding
+      - org_key
+      - org_key_prefix
+      - redirect_url
+      - slug
+      - sso_organization_id
+    ProvisionedOrganizationDetail:
+      type: object
+      description: |-
+        One organization, with whether its courseware ID prefix is locked.
+
+        contract_runs_exist costs two queries, so the list leaves it out.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        name:
+          type: string
+          readOnly: true
+          description: The name of the organization
+        org_key:
+          type: string
+          readOnly: true
+          description: The short key used for the organization (for edX).
+        org_key_prefix:
+          type: string
+          readOnly: true
+          description: Prepended to the org key in courseware IDs, e.g. UAI_. Blank
+            means no prefix.
+        description:
+          type: string
+          readOnly: true
+          description: Any useful extra information about the organization
+        logo:
+          type: string
+          format: uri
+          nullable: true
+          readOnly: true
+          description: The organization's logo. Will be displayed in the app in various
+            places.
+        slug:
+          type: string
+          readOnly: true
+          description: The name of the page as it will appear in URLs e.g http://domain.com/blog/[my-slug]/
+          pattern: ^[-\w]+$
+        sso_organization_id:
+          type: string
+          format: uuid
+          readOnly: true
+          nullable: true
+          title: Organization SSO ID
+          description: The UUID for the organization in the SSO provider.
+        domains:
+          type: array
+          items:
+            type: string
+          nullable: true
+          description: Return the organization's Keycloak domains, if they were fetched.
+          readOnly: true
+        redirect_url:
+          type: string
+          nullable: true
+          description: Return the organization's Keycloak redirect URL, if it was
+            fetched.
+          readOnly: true
+        onboarding:
+          allOf:
+          - $ref: '#/components/schemas/OrganizationOnboarding'
+          readOnly: true
+        identity_providers:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationIdentityProvider'
+          readOnly: true
+        contract_runs_exist:
+          type: boolean
+          readOnly: true
+          description: Whether course runs have been added to the organization's contracts,
+            which locks org_key_prefix.
+      required:
+      - contract_runs_exist
       - description
       - domains
       - id

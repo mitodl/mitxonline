@@ -16,19 +16,19 @@ const ApplyCouponForm = ({ discounts }: Props) => (
           <label htmlFor="couponCode" className="fw-bold">
             Coupon code
           </label>
-          <Field
-            type="text"
-            name="couponCode"
-            id="couponCode"
-            className="form-control"
-            autoComplete="off"
-            aria-describedby="couponCodeError"
-          />
-          <ErrorMessage
-            name="couponCode"
-            id="couponCodeError"
-            component={FormError}
-          />
+          <Field name="couponCode">
+            {({ field, meta }) => (
+              <input
+                {...field}
+                type="text"
+                id="couponCode"
+                className="form-control"
+                autoComplete="off"
+                aria-invalid={meta.touched && meta.error ? "true" : null}
+                aria-describedby="couponCodeError"
+              />
+            )}
+          </Field>
         </div>
 
         <button
@@ -39,10 +39,18 @@ const ApplyCouponForm = ({ discounts }: Props) => (
           Apply
         </button>
       </div>
+      {/* Kept outside the input/Apply row: that row bottom-aligns its items,
+          so an error inside .form-group would drop Apply level with the
+          error text instead of the input. */}
+      <ErrorMessage
+        name="couponCode"
+        id="couponCodeError"
+        component={FormError}
+      />
       {discounts && discounts.length > 0 && (
         <div
           id="codeApplicationWarning"
-          className="text-primary mt-2 font-weight-bold cart-text-smaller"
+          className="text-primary font-weight-bold cart-text-smaller"
         >
           Adding another coupon will replace the currently applied coupon.
         </div>

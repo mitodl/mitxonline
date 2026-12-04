@@ -28,7 +28,6 @@ from reversion.models import Version
 from viewflow import this
 from viewflow.fsm import State
 
-from compliance.exceptions import ExportComplianceError
 from courses.models import CourseRun, PaidCourseRun, Program
 from courses.utils import is_contract_order, is_uai_order, is_xpro_order
 from ecommerce.constants import (
@@ -154,10 +153,13 @@ class Basket(TimestampedModel):
 
     def has_user_blocked_products(self, user):
         """
-        Return true if any of the courses in the basket block user's country,
-        or the user failed the export compliance check.
+        Return true if any of the courses in the basket block user's country.
+
+        The export compliance check runs first, and its failures are raised
+        rather than reported as a country block, so callers can tell them apart.
 
         Raises:
+            ExportComplianceError: if the user failed the export compliance check
             ExportComplianceDataError: if the user's profile can't be checked
         """
         basket_items = self.basket_items.prefetch_related("product")
@@ -174,12 +176,9 @@ class Basket(TimestampedModel):
                 _verify_exports_compliance_for_enrollment,
             )
 
-            try:
-                _verify_exports_compliance_for_enrollment(
-                    user, basket_items[0].product.purchasable_object
-                )
-            except ExportComplianceError:
-                return True
+            _verify_exports_compliance_for_enrollment(
+                user, basket_items[0].product.purchasable_object
+            )
 
         return any(
             [  # noqa: C419
@@ -1292,6 +1291,30 @@ class Order(TimestampedModel):
         ]
 
     @property
+    def enrolled_paid_runs(self):
+        """
+        Return the CourseRuns whose enrollments this order's payment covers.
+
+        The order line stays fixed to the run bought at checkout, but the
+        PaidCourseRun moves to the new run on deferral, so both are included.
+        Runs also paid for by another fulfilled order are excluded so a refund
+        doesn't revoke a separately purchased seat.
+        """
+        runs = {run.id: run for run in self.purchased_runs}
+        for paid_run in self.paid_course_runs.select_related("course_run"):
+            runs.setdefault(paid_run.course_run_id, paid_run.course_run)
+        still_paid_run_ids = set(
+            PaidCourseRun.objects.filter(
+                user_id=self.purchaser_id,
+                course_run_id__in=runs,
+                order__state=OrderStatus.FULFILLED,
+            )
+            .exclude(order_id=self.pk)
+            .values_list("course_run_id", flat=True)
+        )
+        return [run for run_id, run in runs.items() if run_id not in still_paid_run_ids]
+
+    @property
     def purchased_programs(self):
         """Return a list of purchased Programs"""
 
@@ -1682,17 +1705,6 @@ class Line(TimestampedModel):
         This is a price, not a receipt: an unpaid order still carries a value.
         """
         return self.discounted_unit_price.quantize(Decimal("0.01"))
-
-    def record_b2b_contract(self, contract):
-        """
-        Record the contract this line is bought under and save it.
-
-        Skips the write when the contract is unchanged.
-        """
-        contract_id = contract.id if contract else None
-        if self.b2b_contract_id != contract_id:
-            self.b2b_contract_id = contract_id
-            self.save(update_fields=["b2b_contract", "updated_on"])
 
     def record_discounted_unit_price(self):
         """

@@ -67,7 +67,6 @@ export class OrderReceiptPage extends React.Component<Props> {
         discounts={discounts}
         refunds={orderReceipt.refunds}
         cardTitle={`Order Number: ${orderReceipt.reference_number} `}
-        discountCode=""
         isAuthenticated={true}
       />
     ) : null
