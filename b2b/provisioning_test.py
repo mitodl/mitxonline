@@ -21,6 +21,7 @@ from b2b.constants import (
     IDP_STATE_TESTING,
     ONBOARDING_STATE_LIVE,
     ONBOARDING_STATE_ORG_CREATED,
+    PROVISIONING_ACTION_IDP_ADOPTED,
     PROVISIONING_ACTION_IDP_CREATED,
     PROVISIONING_ACTION_IDP_DELETED,
     PROVISIONING_ACTION_IDP_METADATA_REFRESHED,
@@ -32,12 +33,16 @@ from b2b.constants import (
 )
 from b2b.exceptions import (
     AliasCollisionError,
+    IdentityProviderNotAdoptableError,
+    IdentityProviderPulumiManagedError,
     InvalidLifecycleTransitionError,
+    OrganizationKeyPrefixInUseError,
     OrganizationNameCollisionError,
     OrganizationNotProvisionedError,
     OrphanedKeycloakOrganizationError,
 )
 from b2b.factories import (
+    ContractPageFactory,
     OrganizationIndexPageFactory,
     OrganizationPageFactory,
     UserOrganizationFactory,
@@ -56,17 +61,22 @@ from b2b.models import (
     UserOrganization,
 )
 from b2b.provisioning import (
+    adopt_identity_provider,
     create_identity_provider,
     create_organization,
     delete_identity_provider,
     link_organization_to_keycloak,
+    organization_identity_providers,
     push_unconfirmed_members_to_keycloak,
     refresh_identity_provider_metadata,
+    release_pulumi_identity_provider,
     set_onboarding_state,
+    set_organization_logo,
     transition_identity_provider,
     update_identity_provider,
     update_organization,
 )
+from courses.factories import CourseRunFactory
 from users.factories import UserFactory
 
 pytestmark = [pytest.mark.django_db]
@@ -794,14 +804,12 @@ def test_update_identity_provider_audits_a_rotation_without_the_secret(
     assert rotated not in str(audit.data_before) + str(audit.data_after)
 
 
-def test_update_identity_provider_audits_the_mappers_it_replaced(
-    connection, staff_user
-):
+def test_update_identity_provider_audits_the_mappers_it_edited(connection, staff_user):
     """
-    The mappers an edit removed are only readable from the audit record.
+    The mappers an edit changed or removed are only readable from the audit record.
 
-    They are gone from Keycloak by the time the call returns, so recording
-    what the operator replaced is the only way to answer what was there.
+    They are changed or gone in Keycloak by the time the call returns, so
+    recording what the operator edited is the only way to answer what was there.
     """
 
     identity_provider = _identity_provider(OrganizationPageFactory.create())
@@ -998,36 +1006,143 @@ def test_update_identity_provider_drops_keys_the_new_metadata_omits(connection, 
     assert payload["config"]["clientId"] == "mitxonline"
 
 
-def test_update_identity_provider_replaces_every_attribute_mapper(connection):
-    """The supplied maps are the whole mapper set, so the old ones go first."""
+def _saml_mapper(mapper_id, user_attribute, **config):
+    return IdentityProviderMapperRepresentation(
+        id=mapper_id,
+        name=f"exampleu-{user_attribute}-mapper",
+        identity_provider_alias="exampleu",
+        identity_provider_mapper="saml-user-attribute-idp-mapper",
+        config={"user.attribute": user_attribute, "syncMode": "INHERIT", **config},
+    )
 
+
+def _update_saml_mappers(connection, existing, attribute_map, attribute_name_map):
     identity_provider = _identity_provider(OrganizationPageFactory.create())
     connection.identity_providers.get.return_value = IdentityProviderRepresentation(
         alias="exampleu", enabled=True, config=dict(PARSED_METADATA)
     )
-    connection.client.list.return_value = [
-        IdentityProviderMapperRepresentation(
-            id="mapper-1", identity_provider_mapper="saml-user-attribute-idp-mapper"
-        ),
-        IdentityProviderMapperRepresentation(
-            id="mapper-2", identity_provider_mapper="saml-user-attribute-idp-mapper"
-        ),
-    ]
+    connection.client.list.return_value = existing
 
     update_identity_provider(
         identity_provider,
-        attribute_map={"email": "E-Mail Address"},
+        attribute_map=attribute_map,
+        attribute_name_map=attribute_name_map,
         connection=connection,
     )
 
-    assert [call.args[0] for call in connection.client.delete.call_args_list] == [
-        "identity-provider/instances/exampleu/mappers/mapper-1",
-        "identity-provider/instances/exampleu/mappers/mapper-2",
-    ]
 
-    endpoint, payload = connection.client.create_returning_id.call_args.args
-    assert endpoint == "identity-provider/instances/exampleu/mappers"
-    assert payload["config"]["attribute.friendly.name"] == "E-Mail Address"
+def test_update_identity_provider_changes_a_mapper_in_place(connection):
+    """
+    A changed mapping updates its mapper and keeps the rest of its config.
+
+    Settings made outside the form (sync mode, attribute name format, the
+    mapper's name) would be lost if the mapper were recreated from defaults.
+    """
+
+    _update_saml_mappers(
+        connection,
+        [
+            _saml_mapper(
+                "mapper-1",
+                "email",
+                **{
+                    "attribute.name": "urn:oid:0.9.2342.19200300.100.1.3",
+                    "attribute.name.format": "ATTRIBUTE_FORMAT_BASIC",
+                    "syncMode": "FORCE",
+                },
+            )
+        ],
+        {},
+        {"email": "mail"},
+    )
+
+    connection.client.save.assert_called_once_with(
+        "identity-provider/instances/exampleu/mappers/mapper-1",
+        {
+            "id": "mapper-1",
+            "name": "exampleu-email-mapper",
+            "identityProviderAlias": "exampleu",
+            "identityProviderMapper": "saml-user-attribute-idp-mapper",
+            "config": {
+                "user.attribute": "email",
+                "attribute.name": "mail",
+                "attribute.name.format": "ATTRIBUTE_FORMAT_BASIC",
+                "syncMode": "FORCE",
+            },
+        },
+    )
+    connection.client.delete.assert_not_called()
+    connection.client.create_returning_id.assert_not_called()
+
+
+def test_update_identity_provider_reconciles_the_mapper_set(connection):
+    """
+    An unchanged mapping is left alone, a removed one is deleted, and a new
+    one is created with the defaults.
+    """
+
+    _update_saml_mappers(
+        connection,
+        [
+            _saml_mapper("unchanged", "email", **{"attribute.friendly.name": "mail"}),
+            _saml_mapper("removed", "lastName", **{"attribute.friendly.name": "sn"}),
+        ],
+        {"email": "mail", "firstName": "givenName"},
+        {},
+    )
+
+    connection.client.save.assert_not_called()
+    connection.client.delete.assert_called_once_with(
+        "identity-provider/instances/exampleu/mappers/removed"
+    )
+    connection.client.create_returning_id.assert_called_once_with(
+        "identity-provider/instances/exampleu/mappers",
+        {
+            "name": "exampleu-firstName-mapper",
+            "identityProviderAlias": "exampleu",
+            "identityProviderMapper": "saml-user-attribute-idp-mapper",
+            "config": {
+                "attribute.friendly.name": "givenName",
+                "user.attribute": "firstName",
+                "syncMode": "INHERIT",
+                "attribute.name.format": "ATTRIBUTE_FORMAT_URI",
+            },
+        },
+    )
+
+
+def test_update_identity_provider_leaves_mappers_it_did_not_report(connection):
+    """
+    Only the mapper a read reported for an attribute is edited.
+
+    The maps hold one source per user attribute, so of two mappers for the
+    same attribute the read reports the later one, and a mapper with no user
+    attribute or no source is not reported at all. Neither is in the maps the
+    caller sent back, so neither can be told apart from an intended removal;
+    they are left as they are.
+    """
+
+    _update_saml_mappers(
+        connection,
+        [
+            _saml_mapper("fallback", "email", **{"attribute.friendly.name": "mail"}),
+            _saml_mapper("reported", "email", **{"attribute.friendly.name": "email"}),
+            IdentityProviderMapperRepresentation(
+                id="incomplete",
+                identity_provider_mapper="saml-user-attribute-idp-mapper",
+                config={"user.attribute": "firstName"},
+            ),
+        ],
+        {"email": "emailAddress"},
+        {},
+    )
+
+    connection.client.save.assert_called_once()
+    assert connection.client.save.call_args.args[0] == (
+        "identity-provider/instances/exampleu/mappers/reported"
+    )
+    connection.client.delete.assert_not_called()
+    connection.client.create_returning_id.assert_not_called()
 
 
 def test_update_identity_provider_keeps_mappers_of_other_types(connection):
@@ -1046,6 +1161,10 @@ def test_update_identity_provider_keeps_mappers_of_other_types(connection):
         IdentityProviderMapperRepresentation(
             id="attribute-mapper",
             identity_provider_mapper="saml-user-attribute-idp-mapper",
+            config={
+                "attribute.friendly.name": "givenName",
+                "user.attribute": "firstName",
+            },
         ),
         IdentityProviderMapperRepresentation(
             id="role-mapper", identity_provider_mapper="oidc-hardcoded-role-idp-mapper"
@@ -1094,7 +1213,9 @@ def test_update_identity_provider_can_clear_the_mappers(connection):
     )
     connection.client.list.return_value = [
         IdentityProviderMapperRepresentation(
-            id="mapper-1", identity_provider_mapper="oidc-user-attribute-idp-mapper"
+            id="mapper-1",
+            identity_provider_mapper="oidc-user-attribute-idp-mapper",
+            config={"claim": "upn", "user.attribute": "email"},
         )
     ]
 
@@ -1315,6 +1436,179 @@ def test_update_organization_that_changes_nothing_is_not_audited(connection):
     )
 
     update_organization(organization, connection=connection, name=organization.name)
+
+    assert _audits(organization) == []
+
+
+def _keycloak_org_for(organization):
+    return OrganizationRepresentation(
+        id=str(organization.sso_organization_id),
+        name=organization.name,
+        alias=organization.org_key,
+    )
+
+
+def _add_contract_run(organization, *, is_source_run=False):
+    run = CourseRunFactory.create(is_source_run=is_source_run)
+    run.b2b_contracts.add(ContractPageFactory.create(organization=organization))
+
+
+@pytest.mark.parametrize("new_prefix", ["NEW_", ""])
+def test_update_organization_changes_the_prefix_before_any_contract_run(
+    connection, staff_user, new_prefix
+):
+    """Nothing has been built from the prefix yet, so it can still be corrected."""
+
+    organization = OrganizationPageFactory.create(org_key_prefix="OLD_")
+    ContractPageFactory.create(organization=organization)
+    connection.organizations.get.return_value = _keycloak_org_for(organization)
+
+    update_organization(
+        organization,
+        connection=connection,
+        actor=staff_user,
+        org_key_prefix=new_prefix,
+    )
+
+    organization.refresh_from_db()
+    assert organization.org_key_prefix == new_prefix
+    (audit,) = _audits(organization)
+    assert audit.data_before == {"org_key_prefix": "OLD_"}
+    assert audit.data_after == {"org_key_prefix": new_prefix}
+
+
+@pytest.mark.parametrize("is_source_run", [False, True])
+def test_update_organization_refuses_a_prefix_change_after_a_contract_run(
+    connection, staff_user, is_source_run
+):
+    """
+    A run's courseware ID already carries the prefix, so it stays.
+
+    A source run attached to a contract counts too, though CourseRun.objects
+    hides it.
+    """
+
+    organization = OrganizationPageFactory.create(org_key_prefix="OLD_")
+    _add_contract_run(organization, is_source_run=is_source_run)
+    connection.organizations.get.return_value = _keycloak_org_for(organization)
+
+    with pytest.raises(OrganizationKeyPrefixInUseError):
+        update_organization(
+            organization,
+            connection=connection,
+            actor=staff_user,
+            name="Renamed",
+            org_key_prefix="NEW_",
+        )
+
+    organization.refresh_from_db()
+    assert organization.org_key_prefix == "OLD_"
+    assert organization.name != "Renamed"
+    assert _audits(organization) == []
+    connection.organizations.update.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("courseware_id", "locked"),
+    [
+        ("course-v1:OLD_EXAMPLEU+CS101+1T1C2026", True),
+        ("course-v1:OTHER_EXAMPLEU+CS101+1T1C2026", False),
+        ("course-v1:OLD_EXAMPLEUX+CS101+1T1C2026", False),
+        ("course-v1:OLDXEXAMPLEU+CS101+1T1C2026", False),
+    ],
+)
+def test_contract_runs_exist_counts_an_unlinked_run_built_from_the_prefix(
+    courseware_id, locked
+):
+    """
+    Removing every run from a contract unlinks them, but their IDs remain.
+
+    Only a run whose ID starts with this prefix and key counts, so another
+    prefix or a longer key sharing the same start does not lock it. The
+    prefix's "_" is matched literally, not as a LIKE wildcard.
+    """
+
+    organization = OrganizationPageFactory.create(
+        org_key="EXAMPLEU", org_key_prefix="OLD_"
+    )
+    ContractPageFactory.create(organization=organization)
+    CourseRunFactory.create(courseware_id=courseware_id)
+
+    assert organization.contract_runs_exist() is locked
+
+
+def test_update_organization_accepts_the_current_prefix_after_a_contract_run(
+    connection,
+):
+    """Sending the prefix unchanged, as an edit form does, is not a change."""
+
+    organization = OrganizationPageFactory.create(org_key_prefix="OLD_")
+    _add_contract_run(organization)
+    connection.organizations.get.return_value = _keycloak_org_for(organization)
+
+    update_organization(
+        organization, connection=connection, name="Renamed", org_key_prefix="OLD_"
+    )
+
+    organization.refresh_from_db()
+    assert organization.name == "Renamed"
+    assert organization.org_key_prefix == "OLD_"
+
+
+def test_set_organization_logo_stores_and_audits_it(staff_user, logo_upload):
+    """Replacing a logo records both file names."""
+
+    organization = OrganizationPageFactory.create()
+    set_organization_logo(organization, logo_upload("first.png"), actor=staff_user)
+    first = OrganizationPage.objects.get(pk=organization.pk).logo.name
+
+    set_organization_logo(organization, logo_upload("second.png"), actor=staff_user)
+
+    organization.refresh_from_db()
+    assert organization.logo.name.startswith("organization_logos/second")
+    assert organization.logo.storage.exists(organization.logo.name)
+    initial, replaced = _audits(organization)
+    assert initial.data_before == {"logo": None}
+    assert initial.data_after == {"logo": first}
+    assert replaced.action == PROVISIONING_ACTION_ORG_UPDATED
+    assert replaced.acting_user == staff_user
+    assert replaced.data_before == {"logo": first}
+    assert replaced.data_after == {"logo": organization.logo.name}
+
+
+def test_set_organization_logo_does_not_need_keycloak(logo_upload):
+    """The logo lives only here, so an org with no Keycloak record can have one."""
+
+    organization = OrganizationPageFactory.create(sso_organization_id=None)
+
+    set_organization_logo(organization, logo_upload())
+
+    organization.refresh_from_db()
+    assert organization.logo.name.startswith("organization_logos/")
+
+
+def test_clearing_an_organization_logo(staff_user, logo_upload):
+    """Clearing stores a blank logo and is audited."""
+
+    organization = OrganizationPageFactory.create()
+    set_organization_logo(organization, logo_upload())
+    before = OrganizationPage.objects.get(pk=organization.pk).logo.name
+
+    set_organization_logo(organization, None, actor=staff_user)
+
+    organization.refresh_from_db()
+    assert not organization.logo
+    assert OrganizationPage.objects.filter(pk=organization.pk, logo="").exists()
+    assert _audits(organization)[-1].data_before == {"logo": before}
+    assert _audits(organization)[-1].data_after == {"logo": None}
+
+
+def test_clearing_a_missing_logo_is_not_audited():
+    """Removing a logo the organization doesn't have is not a change."""
+
+    organization = OrganizationPageFactory.create()
+
+    set_organization_logo(organization, None)
 
     assert _audits(organization) == []
 
@@ -1962,23 +2256,19 @@ def _identity_provider_update(connection, mocker):
     )
 
 
-def _mapper_replacement(connection, mocker):
+def _mapper_update(connection, mocker):
     identity_provider = _identity_provider(OrganizationPageFactory.create())
     connection.identity_providers.get.return_value = IdentityProviderRepresentation(
         alias="exampleu", enabled=True, config=dict(PARSED_METADATA)
     )
     connection.client.list.return_value = [
-        IdentityProviderMapperRepresentation(
-            id="mapper-1",
-            name="exampleu-email-mapper",
-            identity_provider_mapper="saml-user-attribute-idp-mapper",
-            config={"attribute.friendly.name": "E-Mail", "user.attribute": "email"},
-        )
+        _saml_mapper("changed", "email", **{"attribute.friendly.name": "E-Mail"}),
+        _saml_mapper("removed", "lastName", **{"attribute.friendly.name": "sn"}),
     ]
     updated_on = identity_provider.updated_on
 
     def unchanged():
-        # Replacing mappers changes no column of ours, so the save itself is
+        # Updating mappers changes no column of ours, so the save itself is
         # the only local write there is to see.
         identity_provider.refresh_from_db()
         return identity_provider.updated_on == updated_on
@@ -1986,11 +2276,12 @@ def _mapper_replacement(connection, mocker):
     return (
         lambda: update_identity_provider(
             identity_provider,
-            attribute_map={"email": "E-Mail Address"},
+            attribute_map={"email": "E-Mail Address", "firstName": "givenName"},
             connection=connection,
         ),
         [
             connection.identity_providers.update,
+            connection.client.save,
             connection.client.delete,
             connection.client.create_returning_id,
         ],
@@ -2055,7 +2346,7 @@ CHANGES_TO_EXISTING_RESOURCES = pytest.mark.parametrize(
     [
         _organization_update,
         _identity_provider_update,
-        _mapper_replacement,
+        _mapper_update,
         _metadata_refresh,
         _transition,
         _deletion,
@@ -2134,3 +2425,443 @@ def test_transition_checks_and_audits_the_stored_state_not_the_callers(
         action=PROVISIONING_ACTION_IDP_TRANSITIONED
     )
     assert audit.data_before == {"lifecycle_state": IDP_STATE_TESTING}
+
+
+def _pulumi_saml_idp(alias="exampleu", *, enabled=True):
+    """An IdP shaped the way ol-infrastructure's onboard_saml_org declares it."""
+
+    return IdentityProviderRepresentation(
+        alias=alias,
+        display_name="Example University",
+        internal_id=str(FAKE.uuid4()),
+        provider_id=IDP_PROTOCOL_SAML,
+        enabled=enabled,
+        hide_on_login=True,
+        config={
+            "metadataDescriptorUrl": "https://idp.example.edu/metadata",
+            "useMetadataDescriptorUrl": "true",
+            "singleSignOnServiceUrl": "https://idp.example.edu/sso",
+        },
+    )
+
+
+def _pulumi_oidc_idp(alias="exampleu-oidc", issuer="https://login.example.edu/v2.0/"):
+    """An IdP shaped the way ol-infrastructure's onboard_oidc_org declares it."""
+
+    return IdentityProviderRepresentation(
+        alias=alias,
+        provider_id=IDP_PROTOCOL_OIDC,
+        enabled=True,
+        config={
+            "issuer": issuer,
+            "clientId": "mit-learn",
+            "clientSecret": "**********",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("enabled", "lifecycle_state"),
+    [(True, IDP_STATE_ACTIVE), (False, IDP_STATE_DISABLED)],
+)
+def test_adopt_identity_provider_records_a_saml_idp(
+    staff_user, enabled, lifecycle_state
+):
+    """A SAML IdP is recorded from Keycloak's descriptor URL."""
+
+    organization = OrganizationPageFactory.create()
+    keycloak_idp = _pulumi_saml_idp(enabled=enabled)
+
+    identity_provider = adopt_identity_provider(
+        organization, keycloak_idp, actor=staff_user
+    )
+
+    assert identity_provider.organization == organization
+    assert identity_provider.alias == "exampleu"
+    assert identity_provider.protocol == IDP_PROTOCOL_SAML
+    assert identity_provider.lifecycle_state == lifecycle_state
+    assert identity_provider.display_name == "Example University"
+    assert identity_provider.internal_id == keycloak_idp.internal_id
+    assert identity_provider.metadata_source == "https://idp.example.edu/metadata"
+    assert identity_provider.metadata_artifact is None
+    assert identity_provider.metadata_fetched_at is None
+    assert identity_provider.pulumi_managed is True
+    (audit,) = _audits(organization)
+    assert audit.action == PROVISIONING_ACTION_IDP_ADOPTED
+    assert audit.acting_user == staff_user
+    assert audit.identity_provider_alias == "exampleu"
+    assert audit.data_after == {
+        "protocol": IDP_PROTOCOL_SAML,
+        "display_name": "Example University",
+        "lifecycle_state": lifecycle_state,
+        "metadata_source": "https://idp.example.edu/metadata",
+        "pulumi_managed": True,
+    }
+
+
+def test_adopt_identity_provider_records_a_supplied_xml_source():
+    """A SAML IdP configured from inline XML is recorded from a supplied copy."""
+
+    organization = OrganizationPageFactory.create()
+    keycloak_idp = IdentityProviderRepresentation(
+        alias="xml-saml", provider_id=IDP_PROTOCOL_SAML, enabled=True, config={}
+    )
+
+    identity_provider = adopt_identity_provider(
+        organization, keycloak_idp, metadata_source="<EntityDescriptor/>"
+    )
+
+    assert identity_provider.metadata_source == "<EntityDescriptor/>"
+    assert _audits(organization)[0].data_after["metadata_source"] == "(inline XML)"
+
+
+def test_adopt_identity_provider_prefers_a_supplied_url():
+    """A supplied source replaces a derived OIDC discovery URL that's wrong."""
+
+    organization = OrganizationPageFactory.create()
+
+    identity_provider = adopt_identity_provider(
+        organization,
+        _pulumi_oidc_idp(),
+        metadata_source="https://login.example.edu/openid-configuration/",
+    )
+
+    assert (
+        identity_provider.metadata_source
+        == "https://login.example.edu/openid-configuration/"
+    )
+
+
+def test_adopt_identity_provider_derives_the_oidc_discovery_url():
+    """An OIDC IdP's source is the discovery document under its issuer."""
+
+    organization = OrganizationPageFactory.create()
+
+    identity_provider = adopt_identity_provider(organization, _pulumi_oidc_idp())
+
+    assert identity_provider.protocol == IDP_PROTOCOL_OIDC
+    assert (
+        identity_provider.metadata_source
+        == "https://login.example.edu/v2.0/.well-known/openid-configuration"
+    )
+    assert "clientSecret" not in str(_audits(organization)[0].data_after)
+
+
+@pytest.mark.parametrize(
+    "keycloak_idp",
+    [
+        IdentityProviderRepresentation(
+            alias="xml-saml", provider_id=IDP_PROTOCOL_SAML, config={}
+        ),
+        IdentityProviderRepresentation(
+            alias="no-issuer", provider_id=IDP_PROTOCOL_OIDC, config={}
+        ),
+        IdentityProviderRepresentation(
+            alias="github", provider_id="github", config={"issuer": "https://x"}
+        ),
+    ],
+    ids=["saml-from-xml", "oidc-without-issuer", "other-provider"],
+)
+def test_adopt_identity_provider_refuses_one_with_no_source(keycloak_idp):
+    """With nothing to refresh from, the IdP isn't recorded."""
+
+    organization = OrganizationPageFactory.create()
+
+    with pytest.raises(IdentityProviderNotAdoptableError, match=keycloak_idp.alias):
+        adopt_identity_provider(organization, keycloak_idp)
+
+    assert not OrganizationIdentityProvider.objects.exists()
+    assert _audits(organization) == []
+
+
+def test_adopt_identity_provider_refuses_a_recorded_alias():
+    """An alias that is already recorded is not recorded twice."""
+
+    organization = OrganizationPageFactory.create()
+    _identity_provider(organization)
+
+    with pytest.raises(AliasCollisionError):
+        adopt_identity_provider(organization, _pulumi_saml_idp())
+
+
+def test_organization_identity_providers_reads_the_org_link(connection):
+    """The links come from the organization's identity-providers association."""
+
+    organization = OrganizationPageFactory.create()
+    linked = [_pulumi_saml_idp()]
+    connection.client.list.return_value = linked
+
+    assert organization_identity_providers(connection, organization) == linked
+    connection.client.list.assert_called_once_with(
+        f"organizations/{organization.sso_organization_id}/identity-providers",
+        IdentityProviderRepresentation,
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda idp, connection: update_identity_provider(
+            idp, display_name="Renamed", connection=connection
+        ),
+        lambda idp, connection: refresh_identity_provider_metadata(
+            idp, connection=connection
+        ),
+        lambda idp, connection: transition_identity_provider(
+            idp, IDP_STATE_DISABLED, connection=connection
+        ),
+        lambda idp, connection: delete_identity_provider(idp, connection=connection),
+    ],
+    ids=["update", "refresh", "transition", "delete"],
+)
+def test_a_pulumi_managed_idp_cannot_be_changed(
+    connection, mocked_import_config, change
+):
+    """Every IdP write refuses a Pulumi-owned IdP before touching Keycloak."""
+
+    organization = OrganizationPageFactory.create()
+    identity_provider = _identity_provider(organization, state=IDP_STATE_ACTIVE)
+    identity_provider.pulumi_managed = True
+    identity_provider.save()
+
+    with pytest.raises(IdentityProviderPulumiManagedError, match="exampleu"):
+        change(identity_provider, connection)
+
+    assert connection.method_calls == []
+    mocked_import_config.assert_not_called()
+    identity_provider.refresh_from_db()
+    assert identity_provider.lifecycle_state == IDP_STATE_ACTIVE
+    assert _audits(organization) == []
+
+
+def test_release_pulumi_identity_provider(connection, staff_user):
+    """A released IdP is audited and can then be changed through the API."""
+
+    organization = OrganizationPageFactory.create()
+    identity_provider = _identity_provider(organization, state=IDP_STATE_ACTIVE)
+    identity_provider.pulumi_managed = True
+    identity_provider.save()
+    connection.identity_providers.get.return_value = IdentityProviderRepresentation(
+        alias="exampleu", enabled=True, hide_on_login=True
+    )
+
+    release_pulumi_identity_provider(identity_provider, actor=staff_user)
+    transition_identity_provider(
+        identity_provider, IDP_STATE_DISABLED, connection=connection
+    )
+
+    released, transitioned = _audits(organization)
+    assert released.action == PROVISIONING_ACTION_IDP_UPDATED
+    assert released.acting_user == staff_user
+    assert released.data_before == {"pulumi_managed": True}
+    assert released.data_after == {"pulumi_managed": False}
+    assert transitioned.action == PROVISIONING_ACTION_IDP_TRANSITIONED
+
+
+def test_releasing_an_unmanaged_idp_is_not_audited():
+    """Releasing an IdP the API already owns is a no-op."""
+
+    organization = OrganizationPageFactory.create()
+
+    release_pulumi_identity_provider(_identity_provider(organization))
+
+    assert _audits(organization) == []
+
+
+@pytest.fixture
+def adopt_command(mocker, connection):
+    """Run adopt_keycloak_identity_providers against the mocked connection."""
+
+    mocker.patch(
+        "b2b.management.commands.adopt_keycloak_identity_providers.KeycloakConnection",
+        return_value=connection,
+    )
+    return lambda *args: call_command("adopt_keycloak_identity_providers", *args)
+
+
+def test_adopt_command_dry_run_writes_nothing(adopt_command, connection, capsys):
+    """--dry-run lists what it would record and leaves the table alone."""
+
+    OrganizationPageFactory.create(org_key="EXAMPLEU")
+    connection.client.list.return_value = [_pulumi_saml_idp()]
+
+    adopt_command("--dry-run")
+
+    assert "Would record: exampleu (saml) for EXAMPLEU" in capsys.readouterr().out
+    assert not OrganizationIdentityProvider.objects.exists()
+
+
+def test_adopt_command_dry_run_reports_what_the_real_run_would_skip(
+    adopt_command, connection, capsys
+):
+    """An IdP with no source is reported as a skip, not as one it would record."""
+
+    OrganizationPageFactory.create(org_key="EXAMPLEU")
+    connection.client.list.return_value = [
+        IdentityProviderRepresentation(
+            alias="xml-saml", provider_id=IDP_PROTOCOL_SAML, config={}
+        )
+    ]
+
+    adopt_command("--dry-run")
+
+    output = capsys.readouterr()
+    assert "Would skip xml-saml (saml) for EXAMPLEU" in output.err
+    assert "Would record" not in output.out
+
+
+def test_adopt_command_warns_about_a_source_alias_that_matched_nothing(
+    adopt_command, connection, capsys
+):
+    """A mistyped --source alias is reported rather than ignored."""
+
+    OrganizationPageFactory.create(org_key="EXAMPLEU")
+    connection.client.list.return_value = [_pulumi_saml_idp()]
+
+    adopt_command("--source", "EXAMPLEU=https://idp.example.edu/other")
+
+    assert "--source given for IdPs no organization here links to" in (
+        capsys.readouterr().err
+    )
+    assert (
+        OrganizationIdentityProvider.objects.get(alias="exampleu").metadata_source
+        == "https://idp.example.edu/metadata"
+    )
+
+
+def test_adopt_command_skips_an_idp_with_no_source_without_failing(
+    adopt_command, connection, capsys
+):
+    """An IdP it can't record is reported; the run still succeeds."""
+
+    OrganizationPageFactory.create(org_key="EXAMPLEU")
+    connection.client.list.return_value = [
+        _pulumi_saml_idp(),
+        IdentityProviderRepresentation(
+            alias="xml-saml", provider_id=IDP_PROTOCOL_SAML, config={}
+        ),
+    ]
+
+    adopt_command()
+
+    assert list(
+        OrganizationIdentityProvider.objects.values_list("alias", flat=True)
+    ) == ["exampleu"]
+    output = capsys.readouterr()
+    assert "Recorded: exampleu (saml) for EXAMPLEU as active" in output.out
+    assert "Skipped xml-saml" in output.err
+
+
+def test_adopt_command_records_a_source_file(adopt_command, connection, tmp_path):
+    """--source ALIAS=PATH records the saved metadata XML."""
+
+    OrganizationPageFactory.create(org_key="EXAMPLEU")
+    connection.client.list.return_value = [
+        IdentityProviderRepresentation(
+            alias="xml-saml", provider_id=IDP_PROTOCOL_SAML, enabled=True, config={}
+        )
+    ]
+    saved = tmp_path / "xml_saml_metadata.xml"
+    saved.write_text("<EntityDescriptor/>")
+
+    adopt_command("--source", f"xml-saml={saved}")
+
+    assert (
+        OrganizationIdentityProvider.objects.get(alias="xml-saml").metadata_source
+        == "<EntityDescriptor/>"
+    )
+
+
+def test_adopt_command_refuses_an_unreadable_source_file(
+    adopt_command, connection, tmp_path
+):
+    """A mistyped --source path is a CommandError naming it, before any read."""
+
+    missing = tmp_path / "missing.xml"
+
+    with pytest.raises(CommandError, match=f"xml-saml: could not read {missing}"):
+        adopt_command("--source", f"xml-saml={missing}")
+
+    connection.client.list.assert_not_called()
+
+
+@pytest.mark.parametrize("org_keys", [[], ["AAA"]])
+def test_adopt_command_skips_an_idp_linked_to_two_organizations(
+    adopt_command, connection, capsys, org_keys
+):
+    """A shared IdP gets no record, even when the run is limited to one org."""
+
+    OrganizationPageFactory.create(org_key="AAA")
+    OrganizationPageFactory.create(org_key="BBB")
+    connection.client.list.return_value = [_pulumi_saml_idp("shared")]
+
+    adopt_command(*org_keys)
+
+    assert not OrganizationIdentityProvider.objects.exists()
+    assert "Skipped shared: Keycloak links it to AAA, BBB" in capsys.readouterr().err
+
+
+def test_adopt_command_continues_past_an_organization_keycloak_rejects(
+    adopt_command, connection
+):
+    """One organization's Keycloak error doesn't stop the others being recorded."""
+
+    broken = OrganizationPageFactory.create(org_key="AAA")
+    OrganizationPageFactory.create(org_key="BBB")
+
+    def linked(endpoint, _representation):
+        if str(broken.sso_organization_id) in endpoint:
+            msg = "404 Client Error"
+            raise requests.HTTPError(msg)
+        return [_pulumi_saml_idp("bbb")]
+
+    connection.client.list.side_effect = linked
+
+    with pytest.raises(CommandError, match="AAA"):
+        adopt_command()
+
+    assert OrganizationIdentityProvider.objects.filter(alias="bbb").exists()
+    # AAA's IdPs weren't read, so the unlinked report would wrongly list them.
+    connection.identity_providers.list_all.assert_not_called()
+
+
+def test_adopt_command_reports_realm_idps_no_organization_links(
+    adopt_command, connection, capsys
+):
+    """Realm IdPs that no organization here links to are listed, not recorded."""
+
+    OrganizationPageFactory.create(org_key="EXAMPLEU")
+    connection.client.list.return_value = [_pulumi_saml_idp()]
+    connection.identity_providers.list_all.return_value = [
+        _pulumi_saml_idp(),
+        _pulumi_saml_idp("touchstone-idp"),
+    ]
+
+    adopt_command()
+
+    assert (
+        "Not linked to an organization here (not recorded): touchstone-idp"
+        in capsys.readouterr().out
+    )
+    assert not OrganizationIdentityProvider.objects.filter(
+        alias="touchstone-idp"
+    ).exists()
+
+
+def test_release_command(capsys):
+    """The command releases each named IdP and refuses unknown aliases."""
+
+    identity_provider = _identity_provider(OrganizationPageFactory.create())
+    identity_provider.pulumi_managed = True
+    identity_provider.save()
+
+    with pytest.raises(CommandError, match="nope"):
+        call_command("release_pulumi_identity_providers", "exampleu", "nope")
+    identity_provider.refresh_from_db()
+    assert identity_provider.pulumi_managed is True
+
+    call_command("release_pulumi_identity_providers", "exampleu")
+
+    identity_provider.refresh_from_db()
+    assert identity_provider.pulumi_managed is False
+    assert "Released: exampleu" in capsys.readouterr().out

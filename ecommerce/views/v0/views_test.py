@@ -4,6 +4,7 @@ import operator as op
 import random
 from datetime import datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlparse
 from zoneinfo import ZoneInfo
 
@@ -76,10 +77,9 @@ from ecommerce.models import (
 )
 from ecommerce.serializers import (
     BasketItemSerializer,
-    BasketWithProductSerializer,
     DiscountSerializer,
-    ProductSerializer,
 )
+from ecommerce.serializers.v0 import BasketWithProductSerializer, ProductSerializer
 from flexiblepricing.constants import FlexiblePriceStatus
 from flexiblepricing.factories import (
     FlexiblePriceFactory,
@@ -92,11 +92,14 @@ from main.constants import (
     USER_MSG_TYPE_COURSE_NON_UPGRADABLE,
     USER_MSG_TYPE_DISCOUNT_INVALID,
     USER_MSG_TYPE_ENROLL_BLOCKED,
+    USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
     USER_MSG_TYPE_ENROLL_DUPLICATED,
+    USER_MSG_TYPE_PAYMENT_ERROR,
+    USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
     USER_MSG_TYPE_PROFILE_INCOMPLETE,
 )
 from main.settings import TIME_ZONE
-from main.test_utils import assert_drf_json_equal
+from main.test_utils import assert_drf_json_equal, assert_matches_openapi_response
 from openedx.constants import EDX_ENROLLMENT_VERIFIED_MODE
 
 pytestmark = pytest.mark.django_db
@@ -188,6 +191,22 @@ def test_get_products_inactive(user_drf_client, products):
     assert_drf_json_equal(
         resp.json(), {"detail": "No Product matches the given query."}
     )
+
+
+def test_get_product_for_deleted_courseware(user_drf_client):
+    """
+    A product whose courseware was deleted sends a null `purchasable_object`,
+    which the spec allows.
+    """
+    product = ProductFactory.create()
+    product.purchasable_object.delete()
+
+    resp = user_drf_client.get(
+        reverse("v0:products_api-detail", kwargs={"pk": product.id})
+    )
+
+    assert resp.json()["purchasable_object"] is None
+    assert_matches_openapi_response(resp, "/api/v0/products/{id}/", "get")
 
 
 def test_product_user_flexible_price(user_drf_client, user, products):
@@ -358,12 +377,50 @@ def test_user_pricing_404s_for_a_product_the_queryset_excludes(user_client):
     assert resp.status_code == 404
 
 
-def test_get_basket(user_drf_client, user):
-    """Test the view that returns a state of Basket"""
+@pytest.mark.parametrize(
+    ("purchasable_object_factory", "expected_type"),
+    [
+        (CourseRunFactory, "courserun"),
+        (ProgramFactory, "program"),
+    ],
+)
+def test_get_basket(user_drf_client, user, purchasable_object_factory, expected_type):
+    """
+    The basket's state, where each item's product says what kind of courseware
+    it sells.
+    """
     basket = BasketFactory.create(user=user)
-    BasketItemFactory.create(basket=basket)
+    BasketItemFactory.create(
+        basket=basket,
+        product__purchasable_object=purchasable_object_factory.create(),
+    )
     resp = user_drf_client.get(reverse("v0:baskets_api-detail", args=[basket.id]))
     assert_drf_json_equal(resp.json(), BasketWithProductSerializer(basket).data)
+    item = resp.json()["basket_items"][0]
+    assert item["basket"] == basket.id
+    assert item["product"]["purchasable_object"]["type"] == expected_type
+    assert_matches_openapi_response(resp, "/api/v0/baskets/{id}/", "get")
+
+
+def test_get_basket_course_without_cms_page(user_drf_client, user):
+    """A course with no CMS page sends `page` as null, which the spec allows."""
+    basket = BasketFactory.create(user=user)
+    BasketItemFactory.create(
+        basket=basket, product__purchasable_object__course__page=None
+    )
+    resp = user_drf_client.get(reverse("v0:baskets_api-detail", args=[basket.id]))
+    purchasable_object = resp.json()["basket_items"][0]["product"]["purchasable_object"]
+    assert purchasable_object["course"]["page"] is None
+    assert_matches_openapi_response(resp, "/api/v0/baskets/{id}/", "get")
+
+
+def test_get_basket_totals_are_decimal_strings(user_drf_client, user):
+    """The basket's totals are sent as its products' prices are: decimal strings."""
+    basket = BasketFactory.create(user=user)
+    item = BasketItemFactory.create(basket=basket)
+    resp = user_drf_client.get(reverse("v0:baskets_api-detail", args=[basket.id]))
+    assert resp.json()["total_price"] == str(item.product.price)
+    assert resp.json()["discounted_price"] == str(item.product.price)
 
 
 def test_get_basket_items(user_drf_client, user):
@@ -443,8 +500,11 @@ def test_add_basket_item(user_drf_client, user):
 @pytest.mark.parametrize("add_discount", [True, False])
 @pytest.mark.parametrize("bad_product", [True, False])
 @override_settings(ENABLE_MULTIPLE_CART_ITEMS=True)
-@pytest.mark.zeal_allow("ecommerce.Product", "get()")
+# A multi-item basket pays per item: the update_or_create write, and a
+# purchasable_object read in both the flexible pricing lookup and the
+# response serializer, each of which reloads the products from basket_items.
 @pytest.mark.zeal_allow("ecommerce.BasketItem", "get()")
+@pytest.mark.zeal_allow("ecommerce.Product", "purchasable_object")
 def test_create_basket_with_products(
     user, user_client, existing_basket, add_discount, bad_product
 ):
@@ -453,14 +513,22 @@ def test_create_basket_with_products(
     products = ProductFactory.create_batch(size=2)
 
     basket = BasketFactory(user=user) if existing_basket else None
+    if bad_product and basket:
+        BasketItemFactory(basket=basket, product=products[0], quantity=2)
+    original_items = list(
+        BasketItem.objects.filter(basket__user=user).values_list(
+            "id", "product_id", "quantity"
+        )
+    )
 
     url = reverse("v0:baskets_api-create_with_products")
     payload = {
         "product_ids": [
-            {"product_id": -3 if bad_product else product.id, "quantity": 1}
-            for product in products
+            {"product_id": product.id, "quantity": 1} for product in products
         ],
     }
+    if bad_product:
+        payload["product_ids"][1]["product_id"] = -3
 
     if add_discount:
         discount = DiscountFactory(discount_type="fixed-price", amount=100)
@@ -474,6 +542,14 @@ def test_create_basket_with_products(
 
     if bad_product:
         assert response.status_code == 404
+        assert (
+            list(
+                BasketItem.objects.filter(basket__user=user).values_list(
+                    "id", "product_id", "quantity"
+                )
+            )
+            == original_items
+        )
         return
 
     assert response.status_code == 200
@@ -1542,7 +1618,77 @@ def test_start_checkout_with_discounts(user, user_drf_client, products, discount
     assert order.state == OrderStatus.PENDING
 
 
-@pytest.mark.zeal_allow("ecommerce.Basket", "get()")
+@pytest.mark.parametrize("payment_in_progress", [True, False])
+def test_start_checkout_refused_by_earlier_checkout(
+    mocker, user, user_drf_client, payment_in_progress
+):
+    """
+    Checkout refused because of an earlier Stripe checkout returns a 400 with
+    the error, and the order being paid for when that's the reason.
+    """
+
+    paid_order = OrderFactory.create(purchaser=user, state=OrderStatus.PENDING)
+    mocker.patch(
+        "ecommerce.views.v0.generate_checkout_payload",
+        return_value=(
+            {
+                "payment_in_progress": True,
+                "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+                "order": paid_order,
+                "order_id": paid_order.id,
+            }
+            if payment_in_progress
+            else {"checkout_unavailable": True, "error": USER_MSG_TYPE_PAYMENT_ERROR}
+        ),
+    )
+
+    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+
+    assert resp.status_code == 400
+    if payment_in_progress:
+        assert resp.json()["error"] == USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING
+        assert resp.json()["order_id"] == paid_order.id
+    else:
+        assert resp.json()["error"] == USER_MSG_TYPE_PAYMENT_ERROR
+        assert resp.json()["order_id"] == 0
+
+
+@pytest.mark.skip_nplusone_check
+def test_start_checkout_compliance_declined(
+    mocked_export_compliance, user, user_drf_client, products
+):
+    """
+    An export compliance decline comes back with its own error and the CS_700
+    support code, not as a country block (mitodl/hq#14499).
+    """
+    mocked_export_compliance.return_value = SimpleNamespace(
+        accepted=False, decision="DECLINED", reason_code=700, request_id="x"
+    )
+    create_basket(user, products)
+
+    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+
+    assert resp.status_code == 400
+    assert resp.json()["error"] == USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED
+    assert resp.json()["reason_code"] == "CS_700"
+    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "get")
+    assert not Order.objects.filter(purchaser=user).exists()
+
+
+def test_start_checkout_no_basket_matches_spec(mocker, user_drf_client):
+    """Checkout's "No basket" 400 is one of the 400 bodies the spec documents."""
+    mocker.patch(
+        "ecommerce.views.v0.generate_checkout_payload",
+        side_effect=Basket.DoesNotExist,
+    )
+
+    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+
+    assert resp.status_code == 400
+    assert resp.json() == "No basket"
+    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "get")
+
+
 def test_start_checkout_with_no_lines(user, user_drf_client):
     """Test that checking out with an empty cart generates an error."""
 
@@ -1739,7 +1885,6 @@ def test_start_checkout_with_bad_discount(user, user_drf_client):
     assert resp.status_code == 400
 
 
-@pytest.mark.zeal_allow("ecommerce.Product", "purchasable_object")
 def test_order_history_list(user, user_drf_client):
     """Test that we can get a user's order history."""
     with reversion.create_revision():
@@ -1800,23 +1945,20 @@ def test_order_history_retrieve(user, user_drf_client):
     assert returned_order["lines"][0]["id"] == order_1_line.id
 
 
-# Each extra order on the page costs this many queries, all of them rooted in
-# `LineSerializer.product`: `Line.product` rebuilds an unsaved Product from a
-# reversion Version, so its generic `purchasable_object` — and the course, course
-# page, feature image, instructors, flexible-pricing form and current price under
-# it — resolve per line. A prefetch on the view's Order queryset cannot reach
-# them; serializing `line.purchased_object`, which is already prefetched, instead
-# of `product.purchasable_object` could.
-QUERIES_PER_ADDITIONAL_ORDER = 10
+# What an extra order on the page costs. No per-row read queries: `Line.product`
+# rebuilds an unsaved Product from a reversion Version, out of reach of any
+# prefetch, but hands it the line's prefetched `purchased_object`, and the row's
+# serializer reads the run and its course, both of which that prefetch loads.
+QUERIES_PER_ADDITIONAL_ORDER = 0
 
 # What one request costs before any order is serialized.
 FIXED_QUERIES_PER_PAGE = 6
 
 
-def _create_order_with_line(user):
-    """Create one fulfilled order carrying a single course-run line."""
+def _create_order_with_line(user, product_factory=ProductFactory):
+    """Create one fulfilled order carrying a single line of the given product kind."""
     with reversion.create_revision():
-        product = ProductFactory.create()
+        product = product_factory.create()
     order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
     LineFactory.create(
         order=order,
@@ -1832,9 +1974,9 @@ def _order_history_query_count(user_drf_client):
     return len(queries.captured_queries)
 
 
-@pytest.mark.zeal_allow("ecommerce.Product", "purchasable_object")
-def test_order_history_query_count_grows_only_by_the_known_page_walk(
-    user, user_drf_client
+@pytest.mark.parametrize("product_factory", [ProductFactory, ProgramProductFactory])
+def test_order_history_query_count_does_not_grow_with_orders(
+    user, user_drf_client, product_factory
 ):
     """
     Pin what a page of order history costs in queries, and what a row adds.
@@ -1843,22 +1985,56 @@ def test_order_history_query_count_grows_only_by_the_known_page_walk(
     regression, which an absolute count alone cannot distinguish from a rise in
     fixed cost, and the totals catch a regression that runs once per request,
     which the difference alone cancels out. Any drop here is welcome and means
-    lowering a constant.
+    lowering a constant. Course-run and program lines serialize through
+    different branches, so each kind is pinned.
     """
     for _ in range(2):
-        _create_order_with_line(user)
+        _create_order_with_line(user, product_factory)
     # The ContentType and Site caches are process-wide, so the first request in
     # a process pays their misses. Warm them ahead of both measurements.
     _order_history_query_count(user_drf_client)
     two_orders = _order_history_query_count(user_drf_client)
 
     for _ in range(4):
-        _create_order_with_line(user)
+        _create_order_with_line(user, product_factory)
     six_orders = _order_history_query_count(user_drf_client)
 
     assert six_orders - two_orders == 4 * QUERIES_PER_ADDITIONAL_ORDER
     assert two_orders == FIXED_QUERIES_PER_PAGE + 2 * QUERIES_PER_ADDITIONAL_ORDER
     assert six_orders == FIXED_QUERIES_PER_PAGE + 6 * QUERIES_PER_ADDITIONAL_ORDER
+
+
+def test_order_history_serves_a_source_run_line_from_the_prefetch(
+    user, user_drf_client
+):
+    """
+    A line on a run flagged as a source run costs no more than any other.
+
+    `CourseRun.objects` hides source runs, so a prefetch built on it would
+    leave such a line's `purchased_object` empty and send the row back to
+    per-line queries.
+    """
+    run = CourseRunFactory.create(is_source_run=True)
+    with reversion.create_revision():
+        product = ProductFactory.create(purchasable_object=run)
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    LineFactory.create(
+        order=order, product_version=Version.objects.get_for_object(product).last()
+    )
+    _order_history_query_count(user_drf_client)
+
+    with CaptureQueriesContext(connection) as queries:
+        resp = user_drf_client.get(reverse("v0:orderhistory_api-list"))
+
+    assert resp.status_code == 200
+    purchasable_object = resp.json()["results"][0]["lines"][0]["product"][
+        "purchasable_object"
+    ]
+    assert purchasable_object["id"] == run.id
+    assert (
+        len(queries.captured_queries)
+        == FIXED_QUERIES_PER_PAGE + QUERIES_PER_ADDITIONAL_ORDER
+    )
 
 
 def test_order_history_titles_follow_the_snapshotted_product(user, user_drf_client):
@@ -1876,12 +2052,33 @@ def test_order_history_titles_follow_the_snapshotted_product(user, user_drf_clie
     LineFactory.create(
         order=order,
         product_version=Version.objects.get_for_object(product).last(),
+        purchased_object=CourseRunFactory.create(),
     )
 
     resp = user_drf_client.get(reverse("v0:orderhistory_api-list"))
 
     assert resp.status_code == 200
     assert resp.json()["results"][0]["titles"] == [f"No Title - {product.id}"]
+
+
+def test_order_history_line_for_deleted_courseware(user, user_drf_client):
+    """
+    A line whose courseware was deleted sends a null `purchasable_object`, which
+    the spec allows.
+    """
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    LineFactory.create(
+        order=order, product_version=Version.objects.get_for_object(product).last()
+    )
+    product.purchasable_object.delete()
+
+    resp = user_drf_client.get(reverse("v0:orderhistory_api-list"))
+
+    line = resp.json()["results"][0]["lines"][0]
+    assert line["product"]["purchasable_object"] is None
+    assert_matches_openapi_response(resp, "/api/v0/orders/history/", "get")
 
 
 @pytest.mark.skip_nplusone_check
@@ -2149,13 +2346,16 @@ def test_refund_request_no_consent(user, user_drf_client):
 def test_refund_request_b2b_order(user, user_drf_client):
     """B2B contract orders are excluded from self-service refund requests."""
     contract = ContractPageFactory.create()
-    courserun = CourseRunFactory.create(b2b_contract=contract)
+    courserun = CourseRunFactory.create(b2b_contracts=[contract])
     with reversion.create_revision():
         product = ProductFactory.create(purchasable_object=courserun)
     product_version = Version.objects.get_for_object(product).last()
     order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
     LineFactory.create(
-        order=order, purchased_object=courserun, product_version=product_version
+        order=order,
+        purchased_object=courserun,
+        product_version=product_version,
+        b2b_contract=contract,
     )
 
     resp = user_drf_client.post(

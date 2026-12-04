@@ -112,8 +112,8 @@ def org_setup():
 
     # Course run and products creation
 
-    contract_1_run_1 = CourseRunFactory.create(b2b_contract=contract_1)
-    contract_1_run_2 = CourseRunFactory.create(b2b_contract=contract_1)
+    contract_1_run_1 = CourseRunFactory.create(b2b_contracts=[contract_1])
+    contract_1_run_2 = CourseRunFactory.create(b2b_contracts=[contract_1])
 
     with reversion.create_revision():
         contract_1_run_1_product = ProductFactory.create(
@@ -123,8 +123,8 @@ def org_setup():
             purchasable_object=contract_1_run_2
         )
 
-    contract_2_run_1 = CourseRunFactory.create(b2b_contract=contract_2)
-    contract_2_run_2 = CourseRunFactory.create(b2b_contract=contract_2)
+    contract_2_run_1 = CourseRunFactory.create(b2b_contracts=[contract_2])
+    contract_2_run_2 = CourseRunFactory.create(b2b_contracts=[contract_2])
 
     with reversion.create_revision():
         contract_2_run_1_product = ProductFactory.create(
@@ -134,8 +134,8 @@ def org_setup():
             purchasable_object=contract_2_run_2
         )
 
-    contract_3_run_1 = CourseRunFactory.create(b2b_contract=contract_3)
-    contract_3_run_2 = CourseRunFactory.create(b2b_contract=contract_3)
+    contract_3_run_1 = CourseRunFactory.create(b2b_contracts=[contract_3])
+    contract_3_run_2 = CourseRunFactory.create(b2b_contracts=[contract_3])
 
     with reversion.create_revision():
         contract_3_run_1_product = ProductFactory.create(
@@ -316,24 +316,29 @@ def test_org_contract_run_enrollments(org_setup, manager_drf_client):
             CourseRunEnrollment.objects.create(
                 user=users_to_enroll[0],
                 run=runs[0],
+                b2b_contract=contract,
             ),
             CourseRunEnrollment.objects.create(
                 user=users_to_enroll[1],
                 run=runs[0],
+                b2b_contract=contract,
             ),
         ],
         [
             CourseRunEnrollment.objects.create(
                 user=users_to_enroll[0],
                 run=runs[1],
+                b2b_contract=contract,
             ),
             CourseRunEnrollment.objects.create(
                 user=users_to_enroll[1],
                 run=runs[1],
+                b2b_contract=contract,
             ),
             CourseRunEnrollment.objects.create(
                 user=users_to_enroll[2],
                 run=runs[1],
+                b2b_contract=contract,
             ),
         ],
     ]
@@ -537,7 +542,7 @@ def test_org_contract_detail_no_max_learners(org_setup, manager_drf_client):
         max_learners=None,
         organization=contract_1.organization,
     )
-    run = CourseRunFactory.create(b2b_contract=contract)
+    run = CourseRunFactory.create(b2b_contracts=[contract])
     with reversion.create_revision():
         ProductFactory.create(purchasable_object=run)
 
@@ -1480,7 +1485,7 @@ def test_bulk_assign_provisions_codes_for_uncapped_contract(
         max_learners=None,
         organization=contract_1.organization,
     )
-    course_run = CourseRunFactory.create(b2b_contract=uncapped_contract)
+    course_run = CourseRunFactory.create(b2b_contracts=[uncapped_contract])
     with reversion.create_revision():
         ProductFactory.create(purchasable_object=course_run)
 
@@ -2573,6 +2578,26 @@ def test_b2b_codes_assign_waits_for_a_concurrent_assignment(org_setup, mock_emai
 
     assignment = DiscountContractAttachmentRedemption.objects.get(discount=last_free)
     assert assignment.assigned_email == "first@example.com"
+
+
+def test_b2b_codes_assign_without_a_name(org_setup):
+    """--email without --name assigns the code with a blank name."""
+    _, _, (contract_1, *_), *_ = org_setup
+
+    call_command(
+        "b2b_codes",
+        "assign",
+        "--contract",
+        str(contract_1.id),
+        "--email",
+        "nameless@example.com",
+        "--commit",
+    )
+
+    assignment = DiscountContractAttachmentRedemption.objects.get(
+        contract=contract_1, assigned_email="nameless@example.com"
+    )
+    assert assignment.assigned_name == ""
 
 
 @pytest.mark.django_db(transaction=True)

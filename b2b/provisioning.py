@@ -40,9 +40,12 @@ from b2b.constants import (
     IDP_ALLOWED_TRANSITIONS,
     IDP_PROTOCOL_OIDC,
     IDP_PROTOCOL_SAML,
+    IDP_STATE_ACTIVE,
+    IDP_STATE_DISABLED,
     IDP_STATE_DRAFT,
     IDP_STATE_KEYCLOAK_FLAGS,
     ONBOARDING_STATE_ORG_CREATED,
+    PROVISIONING_ACTION_IDP_ADOPTED,
     PROVISIONING_ACTION_IDP_CREATED,
     PROVISIONING_ACTION_IDP_DELETED,
     PROVISIONING_ACTION_IDP_METADATA_REFRESHED,
@@ -54,7 +57,10 @@ from b2b.constants import (
 )
 from b2b.exceptions import (
     AliasCollisionError,
+    IdentityProviderNotAdoptableError,
+    IdentityProviderPulumiManagedError,
     InvalidLifecycleTransitionError,
+    OrganizationKeyPrefixInUseError,
     OrganizationNameCollisionError,
     OrganizationNotProvisionedError,
     OrphanedKeycloakOrganizationError,
@@ -66,7 +72,10 @@ from b2b.keycloak_admin_api import (
     get_keycloak_model,
     import_identity_provider_config,
 )
-from b2b.keycloak_admin_dataclasses import IdentityProviderMapperRepresentation
+from b2b.keycloak_admin_dataclasses import (
+    IdentityProviderMapperRepresentation,
+    IdentityProviderRepresentation,
+)
 from b2b.models import (
     OrganizationIdentityProvider,
     OrganizationIndexPage,
@@ -126,6 +135,36 @@ def _locked(instance):
     """
 
     return type(instance).objects.select_for_update().get(pk=instance.pk)
+
+
+def _refuse_pulumi_managed(identity_provider):
+    """
+    Refuse to change an IdP that Pulumi still declares.
+
+    Raises:
+    - IdentityProviderPulumiManagedError: the IdP is pulumi_managed
+    """
+
+    if identity_provider.pulumi_managed:
+        msg = (
+            f"The identity provider '{identity_provider.alias}' is still "
+            "managed by Pulumi in ol-infrastructure. Change it there until "
+            "it has been moved out of Pulumi and released."
+        )
+        raise IdentityProviderPulumiManagedError(msg)
+
+
+def _locked_unmanaged(identity_provider):
+    """
+    Lock an IdP row, refusing one that Pulumi still declares.
+
+    Must be called inside transaction.atomic(). Checked under the lock so a
+    release or adoption racing the change can't slip past it.
+    """
+
+    identity_provider = _locked(identity_provider)
+    _refuse_pulumi_managed(identity_provider)
+    return identity_provider
 
 
 def _onboarding_snapshot(onboarding):
@@ -645,6 +684,7 @@ def update_organization(  # noqa: PLR0913
     description=None,
     redirect_url=None,
     domains=None,
+    org_key_prefix=None,
     connection=None,
     actor=None,
 ):
@@ -653,7 +693,11 @@ def update_organization(  # noqa: PLR0913
 
     org_key is deliberately not updatable: it is in every B2B courseware ID via
     create_contract_run_key, which is also why reconcile_single_keycloak_org
-    refuses to change it on adoption.
+    refuses to change it on adoption, and it is the Keycloak organization's
+    alias, which Keycloak does not let change.
+
+    org_key_prefix is in every courseware ID too, but only in MITx Online, so
+    it can change until the organization has a contract run.
 
     Keycloak's organization PUT replaces rather than merges, so this reads the
     current representation and writes it back with the changes applied.
@@ -664,12 +708,14 @@ def update_organization(  # noqa: PLR0913
     - description (str): new description, if changing
     - redirect_url (str): new post-login redirect, if changing
     - domains (list[str]): the complete new domain list, if changing
+    - org_key_prefix (str): new courseware ID prefix, if changing; "" for none
     - connection (KeycloakConnection): an existing connection, if any
     - actor (User): who asked for this, for the audit trail
     Returns:
     - OrganizationPage: the updated organization
     Raises:
     - OrganizationNotProvisionedError: the organization has no Keycloak record
+    - OrganizationKeyPrefixInUseError: org_key_prefix changes after a contract run
     """
 
     connection = connection or KeycloakConnection()
@@ -686,18 +732,29 @@ def update_organization(  # noqa: PLR0913
             "description": organization.description,
             "redirect_url": keycloak_org.redirect_url,
             "domains": [domain.name for domain in keycloak_org.domains or []],
+            "org_key_prefix": organization.org_key_prefix,
         }
         requested = {
             "name": name,
             "description": description,
             "redirect_url": redirect_url,
             "domains": list(domains) if domains is not None else None,
+            "org_key_prefix": org_key_prefix,
         }
         changed = {
             field: value
             for field, value in requested.items()
             if value is not None and value != current[field]
         }
+
+        if "org_key_prefix" in changed:
+            if organization.contract_runs_exist():
+                msg = (
+                    f"The courseware ID prefix of '{organization.org_key}' can't "
+                    "change: course runs have been added to its contracts."
+                )
+                raise OrganizationKeyPrefixInUseError(msg)
+            organization.org_key_prefix = org_key_prefix
 
         if name is not None:
             payload["name"] = name
@@ -723,6 +780,43 @@ def update_organization(  # noqa: PLR0913
             )
 
         connection.organizations.update(organization.sso_organization_id, payload)
+
+    return organization
+
+
+def set_organization_logo(organization, logo, *, actor=None):
+    """
+    Replace or clear an organization's logo.
+
+    The logo exists only in MITx Online, so unlike update_organization this
+    needs no Keycloak record. The replaced file stays in storage: Wagtail
+    revisions saved before this change still name it.
+
+    Args:
+    - organization (OrganizationPage): the organization
+    - logo (UploadedFile | None): the new logo, or None to clear it
+    - actor (User): who asked for this, for the audit trail
+    Returns:
+    - OrganizationPage: the updated organization
+    """
+
+    with transaction.atomic():
+        organization = _locked(organization)
+        before = organization.logo.name or None
+
+        if logo is None and before is None:
+            return organization
+
+        organization.logo = logo
+        organization.save()
+
+        _audit(
+            organization,
+            PROVISIONING_ACTION_ORG_UPDATED,
+            actor=actor,
+            data_before={"logo": before},
+            data_after={"logo": organization.logo.name or None},
+        )
 
     return organization
 
@@ -794,11 +888,19 @@ def parse_identity_provider_metadata(
     )
 
 
+def _attribute_mapper_source_key(protocol, *, friendly):
+    """Return the mapper config key that holds the source attribute or claim."""
+
+    if protocol == IDP_PROTOCOL_OIDC:
+        return "claim"
+    return "attribute.friendly.name" if friendly else "attribute.name"
+
+
 def _attribute_mapper_payload(protocol, alias, user_attribute, source, *, friendly):
     """Build one attribute-importer mapper representation."""
 
+    source_key = _attribute_mapper_source_key(protocol, friendly=friendly)
     if protocol == IDP_PROTOCOL_SAML:
-        source_key = "attribute.friendly.name" if friendly else "attribute.name"
         config = {
             source_key: source,
             "user.attribute": user_attribute,
@@ -807,7 +909,7 @@ def _attribute_mapper_payload(protocol, alias, user_attribute, source, *, friend
         }
     else:
         config = {
-            "claim": source,
+            source_key: source,
             "user.attribute": user_attribute,
             "syncMode": "INHERIT",
         }
@@ -846,7 +948,7 @@ def _attribute_importer_mappers(connection, alias):
     """
     Return the IdP's attribute-importer mappers.
 
-    Only the attribute importers are ever replaced. A mapper of another type - a
+    Only the attribute importers are ever edited. A mapper of another type - a
     username template, a hardcoded role - was added out of band and has nothing
     to do with the maps being supplied, so an attribute edit does not destroy
     it.
@@ -863,35 +965,149 @@ def _attribute_importer_mappers(connection, alias):
     ]
 
 
-def _replace_attribute_mappers(  # noqa: PLR0913
+def _read_attribute_mapper(protocol, mapper):
+    """
+    Return (user_attribute, friendly, source) for an attribute-importer mapper.
+
+    `friendly` says which map the mapping belongs in: attribute_map (a SAML
+    FriendlyName, or any OIDC claim) or attribute_name_map (a SAML Name). A
+    SAML mapper carrying both a FriendlyName and a Name is read by its
+    FriendlyName. Nothing here or in ol-infrastructure creates one.
+
+    A mapper with no user attribute or no source imports nothing, so it is
+    None. One edited into that state in the Keycloak console must not stop
+    the rest from being read.
+    """
+
+    config = mapper.config or {}
+    if protocol == IDP_PROTOCOL_OIDC:
+        friendly, source = True, config.get("claim")
+    elif config.get("attribute.friendly.name"):
+        friendly, source = True, config["attribute.friendly.name"]
+    else:
+        friendly, source = False, config.get("attribute.name")
+    user_attribute = config.get("user.attribute")
+    if not (user_attribute and source):
+        return None
+    return user_attribute, friendly, source
+
+
+def _reported_attribute_mappers(protocol, existing):
+    """
+    Map (user_attribute, friendly) to the mapper a read reports for it, and
+    its source.
+
+    The maps hold one source per user attribute, so when two mappers import
+    the same one, the later is reported.
+    """
+
+    reported = {}
+    for mapper in existing:
+        mapping = _read_attribute_mapper(protocol, mapper)
+        if mapping is not None:
+            user_attribute, friendly, source = mapping
+            reported[(user_attribute, friendly)] = (mapper, source)
+    return reported
+
+
+def get_identity_provider_attribute_maps(identity_provider, *, connection=None):
+    """
+    Return the IdP's attribute mappers as the two maps an update takes.
+
+    The maps are the whole mapper set on an update, so a caller editing one
+    mapping has to start from what Keycloak holds now. Keycloak is the only
+    place the mappers are stored. See _read_attribute_mapper for how a mapper
+    is read.
+
+    Args:
+    - identity_provider (OrganizationIdentityProvider): the IdP to read
+    - connection (KeycloakConnection): the Keycloak connection to use
+    Returns:
+    - tuple of (attribute_map, attribute_name_map)
+    """
+
+    connection = connection or KeycloakConnection()
+    maps = {True: {}, False: {}}
+
+    for (user_attribute, friendly), (_, source) in _reported_attribute_mappers(
+        identity_provider.protocol,
+        _attribute_importer_mappers(connection, identity_provider.alias),
+    ).items():
+        maps[friendly][user_attribute] = source
+
+    return maps[True], maps[False]
+
+
+def _update_attribute_mappers(  # noqa: PLR0913
     connection, alias, protocol, existing, attribute_map, attribute_name_map
 ):
     """
-    Replace the IdP's attribute-importer mappers with the supplied set.
+    Bring the IdP's attribute-importer mappers in line with the supplied maps.
 
     The two maps together are the whole mapper set, the way `domains` is the
-    whole domain list on an organization update: what is on the IdP now goes,
-    and what is supplied takes its place. A merge would have to guess which
-    mapper an operator meant to change - Keycloak keys them by a generated id,
-    and the only name we give them is `{alias}-{attribute}-mapper`.
+    whole domain list on an organization update, and each entry is matched to
+    the mapper get_identity_provider_attribute_maps reported for it:
+    - an unchanged mapping leaves its mapper alone
+    - a changed source is written to the existing mapper, keeping the rest of
+      its config (sync mode, SAML name format) and its name, which may have
+      been set outside this API, e.g. by ol-infrastructure
+    - a mapping no longer in the maps deletes its mapper
+    - a new mapping gets a mapper with _attribute_mapper_payload's defaults
+
+    A mapper the read did not report is left alone, because the maps cannot
+    say anything about it: the earlier of two mappers importing the same user
+    attribute, and a mapper with no user attribute or no source. Deleting
+    them would lose a mapping nobody chose to remove.
+
+    Deletes and updates run before creates, so moving a SAML attribute
+    between the two maps frees the `{alias}-{attribute}-mapper` name before
+    the new mapper takes it.
 
     Args:
     - connection (KeycloakConnection): the Keycloak connection to use
     - alias (str): the IdP alias
     - protocol (str): "saml" or "oidc"
-    - existing (list): the mappers to remove, from _attribute_importer_mappers
+    - existing (list): the IdP's mappers, from _attribute_importer_mappers
     - attribute_map (dict): user attribute -> SAML friendly name / OIDC claim
     - attribute_name_map (dict): user attribute -> SAML attribute name
     """
 
-    for mapper in existing:
-        connection.client.delete(
-            f"identity-provider/instances/{alias}/mappers/{mapper.id}"
-        )
+    endpoint = f"identity-provider/instances/{alias}/mappers"
+    wanted = {
+        **{
+            (user_attribute, True): source
+            for user_attribute, source in (attribute_map or {}).items()
+        },
+        **{
+            (user_attribute, False): source
+            for user_attribute, source in (attribute_name_map or {}).items()
+        },
+    }
+    reported = _reported_attribute_mappers(protocol, existing)
 
-    _create_attribute_mappers(
-        connection, alias, protocol, attribute_map, attribute_name_map
-    )
+    for (user_attribute, friendly), (mapper, source) in reported.items():
+        if (user_attribute, friendly) not in wanted:
+            connection.client.delete(f"{endpoint}/{mapper.id}")
+            continue
+        wanted_source = wanted[(user_attribute, friendly)]
+        if wanted_source != source:
+            source_key = _attribute_mapper_source_key(protocol, friendly=friendly)
+            updated = mapper.model_copy(
+                update={"config": {**mapper.config, source_key: wanted_source}}
+            )
+            connection.client.save(
+                f"{endpoint}/{mapper.id}",
+                updated.model_dump(by_alias=True, exclude_none=True),
+            )
+
+    for (user_attribute, friendly), source in wanted.items():
+        if (user_attribute, friendly) not in reported:
+            connection.client.create_returning_id(
+                endpoint,
+                _attribute_mapper_payload(
+                    protocol, alias, user_attribute, source, friendly=friendly
+                ),
+            )
 
 
 def create_identity_provider(  # noqa: PLR0913
@@ -1031,6 +1247,198 @@ def create_identity_provider(  # noqa: PLR0913
     except Exception:
         connection.identity_providers.delete(alias)
         raise
+
+    return identity_provider
+
+
+def _adopted_metadata_source(keycloak_idp):
+    """
+    Return the metadata URL to record for an IdP created outside this API.
+
+    ol-infrastructure configures a SAML IdP from its metadata URL as
+    metadataDescriptorUrl, and keeps only the issuer from an OIDC IdP's
+    discovery document. The discovery document is at a fixed path under the
+    issuer (OpenID Connect Discovery 1.0, section 4).
+
+    Args:
+    - keycloak_idp (IdentityProviderRepresentation): the IdP as Keycloak has it
+    Returns:
+    - str: the URL, or None when Keycloak holds nothing to refresh from
+    """
+
+    config = keycloak_idp.config or {}
+
+    if keycloak_idp.provider_id == IDP_PROTOCOL_SAML:
+        return config.get("metadataDescriptorUrl") or None
+
+    issuer = config.get("issuer")
+    if keycloak_idp.provider_id == IDP_PROTOCOL_OIDC and issuer:
+        return f"{issuer.rstrip('/')}/.well-known/openid-configuration"
+
+    return None
+
+
+def adoption_metadata_source(keycloak_idp, metadata_source=None):
+    """
+    Return the metadata source adopt_identity_provider would record.
+
+    Separate so a dry run can tell which IdPs a real run would skip.
+
+    Args:
+    - keycloak_idp (IdentityProviderRepresentation): the IdP as Keycloak has it
+    - metadata_source (str): a source supplied by the caller, if any
+    Returns:
+    - str: the supplied source, or one derived from Keycloak's config
+    Raises:
+    - IdentityProviderNotAdoptableError: it isn't SAML or OIDC, or no source
+      was supplied and Keycloak holds no metadata URL or issuer for it
+    """
+
+    if keycloak_idp.provider_id not in (IDP_PROTOCOL_SAML, IDP_PROTOCOL_OIDC):
+        msg = (
+            f"The identity provider '{keycloak_idp.alias}' is a "
+            f"{keycloak_idp.provider_id} provider, not SAML or OIDC."
+        )
+        raise IdentityProviderNotAdoptableError(msg)
+
+    metadata_source = metadata_source or _adopted_metadata_source(keycloak_idp)
+    if metadata_source is None:
+        msg = (
+            f"The identity provider '{keycloak_idp.alias}' "
+            f"({keycloak_idp.provider_id}) has no metadata URL or issuer in "
+            "Keycloak to record as its metadata source. Pass one with --source."
+        )
+        raise IdentityProviderNotAdoptableError(msg)
+
+    return metadata_source
+
+
+def organization_identity_providers(connection, organization):
+    """
+    Return the IdPs Keycloak links to an organization.
+
+    Read from organizations/{id}/identity-providers, the association
+    create_identity_provider writes, so this doesn't depend on which link
+    field Keycloak's IdP representation carries (organizationId is
+    deprecated in favor of organizationLinks in Keycloak 26.8).
+
+    Args:
+    - connection (KeycloakConnection): the Keycloak connection to use
+    - organization (OrganizationPage): an organization linked to Keycloak
+    Returns:
+    - list[IdentityProviderRepresentation]: the linked IdPs
+    """
+
+    return connection.client.list(
+        f"organizations/{organization.sso_organization_id}/{ORG_IDP_ASSOCIATION}",
+        IdentityProviderRepresentation,
+    )
+
+
+def adopt_identity_provider(
+    organization, keycloak_idp, *, metadata_source=None, actor=None
+):
+    """
+    Record an IdP that ol-infrastructure created, without changing Keycloak.
+
+    The record is pulumi_managed, so the dashboard lists it and the
+    provisioning API refuses to change it until release_pulumi_identity_provider
+    runs. That happens once the IdP is out of Pulumi state.
+
+    The lifecycle state comes from Keycloak's `enabled`. Testing and active
+    set the same Keycloak flags (IDP_STATE_KEYCLOAK_FLAGS), so an enabled IdP
+    is recorded as active: Pulumi only declares IdPs partners sign in through.
+    No metadata is fetched, so metadata_artifact stays empty. The attribute
+    mappers aren't stored here at all; they are read from Keycloak whenever
+    they're needed.
+
+    Args:
+    - organization (OrganizationPage): the organization Keycloak links it to
+    - keycloak_idp (IdentityProviderRepresentation): the IdP as Keycloak has it
+    - metadata_source (str): the metadata URL or XML to record, for an IdP
+      whose source Keycloak doesn't hold or holds wrongly; derived from
+      Keycloak's config when omitted
+    - actor (User): who ran the adoption, for the audit trail
+    Returns:
+    - OrganizationIdentityProvider: the new record
+    Raises:
+    - IdentityProviderNotAdoptableError: it isn't SAML or OIDC, or no source
+      was supplied and Keycloak holds no metadata URL or issuer for it
+    - AliasCollisionError: the alias is already recorded here
+    """
+
+    metadata_source = adoption_metadata_source(keycloak_idp, metadata_source)
+    lifecycle_state = IDP_STATE_ACTIVE if keycloak_idp.enabled else IDP_STATE_DISABLED
+
+    with transaction.atomic():
+        if OrganizationIdentityProvider.objects.filter(
+            alias=keycloak_idp.alias
+        ).exists():
+            msg = f"An identity provider with alias '{keycloak_idp.alias}' already exists."
+            raise AliasCollisionError(msg)
+
+        identity_provider = OrganizationIdentityProvider.objects.create(
+            organization=organization,
+            alias=keycloak_idp.alias,
+            protocol=keycloak_idp.provider_id,
+            lifecycle_state=lifecycle_state,
+            display_name=keycloak_idp.display_name or "",
+            internal_id=keycloak_idp.internal_id or "",
+            metadata_source=metadata_source,
+            pulumi_managed=True,
+        )
+        _audit(
+            organization,
+            PROVISIONING_ACTION_IDP_ADOPTED,
+            actor=actor,
+            identity_provider_alias=keycloak_idp.alias,
+            data_after={
+                "protocol": keycloak_idp.provider_id,
+                "display_name": identity_provider.display_name,
+                "lifecycle_state": lifecycle_state,
+                # An inline XML source is recorded, but not copied into the
+                # audit row.
+                "metadata_source": (
+                    metadata_source
+                    if not metadata_source.lstrip().startswith("<")
+                    else "(inline XML)"
+                ),
+                "pulumi_managed": True,
+            },
+        )
+
+    return identity_provider
+
+
+def release_pulumi_identity_provider(identity_provider, *, actor=None):
+    """
+    Let the provisioning API change an IdP that Pulumi no longer declares.
+
+    Run once the IdP is out of Pulumi state (removed from olapps.py and
+    deployed with retain_on_delete), so a later change isn't reverted.
+
+    Args:
+    - identity_provider (OrganizationIdentityProvider): the IdP to release
+    - actor (User): who released it, for the audit trail
+    Returns:
+    - OrganizationIdentityProvider: the updated record
+    """
+
+    with transaction.atomic():
+        identity_provider = _locked(identity_provider)
+        if not identity_provider.pulumi_managed:
+            return identity_provider
+
+        identity_provider.pulumi_managed = False
+        identity_provider.save()
+        _audit(
+            identity_provider.organization,
+            PROVISIONING_ACTION_IDP_UPDATED,
+            actor=actor,
+            identity_provider_alias=identity_provider.alias,
+            data_before={"pulumi_managed": True},
+            data_after={"pulumi_managed": False},
+        )
 
     return identity_provider
 
@@ -1191,12 +1599,11 @@ def update_identity_provider(  # noqa: PLR0913
     value when it sees the sentinel (IdentityProviderResource.updateIdpFromRep,
     Keycloak main). The alias cannot change here and Keycloak rejects it too.
 
-    The IdP write and the mapper replacement are two Keycloak writes, made after
+    The IdP write and the mapper writes are separate Keycloak writes, made after
     our save, so a failure between them rolls our row back and leaves Keycloak
-    with the new IdP config - on a SAML IdP, possibly with fewer mappers than it
-    started with. Every step is idempotent for the same request body, so the
-    recovery is to send the same PATCH again; unlike a create, there is nothing
-    half-made to delete.
+    with the new IdP config and only some of the mapper changes. Every step is
+    idempotent for the same request body, so the recovery is to send the same
+    PATCH again; unlike a create, there is nothing half-made to delete.
 
     Args:
     - identity_provider (OrganizationIdentityProvider): the IdP to update
@@ -1212,6 +1619,8 @@ def update_identity_provider(  # noqa: PLR0913
     - OrganizationIdentityProvider: the updated record
     """
 
+    # Before the metadata parse, which asks Keycloak to fetch the new source.
+    _refuse_pulumi_managed(identity_provider)
     connection = connection or KeycloakConnection()
 
     metadata_source = metadata_url or metadata_xml
@@ -1225,10 +1634,10 @@ def update_identity_provider(  # noqa: PLR0913
             connection=connection,
         )
 
-    replace_mappers = attribute_map is not None or attribute_name_map is not None
+    update_mappers = attribute_map is not None or attribute_name_map is not None
 
     with transaction.atomic():
-        identity_provider = _locked(identity_provider)
+        identity_provider = _locked_unmanaged(identity_provider)
 
         keycloak_idp = connection.identity_providers.get(identity_provider.alias)
         payload = keycloak_idp.model_dump(by_alias=True, exclude_none=True)
@@ -1255,12 +1664,13 @@ def update_identity_provider(  # noqa: PLR0913
             rotated_secret=client_secret is not None,
         )
 
-        if replace_mappers:
+        if update_mappers:
             existing_mappers = _attribute_importer_mappers(
                 connection, identity_provider.alias
             )
-            # Gone from Keycloak once the replacement runs, so the audit record
-            # is the only place the set an operator replaced can still be read.
+            # Changed or deleted in Keycloak once the update runs, so the audit
+            # record is the only place the set an operator edited can still be
+            # read.
             data_before["attribute_mappers"] = [
                 {"name": mapper.name, "config": mapper.config}
                 for mapper in existing_mappers
@@ -1293,8 +1703,8 @@ def update_identity_provider(  # noqa: PLR0913
             )
 
         connection.identity_providers.update(identity_provider.alias, payload)
-        if replace_mappers:
-            _replace_attribute_mappers(
+        if update_mappers:
+            _update_attribute_mappers(
                 connection,
                 identity_provider.alias,
                 identity_provider.protocol,
@@ -1329,7 +1739,7 @@ def refresh_identity_provider_metadata(
     with transaction.atomic():
         # Locked before the fetch, so an update that changes the source while
         # this is fetching cannot be overwritten with the old source's metadata.
-        identity_provider = _locked(identity_provider)
+        identity_provider = _locked_unmanaged(identity_provider)
         source = identity_provider.metadata_source
         metadata_url = source if not source.lstrip().startswith("<") else None
 
@@ -1400,7 +1810,7 @@ def transition_identity_provider(
     connection = connection or KeycloakConnection()
 
     with transaction.atomic():
-        identity_provider = _locked(identity_provider)
+        identity_provider = _locked_unmanaged(identity_provider)
         current = identity_provider.lifecycle_state
 
         if state not in IDP_ALLOWED_TRANSITIONS[current]:
@@ -1449,7 +1859,7 @@ def delete_identity_provider(identity_provider, *, connection=None, actor=None):
     connection = connection or KeycloakConnection()
 
     with transaction.atomic():
-        identity_provider = _locked(identity_provider)
+        identity_provider = _locked_unmanaged(identity_provider)
         _require_provisioned(identity_provider.organization)
         _audit(
             identity_provider.organization,

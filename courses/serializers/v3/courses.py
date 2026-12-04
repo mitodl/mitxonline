@@ -31,6 +31,7 @@ class CourseSerializer(BaseCourseSerializer):
         fields = [
             *BaseCourseSerializer.Meta.fields,
             "include_in_learn_catalog",
+            "has_live_product_page",
         ]
 
 
@@ -131,7 +132,7 @@ class CourseRunEnrollmentSerializer(BaseCourseRunEnrollmentSerializer):
         run_id = validated_data["run_id"]
         run = models.CourseRun.objects.filter(id=run_id).first()
 
-        if run is None or run.b2b_contract_id is not None:
+        if run is None or run.b2b_only:
             raise ValidationError({"run_id": f"Invalid course run id: {run_id}"})
 
         successful_enrollments, _ = create_run_enrollments(

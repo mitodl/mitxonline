@@ -7,7 +7,10 @@ from django.db import transaction
 from django.db.models.signals import m2m_changed, post_save, pre_save
 from django.dispatch import receiver
 
-from courses.api import generate_multiple_programs_certificate
+from courses.api import (
+    generate_multiple_programs_certificate,
+    revoke_program_certificates_if_requirements_unmet,
+)
 from courses.models import (
     Course,
     CourseRun,
@@ -53,6 +56,23 @@ def handle_create_course_run_certificate(
                 lambda: generate_multiple_programs_certificate(user, programs)
             )
 
+    if instance.is_revoked:
+        user = instance.user
+        # No live filter: an issued certificate stays reachable if its program
+        # goes offline, so it must still be revocable.
+        programs = list(
+            Program.objects.filter(
+                all_requirements__course=instance.course_run.course
+            ).distinct()
+        )
+        if programs:
+            transaction.on_commit(
+                lambda: revoke_program_certificates_if_requirements_unmet(
+                    user, programs
+                ),
+                robust=True,
+            )
+
     transaction.on_commit(
         lambda: hubspot_tasks.sync_course_run_certificate_with_hubspot.delay(
             instance.id
@@ -73,9 +93,26 @@ def handle_create_program_certificate(
 ):
     """When a ProgramCertificate model is created."""
     _ = created
+    # robust=True so a broker failure on the HubSpot enqueue can't interrupt a
+    # revocation cascade.
     transaction.on_commit(
-        lambda: hubspot_tasks.sync_program_certificate_with_hubspot.delay(instance.id)
+        lambda: hubspot_tasks.sync_program_certificate_with_hubspot.delay(instance.id),
+        robust=True,
     )
+    if instance.is_revoked:
+        user = instance.user
+        programs = list(
+            Program.objects.filter(
+                all_requirements__required_program=instance.program
+            ).distinct()
+        )
+        if programs:
+            transaction.on_commit(
+                lambda: revoke_program_certificates_if_requirements_unmet(
+                    user, programs
+                ),
+                robust=True,
+            )
 
 
 @receiver(post_save, sender=Course, dispatch_uid="course_post_save_fastly_purge")
@@ -139,7 +176,8 @@ def validate_course_run_b2b_contracts(
 
     ``run.b2b_contracts.add(...)`` and ``contract.course_runs.add(...)`` bypass
     ``CourseRun.save()``/``clean()``, so this is where the rules that used to be
-    database UniqueConstraints on ``b2b_contract`` get enforced for M2M writes.
+    database UniqueConstraints on the old ``b2b_contract`` FK get enforced for
+    M2M writes.
     See ``CourseRun.validate_b2b_contract_group_uniqueness``.
     """
     if action != "pre_add":

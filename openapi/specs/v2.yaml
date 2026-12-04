@@ -922,6 +922,7 @@ components:
           readOnly: true
         length:
           type: string
+          nullable: true
           description: Get cleaned length text.
           readOnly: true
         effort:
@@ -934,10 +935,12 @@ components:
           format: uri
           readOnly: true
         current_price:
-          type: integer
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,5}(?:\.\d{0,2})?$
+          readOnly: true
           nullable: true
           description: Get the current price of the course product.
-          readOnly: true
         instructors:
           type: array
           items: {}
@@ -969,7 +972,7 @@ components:
           maxLength: 255
         description:
           type: string
-          description: The description shown on the home page and product page.
+          description: The description shown on the product page.
         length:
           type: string
           description: A short description indicating how long it takes to complete
@@ -1022,13 +1025,16 @@ components:
           nullable: true
           description: A short description indicating prerequisites of this course/program.
         faq_url:
-          type: string
-          format: uri
           nullable: true
           description: External link to a separate FAQ page (opens in a new tab on
             the legacy site). For on-page FAQs shown on MIT Learn, use the FAQs section
             below instead.
-          maxLength: 200
+          oneOf:
+          - type: string
+            format: uri
+            maxLength: 200
+          - type: string
+            maxLength: 0
         hubspot_form_id:
           type: string
           description: HubSpot form ID for this page's 'Stay Updated' sign-up form.
@@ -1045,12 +1051,15 @@ components:
         feature_image:
           $ref: '#/components/schemas/FeatureImage'
         video_url:
-          type: string
-          format: uri
           nullable: true
           description: URL to the video to be displayed for this course/program. It
             can be an HLS or Youtube video URL.
-          maxLength: 200
+          oneOf:
+          - type: string
+            format: uri
+            maxLength: 200
+          - type: string
+            maxLength: 0
         faculty_section_title:
           type: string
           nullable: true
@@ -1447,11 +1456,13 @@ components:
         b2b_contract:
           type: integer
           nullable: true
+          readOnly: true
         b2b_only:
           type: boolean
           description: Indicates if the course run is B2B only
       required:
       - approved_flexible_price_exists
+      - b2b_contract
       - course_id
       - course_number
       - courseware_id
@@ -2217,7 +2228,7 @@ components:
           readOnly: true
         description:
           type: string
-          description: The description shown on the home page and product page.
+          description: The description shown on the product page.
           readOnly: true
         live:
           type: boolean
@@ -2239,6 +2250,7 @@ components:
           maxLength: 100
         price:
           type: string
+          nullable: true
           description: Get the price text from the program page.
           readOnly: true
         list_price:
@@ -2246,6 +2258,7 @@ components:
           format: decimal
           pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
           readOnly: true
+          nullable: true
       required:
       - description
       - feature_image_src
@@ -2270,7 +2283,7 @@ components:
           maxLength: 255
         description:
           type: string
-          description: The description shown on the home page and product page.
+          description: The description shown on the product page.
           readOnly: true
         length:
           type: string
@@ -2324,13 +2337,16 @@ components:
           nullable: true
           description: A short description indicating prerequisites of this course/program.
         faq_url:
-          type: string
-          format: uri
           nullable: true
           description: External link to a separate FAQ page (opens in a new tab on
             the legacy site). For on-page FAQs shown on MIT Learn, use the FAQs section
             below instead.
-          maxLength: 200
+          oneOf:
+          - type: string
+            format: uri
+            maxLength: 200
+          - type: string
+            maxLength: 0
         hubspot_form_id:
           type: string
           description: HubSpot form ID for this page's 'Stay Updated' sign-up form.
@@ -2347,12 +2363,15 @@ components:
         feature_image:
           $ref: '#/components/schemas/FeatureImage'
         video_url:
-          type: string
-          format: uri
           nullable: true
           description: URL to the video to be displayed for this course/program. It
             can be an HLS or Youtube video URL.
-          maxLength: 200
+          oneOf:
+          - type: string
+            format: uri
+            maxLength: 200
+          - type: string
+            maxLength: 0
         faculty_section_title:
           type: string
           nullable: true
@@ -2794,7 +2813,6 @@ components:
         certificate_page_revision:
           type: integer
           readOnly: true
-          nullable: true
       required:
       - certificate_page
       - certificate_page_revision
@@ -3000,6 +3018,7 @@ components:
         b2b_contract:
           type: integer
           nullable: true
+          readOnly: true
         b2b_only:
           type: boolean
           description: Indicates if the course run is B2B only
@@ -3009,6 +3028,7 @@ components:
           readOnly: true
       required:
       - approved_flexible_price_exists
+      - b2b_contract
       - course
       - course_id
       - course_number
@@ -3167,9 +3187,6 @@ components:
           oneOf:
           - $ref: '#/components/schemas/VariantLengthEnum'
           - $ref: '#/components/schemas/BlankEnum'
-        b2b_contract:
-          type: integer
-          nullable: true
         b2b_only:
           type: boolean
           description: Indicates if the course run is B2B only
@@ -3432,7 +3449,6 @@ components:
         certificate_page_revision:
           type: integer
           readOnly: true
-          nullable: true
       required:
       - certificate_page
       - certificate_page_revision

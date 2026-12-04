@@ -7,7 +7,6 @@ from urllib.parse import urljoin
 
 from django.conf import settings
 from django.db.models import Exists, OuterRef, Q
-from mitol.common.utils.datetime import now_in_utc
 from requests.exceptions import HTTPError
 
 from courses.constants import (
@@ -175,31 +174,13 @@ def get_unenrollable_courses(queryset):
     courseruns_qs = CourseRun.objects.unenrollable()
     # Deliberately does not prefetch "courseruns" here. Callers (notably
     # CourseViewSet) build a richer Prefetch for that relation, and re-declaring
-    # it would silently replace theirs, dropping select_related("b2b_contract")
+    # it would silently replace theirs, dropping the prefetched b2b_contracts
     # and the prefetched_enrollment_modes / prefetched_products caches.
     # Course.get_filtered_runs applies the is_enrollable predicate in Python, so
     # narrowing the prefetch was redundant anyway.
     return queryset.filter(
         courseruns__id__in=courseruns_qs.values_list("id", flat=True)
     ).distinct()
-
-
-def get_archived_courseruns(queryset):
-    """
-    Returns course runs that are archived. This is defined as:
-    - The course runs are open for enrollment
-    - The course run end date has passed
-    - The course run enrollment end date is in the future or None.
-
-    Args:
-        queryset: Queryset of CourseRun objects
-    """
-    now = now_in_utc()
-    return queryset.filter(
-        CourseRunQuerySet.get_enrollable_filter(now)
-        & Q(end_date__lt=now)
-        & (Q(enrollment_end__isnull=True) | Q(enrollment_end__gt=now))
-    )
 
 
 def get_dated_courseruns(queryset):
@@ -335,12 +316,7 @@ def is_contract_order(order):
     Returns:
         bool: True if the order contains contract products, False otherwise
     """
-    for line in order.lines.all():
-        if hasattr(line.product, "purchasable_object"):
-            course_run = line.product.purchasable_object
-            if isinstance(course_run, CourseRun) and course_run.b2b_contract_id:
-                return True
-    return False
+    return any(line.b2b_contract_id for line in order.lines.all())
 
 
 def get_approved_flexible_price_exists(instance, context):

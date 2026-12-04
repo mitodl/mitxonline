@@ -22,8 +22,7 @@ import type {
   ProgramRequirement,
   LearnerRecordGrade,
   LearnerRecordCourse,
-  LearnerRecordProgram,
-  LearnerRecordShare
+  LearnerRecordProgram
 } from "../flow/courseTypes"
 import { CoursePage } from "../flow/cmsTypes"
 
@@ -252,14 +251,6 @@ export const makeCourseRunEnrollment = (): CourseRunEnrollment => ({
   enrollment_mode:         genEnrollmentMode()
 })
 
-export const makeCourseRunEnrollmentWithProduct = (): CourseRunEnrollment => ({
-  // $FlowFixMe
-  id:                      genEnrollmentId.next().value,
-  run:                     makeCourseRunDetailWithProduct(),
-  edx_emails_subscription: true,
-  enrollment_mode:         genEnrollmentMode()
-})
-
 export const makeProgram = (): Program => ({
   id:          genProgramId.next().value,
   title:       casual.text,
@@ -284,57 +275,6 @@ export const makeProgramWithReqTree = (): Program => {
 
   program.req_tree = [
     makeDEDPSampleRequirementsTree(program, program.courses, false, true, true)
-  ]
-
-  return program
-}
-
-export const makeProgramWithOnlyRequirements = (): Program => {
-  const program = makeProgram()
-
-  // for the reqtree stuff to work, the program needs 6 more courses
-  for (let i = 0; i < 6; i++) {
-    program.courses.push(makeCourseDetailWithRuns())
-  }
-
-  program.req_tree = [
-    makeDEDPSampleRequirementsTree(program, program.courses, false, false, true)
-  ]
-
-  return program
-}
-
-export const makeProgramWithOnlyElectives = (): Program => {
-  const program = makeProgram()
-
-  // for the reqtree stuff to work, the program needs 6 more courses
-  for (let i = 0; i < 6; i++) {
-    program.courses.push(makeCourseDetailWithRuns())
-  }
-
-  program.req_tree = [
-    makeDEDPSampleRequirementsTree(program, program.courses, false, true, false)
-  ]
-
-  return program
-}
-
-export const makeProgramWithNoElectivesOrRequirements = (): Program => {
-  const program = makeProgram()
-
-  // for the reqtree stuff to work, the program needs 6 more courses
-  for (let i = 0; i < 6; i++) {
-    program.courses.push(makeCourseDetailWithRuns())
-  }
-
-  program.req_tree = [
-    makeDEDPSampleRequirementsTree(
-      program,
-      program.courses,
-      false,
-      false,
-      false
-    )
   ]
 
   return program
@@ -385,18 +325,6 @@ export const makeLearnerRecordProgram = (): LearnerRecordProgram => ({
 export const makePartnerSchool = (): PartnerSchool => ({
   id:   genPartnerSchoolId.next().value,
   name: casual.company_name
-})
-
-export const makeLearnerRecordShare = (
-  forPartnerSchool: boolean
-): LearnerRecordShare => ({
-  share_uuid:     casual.uuid,
-  created_on:     casual.date(),
-  updated_on:     casual.date(),
-  is_active:      casual.coin_flip,
-  user:           casual.integer(0, 1000),
-  program:        casual.integer(0, 1000),
-  partner_school: forPartnerSchool ? casual.integer(0, 1000) : null
 })
 
 export const makeLearnerRecordUser = (): LearnerRecordUser => ({

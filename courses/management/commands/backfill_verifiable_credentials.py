@@ -1,6 +1,7 @@
 import time
+import uuid
 
-from django.core.management import BaseCommand
+from django.core.management import BaseCommand, CommandError
 
 from courses.api import create_verifiable_credential
 from courses.models import CourseRun, CourseRunCertificate, Program, ProgramCertificate
@@ -30,7 +31,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "-f",
             "--force",
-            type=bool,
+            action="store_true",
             help="If specified, will regenerate credentials even if they already exist",
             default=False,
         )
@@ -51,47 +52,69 @@ class Command(BaseCommand):
         parser.add_argument(
             "-u",
             "--uuid",
-            type=str,
+            type=uuid.UUID,
             default=None,
             help="UUID for a certificate to generate a verifiable credential for",
         )
 
     def generate_credential_for_certificate(self, certificate, *, force=False):
         """
-        Generate a verifiable credential for a given certificate
-        We may want to wrap this in a transaction in the future if force=True gets a lot of use
+        Generate a verifiable credential for a given certificate.
+
+        With force=True an existing credential is replaced, but only once the new one has been signed.
+        A certificate whose page isn't set up to provision credentials is skipped and keeps what it has.
         """
-        if not certificate.verifiable_credential or force:
-            if certificate.verifiable_credential:
-                self.stdout.write(
-                    self.style.WARNING(
-                        f"Deleting and regenerating verifiable credential for certificate {certificate}"
-                    )
-                )
-                certificate.verifiable_credential.delete()
-            create_verifiable_credential(certificate, raise_on_error=True)
-        else:
+        has_credential = bool(certificate.verifiable_credential)
+        if has_credential and not force:
             self.stdout.write(
                 self.style.WARNING(
                     f"Certificate {certificate} already has a verifiable credential; skipping."
                 )
             )
+            return
+
+        if has_credential:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"Attempting to replace verifiable credential for certificate {certificate}"
+                )
+            )
+        credential = create_verifiable_credential(
+            certificate, raise_on_error=True, replace_existing=force
+        )
+        if not credential:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"Certificate {certificate} skipped: its certificate page isn't set up to provision "
+                    "verifiable credentials. Any existing credential was left in place."
+                )
+            )
+            return
+        self.stdout.write(self.style.SUCCESS(f"Backfilled certificate {certificate}"))
+
+    def validate_options(self, ids, certificate_uuid, courseware_type, sleep):
+        """Fail if the options are invalid or do not select anything to backfill"""
+        if sleep < 0:
+            msg = "--sleep must be 0 or more."
+            raise CommandError(msg)
+        if certificate_uuid:
+            return
+        if not ids:
+            msg = "You must provide either --ids or --uuid to backfill certificates."
+            raise CommandError(msg)
+        if not courseware_type:
+            msg = "You must provide --type (program or course) with --ids."
+            raise CommandError(msg)
 
     def handle(self, *args, **options):  # noqa: ARG002
         # These are either the readable IDs of a program or the IDs of course runs to process
-        ids = options["ids"].split(",")
+        ids = [i.strip() for i in options["ids"].split(",") if i.strip()]
         force = options["force"]
         sleep = options["sleep"]
         execute = options["execute"]
         certificate_uuid = options["uuid"]
         courseware_type = options["type"]
-        if not ids and not certificate_uuid:
-            self.stderr.write(
-                self.style.ERROR(
-                    "You must provide either --ids or --uuid to backfill certificates."
-                )
-            )
-            return
+        self.validate_options(ids, certificate_uuid, courseware_type, sleep)
 
         certificates = []
         if certificate_uuid:
@@ -103,12 +126,8 @@ class Command(BaseCommand):
                     uuid=certificate_uuid
                 ).first()
             if not certificate:
-                self.stderr.write(
-                    self.style.ERROR(
-                        f"No certificate found with UUID {certificate_uuid}."
-                    )
-                )
-                return
+                msg = f"No certificate found with UUID {certificate_uuid}."
+                raise CommandError(msg)
             certificates = [certificate]
         elif courseware_type == "program":
             program_ids = Program.objects.filter(readable_id__in=ids).values_list(
@@ -123,23 +142,26 @@ class Command(BaseCommand):
                 course_run_id__in=course_run_ids
             )
 
+        failed = 0
         for cert in certificates:
             try:
                 if execute:
                     self.generate_credential_for_certificate(cert, force=force)
-                    self.stdout.write(
-                        self.style.SUCCESS(f"Backfilled certificate for program {cert}")
-                    )
                 else:
                     self.stdout.write(
                         self.style.SUCCESS(
-                            f"DRY RUN -- Backfilled certificate for program {cert}"
+                            f"DRY RUN -- Would backfill certificate {cert}"
                         )
                     )
-                time.sleep(sleep)
-            except Exception:  # noqa: BLE001, PERF203
+            except Exception as exc:  # noqa: BLE001
                 self.stderr.write(
-                    self.style.ERROR(
-                        f"Failed to backfill certificate for program {cert}"
-                    )
+                    self.style.ERROR(f"Failed to backfill certificate {cert}: {exc}")
                 )
+                failed += 1
+            # Outside the try so a failing signer is still throttled
+            time.sleep(sleep)
+
+        # Every certificate is attempted first; a non-zero exit then lets cron or k8s jobs see the failure
+        if failed:
+            msg = f"Failed to backfill {failed} of {len(certificates)} certificates."
+            raise CommandError(msg)

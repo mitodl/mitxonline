@@ -5,14 +5,15 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from urllib.parse import urljoin
+from urllib.parse import urlencode, urljoin
 
 import stripe
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
+from django.core import signing
 from django.core.exceptions import ObjectDoesNotExist, PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import Q, QuerySet
+from django.db.models import Exists, OuterRef, Q, QuerySet
 from django.urls import reverse
 from ipware import get_client_ip
 from mitol.common.utils.datetime import now_in_utc
@@ -29,14 +30,13 @@ from b2b.api import (
     get_active_contracts_from_basket_items,
     is_discount_supplied_for_b2b_purchase,
 )
-from compliance.exceptions import ExportComplianceDataError
 from courses.api import (
     create_run_enrollments,
     deactivate_run_enrollment,
     downgrade_program_enrollment_and_verified_runs,
 )
 from courses.constants import ENROLL_CHANGE_STATUS_REFUNDED
-from courses.models import CourseRunEnrollment
+from courses.models import CourseRunEnrollment, Program
 from courses.utils import is_uai_course_run, is_xpro_course_run
 from ecommerce.constants import (
     ADMIN_FULFILLED_PAYMENT_DATA,
@@ -44,6 +44,8 @@ from ecommerce.constants import (
     ALL_PAYMENT_TYPES,
     ALL_REDEMPTION_TYPES,
     CHECKOUT_CANCEL_ROUTE_MAP,
+    CHECKOUT_CANCEL_SIGNING_SALT,
+    CHECKOUT_RESULT_ROUTES_WITH_REFERENCE,
     CHECKOUT_SUCCESS_ROUTE_MAP,
     DISCOUNT_TYPE_PERCENT_OFF,
     PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
@@ -53,8 +55,10 @@ from ecommerce.constants import (
     REDEMPTION_TYPE_ONE_TIME_PER_USER,
     REDEMPTION_TYPE_UNLIMITED,
     REFUND_SUCCESS_STATES,
+    STRIPE_CANCEL_REASON_EXPIRED_UNPAID,
     STRIPE_CHECKOUT_SESSION_STATUS_COMPLETE,
     STRIPE_CHECKOUT_SESSION_STATUS_OPEN,
+    STRIPE_ERROR_CODE_RESOURCE_MISSING,
     STRIPE_EVENTS_CHECKOUT_SESSION,
     STRIPE_EVENTS_REFUND,
     STRIPE_OBJECT_CHECKOUT_SESSION,
@@ -66,6 +70,7 @@ from ecommerce.constants import (
     STRIPE_OVERALL_CHECKOUT_STATUS_PENDING_ACTION,
     STRIPE_PAYMENT_INTENT_STATUS_CANCELLED,
     STRIPE_PAYMENT_INTENT_STATUS_PROCESSING,
+    STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_PAYMENT_METHOD,
     STRIPE_PAYMENT_INTENT_STATUS_SUCCEEDED,
     STRIPE_PAYMENT_STATUS_UNPAID,
     STRIPE_PAYMENT_STATUSES_GOOD,
@@ -99,24 +104,26 @@ from ecommerce.models import (
     OrderStatus,
     PendingOrder,
     Product,
+    RefundRequest,
+    RefundRequestStatus,
     StripeEventLog,
     Transaction,
     UserDiscount,
 )
-from ecommerce.tasks import perform_downgrade_from_order
+from ecommerce.tasks import (
+    expire_cancelled_stripe_checkout,
+    perform_downgrade_from_order,
+)
 from flexiblepricing.api import determine_courseware_flexible_price_discount
 from hubspot_sync.task_helpers import sync_hubspot_cart_add, sync_hubspot_deal
 from main import features
 from main.constants import (
     USER_MSG_TYPE_B2B_ERROR_MISSING_ENROLLMENT_CODE,
     USER_MSG_TYPE_B2B_INVALID_BASKET,
-    USER_MSG_TYPE_BASKET_EMPTY,
-    USER_MSG_TYPE_COURSE_NON_UPGRADABLE,
-    USER_MSG_TYPE_DISCOUNT_INVALID,
-    USER_MSG_TYPE_ENROLL_BLOCKED,
-    USER_MSG_TYPE_ENROLL_DUPLICATED,
-    USER_MSG_TYPE_PROFILE_INCOMPLETE,
+    USER_MSG_TYPE_PAYMENT_ERROR,
+    USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
 )
+from main.plugin_manager import get_plugin_manager
 from main.utils import parse_supplied_date
 from openedx.api import create_user
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
@@ -125,31 +132,77 @@ from openedx.tasks import create_user_from_id
 log = logging.getLogger(__name__)
 
 
-def get_checkout_success_url(gateway_type):
+def _get_checkout_return_url(route_map, gateway_type, reference_number):
+    """
+    Build an absolute return URL for the gateway from the given route map.
+
+    Routes that identify the order in the URL get the reference number built
+    in; the others (CyberSource's callback) are returned as-is.
+    """
+
+    route = route_map[gateway_type]
+
+    if route in CHECKOUT_RESULT_ROUTES_WITH_REFERENCE:
+        if not reference_number:
+            msg = f"Gateway {gateway_type} requires an order reference number"
+            raise ValidationError(msg)
+
+        path = reverse(route, kwargs={"reference_number": reference_number})
+    else:
+        path = reverse(route)
+
+    return urljoin(settings.SITE_BASE_URL, path)
+
+
+def get_checkout_success_url(gateway_type, reference_number=None):
     """Get the success endpoint for the gateway type."""
 
     if gateway_type not in CHECKOUT_SUCCESS_ROUTE_MAP:
         msg = f"Gateway {gateway_type} has no success route mapped"
         raise ValidationError(msg)
 
-    return urljoin(
-        settings.SITE_BASE_URL, reverse(CHECKOUT_SUCCESS_ROUTE_MAP[gateway_type])
+    return _get_checkout_return_url(
+        CHECKOUT_SUCCESS_ROUTE_MAP, gateway_type, reference_number
     )
 
 
-def get_checkout_cancel_url(gateway_type):
+def get_checkout_cancel_url(gateway_type, reference_number=None):
     """Get the cancel endpoint for the gateway type."""
 
     if gateway_type not in CHECKOUT_CANCEL_ROUTE_MAP:
         msg = f"Gateway {gateway_type} has no cancel route mapped"
         raise ValidationError(msg)
 
-    return urljoin(
-        settings.SITE_BASE_URL, reverse(CHECKOUT_CANCEL_ROUTE_MAP[gateway_type])
+    url = _get_checkout_return_url(
+        CHECKOUT_CANCEL_ROUTE_MAP, gateway_type, reference_number
     )
 
+    if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
+        # Cancelling expires the session, so only the URL Stripe was given can
+        # do it, not a link to the (guessable) reference number.
+        url = f"{url}?{urlencode({'token': sign_checkout_cancel(reference_number)})}"
 
-def _validate_basket_steps_for_b2b(basket, request):
+    return url
+
+
+def sign_checkout_cancel(reference_number):
+    """Return the token that lets the Stripe cancel URL cancel this order."""
+
+    return signing.Signer(salt=CHECKOUT_CANCEL_SIGNING_SALT).sign(reference_number)
+
+
+def is_checkout_cancel_signed(reference_number, token) -> bool:
+    """Check the token from a Stripe cancel URL is for this order."""
+
+    try:
+        unsigned = signing.Signer(salt=CHECKOUT_CANCEL_SIGNING_SALT).unsign(token or "")
+    except signing.BadSignature:
+        return False
+
+    return unsigned == reference_number
+
+
+def validate_basket_steps_for_b2b(basket):
     """
     Validate the basket for B2B.
 
@@ -175,13 +228,13 @@ def _validate_basket_steps_for_b2b(basket, request):
 
     active_contracts = get_active_contracts_from_basket_items(basket)
 
-    if not is_discount_supplied_for_b2b_purchase(request, active_contracts):
+    if not is_discount_supplied_for_b2b_purchase(basket, active_contracts):
         return {
             "invalid_discounts": True,
             "error": USER_MSG_TYPE_B2B_ERROR_MISSING_ENROLLMENT_CODE,
         }
 
-    if not validate_basket_for_b2b_purchase(request, active_contracts):
+    if not validate_basket_for_b2b_purchase(basket, active_contracts):
         return {
             "invalid_discounts": True,
             "error": USER_MSG_TYPE_B2B_INVALID_BASKET,
@@ -190,13 +243,57 @@ def _validate_basket_steps_for_b2b(basket, request):
     return {}
 
 
-def generate_checkout_payload(  # noqa: PLR0911, C901
+def _run_checkout_preflight(
+    request,
+    basket,
+    *,
+    skip_discount_check=False,
+    raise_compliance_data_errors=False,
+    raise_compliance_declines=False,
+):
+    """
+    Run the checkout pre-flight hooks, in order.
+
+    See the checkout_* hookspecs in ecommerce/hookspecs.py for what each step
+    is for. The discount steps are skipped if skip_discount_check is set.
+
+    Returns:
+    - dict|None: the error payload from the first check that failed, or None
+    """
+    from b2b.api import apply_contract_discounts_to_basket  # noqa: PLC0415
+
+    pm = get_plugin_manager()
+
+    if result := pm.hook.checkout_validate_basket(
+        request=request,
+        basket=basket,
+        options={
+            "raise_compliance_data_errors": raise_compliance_data_errors,
+            "raise_compliance_declines": raise_compliance_declines,
+        },
+    ):
+        return result
+
+    if not skip_discount_check:
+        apply_contract_discounts_to_basket(basket)
+
+    if not skip_discount_check and (
+        result := pm.hook.checkout_validate_discounts(request=request, basket=basket)
+    ):
+        return result
+
+    return pm.hook.checkout_finalize_basket(request=request, basket=basket)
+
+
+def generate_checkout_payload(  # noqa: C901, PLR0913
     request,
     *,
+    basket=None,
     skip_discount_check=False,
     skip_receipt=False,
     gateway_type=None,
     raise_compliance_data_errors=False,
+    raise_compliance_declines=False,
 ):
     """
     Generate the checkout payload for the current basket.
@@ -208,22 +305,26 @@ def generate_checkout_payload(  # noqa: PLR0911, C901
     This will use the default configured gateway unless it is able to determine that the current user should use a specific gateway. This can be
     overridden by specifying gateway_type.
 
+    The purchaser is basket.user throughout; the request contributes only the
+    client IP and, when no basket is passed, the user to establish one for.
+
     Args:
     - request: the incoming http request
     Kwargs:
+    - basket: the basket to check out, for a caller that already established it
     - skip_discount_check: skip checking discounts for validity (default False)
     - skip_receipt: skip sending order receipt email (default False)
     - gateway_type: specify specific gateway type (default None)
     - raise_compliance_data_errors: raise ExportComplianceDataError rather than
       returning a profile_incomplete payload (default False)
+    - raise_compliance_declines: raise ExportComplianceError rather than
+      returning a compliance_declined payload (default False)
     """
-
-    from b2b.api import apply_contract_discounts_to_basket  # noqa: PLC0415
-
-    basket = establish_basket(request)
+    if basket is None:
+        basket = establish_basket(request)
 
     if not gateway_type:
-        global_id = request.user.global_id
+        global_id = basket.user.global_id
         if global_id and is_enabled(
             features.STRIPE_ENABLE_FEATURE_FLAG,
             default=False,
@@ -233,65 +334,19 @@ def generate_checkout_payload(  # noqa: PLR0911, C901
         else:
             gateway_type = settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
 
-    try:
-        has_blocked_products = basket.has_user_blocked_products(request.user)
-    except ExportComplianceDataError as exc:
-        if raise_compliance_data_errors:
-            raise
-        # The learner can fix this themselves, unlike a compliance denial.
-        log.info(
-            "Checkout blocked on incomplete profile for user=%s: missing %s",
-            request.user.id,
-            exc.missing_fields,
-        )
-        return {
-            "profile_incomplete": True,
-            "error": USER_MSG_TYPE_PROFILE_INCOMPLETE,
-            "missing_fields": exc.profile_fields,
-        }
+    # Anything fulfilled from here on got past the preflight duplicate checks.
+    checkout_started_on = now_in_utc()
 
-    if has_blocked_products:
-        return {
-            "country_blocked": True,
-            "error": USER_MSG_TYPE_ENROLL_BLOCKED,
-        }
+    preflight_error = _run_checkout_preflight(
+        request,
+        basket,
+        skip_discount_check=skip_discount_check,
+        raise_compliance_data_errors=raise_compliance_data_errors,
+        raise_compliance_declines=raise_compliance_declines,
+    )
 
-    if basket.has_user_purchased_same_courserun(request.user):
-        return {
-            "purchased_same_courserun": True,
-            "error": USER_MSG_TYPE_ENROLL_DUPLICATED,
-        }
-
-    if basket.has_user_purchased_non_upgradable_courserun():
-        return {
-            "purchased_non_upgradeable_courserun": True,
-            "error": USER_MSG_TYPE_COURSE_NON_UPGRADABLE,
-        }
-
-    if not skip_discount_check:
-        # Pick up contract pricing for anything in the basket that's in one of
-        # the user's contracts, if it isn't there already.
-        apply_contract_discounts_to_basket(basket)
-
-    if not skip_discount_check and not check_basket_discounts_for_validity(request):
-        # We only allow one discount per basket so clear all of them here.
-        basket.discounts.all().delete()
-        apply_user_discounts(request)
-        return {
-            "invalid_discounts": True,
-            "error": USER_MSG_TYPE_DISCOUNT_INVALID,
-        }
-
-    b2b_validation_result = _validate_basket_steps_for_b2b(basket, request)
-
-    if b2b_validation_result:
-        return b2b_validation_result
-
-    if not basket.basket_items.count():
-        return {
-            "basket_empty": True,
-            "error": USER_MSG_TYPE_BASKET_EMPTY,
-        }
+    if preflight_error:
+        return preflight_error
 
     order = PendingOrder.create_from_basket(basket, gateway_type=gateway_type)
     total_price = 0
@@ -299,7 +354,7 @@ def generate_checkout_payload(  # noqa: PLR0911, C901
     ip = get_client_ip(request)[0]
 
     gateway_order = GatewayOrder(
-        username=request.user.edx_username,
+        username=basket.user.edx_username,
         ip_address=ip,
         reference=order.reference_number,
         items=[],
@@ -336,23 +391,69 @@ def generate_checkout_payload(  # noqa: PLR0911, C901
             "order_id": order.id,
         }
 
-    payload = PaymentGateway.start_payment(
+    # A free order (fulfilled above) opens no payment page, so it leaves the
+    # learner's open ones alone. So does a checkout through another gateway,
+    # which shouldn't depend on Stripe.
+    if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE and (
+        supersede_error := supersede_open_stripe_checkouts(
+            order, since=checkout_started_on
+        )
+    ):
+        order.get_object_flow().cancel()
+        return supersede_error
+
+    start_payment_args = (
         gateway_type,
         gateway_order,
-        get_checkout_success_url(gateway_type),
-        get_checkout_cancel_url(gateway_type),
-        merchant_fields=[basket.id],
+        get_checkout_success_url(gateway_type, order.reference_number),
+        get_checkout_cancel_url(gateway_type, order.reference_number),
     )
+    try:
+        payload = PaymentGateway.start_payment(
+            *start_payment_args, merchant_fields=[basket.id]
+        )
+    except stripe.InvalidRequestError:
+        if not (
+            gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE
+            and settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES
+        ):
+            raise
+
+        # Stripe may have rejected the default payment method types (a typo, a
+        # type that isn't enabled on the account, or types that can't be used
+        # together). Try again without them, so the learner can still pay with
+        # the methods set up in the Stripe dashboard. If that isn't why Stripe
+        # rejected the session, this raises again.
+        log.exception(
+            "Stripe rejected the CheckoutSession for order %s; retrying without the default payment method types, which need fixing in the admin",
+            order.reference_number,
+        )
+        payload = PaymentGateway.start_payment(
+            *start_payment_args, merchant_fields=[basket.id], payment_method_types=[]
+        )
 
     if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
         # We will have gotten a CheckoutSession object from start_payment above.
         # This needs to be logged as a transaction, or we won't be able to find
         # this again in Stripe if something goes wrong after this step.
-        order_flow = order.get_object_flow()
-        order_flow.create_transaction(
-            payload["payload"].to_dict(for_json=True),
-            reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
-        )
+        # The order is locked for this, as superseding locks it to decide the
+        # order has no session yet. Staff, or a newer checkout, may have
+        # cancelled the order while Stripe was opening the session; there was
+        # no session to expire then, so it's expired here.
+        with transaction.atomic():
+            locked_order = Order.objects.select_for_update().get(pk=order.pk)
+            locked_order.get_object_flow().create_transaction(
+                payload["payload"].to_dict(for_json=True),
+                reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+            )
+            still_pending = locked_order.state == OrderStatus.PENDING
+
+        if not still_pending:
+            expire_cancelled_stripe_checkout.delay(order.id)
+            return {
+                "checkout_unavailable": True,
+                "error": USER_MSG_TYPE_PAYMENT_ERROR,
+            }
 
     return payload
 
@@ -380,7 +481,7 @@ def check_discount_for_products(discount, basket, products=None):
     return discount.check_validity_with_products(basket_products)
 
 
-def check_basket_discounts_for_validity(request):
+def check_basket_discounts_for_validity(basket):
     """
     Checks the validity of the discounts in the basket against the user and
     the products in the basket.
@@ -388,8 +489,6 @@ def check_basket_discounts_for_validity(request):
     Returns:
         boolean: True if all discounts are valid, False otherwise.
     """
-    basket = establish_basket(request)
-
     basket_products = basket.get_products()
 
     for basket_discount in basket.discounts.all():
@@ -403,9 +502,9 @@ def check_basket_discounts_for_validity(request):
     return True
 
 
-def apply_user_discounts(request):
+def apply_user_discounts(basket):
     """
-    Applies user discounts to the current cart. (If there are more than one for some
+    Applies user discounts to the basket. (If there are more than one for some
     reason, this will just do the first one. More logic needs to be added here
     if/when discounts apply to specific things.)
 
@@ -414,15 +513,14 @@ def apply_user_discounts(request):
     b2b.api.apply_contract_discounts_to_basket.
 
     Args:
-        - user (User): The currently authenticated user.
+        - basket (Basket): The basket of the user the discounts belong to.
 
     Returns:
         None
     """
     from b2b.api import apply_contract_discounts_to_basket  # noqa: PLC0415
 
-    basket = establish_basket(request)
-    _apply_user_discounts_to_basket(basket, request.user)
+    _apply_user_discounts_to_basket(basket, basket.user)
     apply_contract_discounts_to_basket(basket)
 
 
@@ -612,15 +710,14 @@ def establish_basket(request, *, no_delay=False):
     if not user.edx_username:
         if no_delay:
             create_user(user)
-            # The openedx_user is a cached property, so delete the cached value
-            del user.openedx_user
+            user.clear_openedx_user_cache()
         else:
             create_user_from_id.delay(user.id)
 
-    (basket, is_new) = Basket.objects.get_or_create(user=user)
-
-    if is_new:
-        basket.save()
+    basket, _ = Basket.objects.get_or_create(user=user)
+    # get_or_create caches the user only on a basket it created; one it fetched
+    # would reload request.user from the database on the first basket.user read.
+    basket.user = user
 
     return basket
 
@@ -702,7 +799,7 @@ def claim_anonymous_basket(request):
         anon_basket.save(update_fields=["user", "anonymous_id"])
 
     del request.session[ANONYMOUS_BASKET_SESSION_KEY]
-    apply_user_discounts(request)
+    apply_user_discounts(anon_basket)
 
     return anon_basket
 
@@ -717,6 +814,142 @@ def cull_anonymous_baskets():
     cutoff = now_in_utc() - timedelta(seconds=settings.ANONYMOUS_BASKET_CULL_AGE)
 
     Basket.objects.filter(anonymous_id__isnull=False, updated_on__lt=cutoff).delete()
+
+
+def cull_stale_pending_orders():
+    """
+    Delete PendingOrders that are older than PENDING_ORDER_CULL_AGE_DAYS.
+    Checkout creates a new PendingOrder each time, so abandoned checkouts
+    leave these behind.
+
+    Orders with any record of payment activity (transactions, Stripe events)
+    are kept so they can still be resolved and audited, as are orders whose
+    lines fund a discount redemption (those are protected). The transaction
+    Stripe checkout records for its CheckoutSession before the learner pays
+    doesn't count as payment activity, but that session is checked with Stripe
+    before the order is deleted (see _check_stale_stripe_orders).
+    """
+    cutoff = now_in_utc() - timedelta(days=settings.PENDING_ORDER_CULL_AGE_DAYS)
+
+    payment_transactions = Transaction.objects.filter(order=OuterRef("pk")).exclude(
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION
+    )
+
+    stale_orders = (
+        PendingOrder.objects.filter(
+            state=OrderStatus.PENDING,
+            created_on__lt=cutoff,
+            stripeeventlog__isnull=True,
+        )
+        .exclude(Exists(payment_transactions))
+        .exclude(lines__funded_redemptions__isnull=False)
+    )
+
+    keep_ids = _check_stale_stripe_orders(
+        stale_orders.filter(gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE)
+    )
+
+    _, deleted = stale_orders.exclude(id__in=keep_ids).delete()
+    log.info("Culled stale pending orders: %s", deleted)
+
+
+def _check_stale_stripe_orders(orders):  # noqa: C901
+    """
+    Check the CheckoutSession of each stale Stripe order with Stripe, so a
+    paid order whose webhook never got processed isn't deleted.
+
+    Only orders whose session was cancelled (or that have no session to check)
+    can be deleted. Paid orders are fulfilled. Orders in any other state, or
+    whose session couldn't be retrieved, are kept and checked again on the
+    next run.
+
+    Returns:
+    - set of IDs of the orders to keep
+    """
+    session_ids = {
+        txn.order_id: txn.data.get("id")
+        for txn in Transaction.objects.filter(
+            order__in=orders,
+            reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+            data__object=STRIPE_OBJECT_CHECKOUT_SESSION,
+        )
+    }
+
+    keep_ids = set()
+
+    for order in orders:
+        session_id = session_ids.get(order.id)
+
+        if not session_id:
+            continue
+
+        try:
+            session = process_stripe_checkout_session_status(session_id)
+        except stripe.APIConnectionError:
+            log.exception(
+                "Stripe API connection error encountered checking order %s, can't continue.",
+                order.reference_number,
+            )
+            raise
+        except stripe.AuthenticationError:
+            log.exception(
+                "Stripe API authentication error encountered checking order %s, can't continue.",
+                order.reference_number,
+            )
+            raise
+        except stripe.PermissionError:
+            log.exception(
+                "Stripe API permission error encountered checking order %s, can't continue.",
+                order.reference_number,
+            )
+            raise
+        except stripe.RateLimitError:
+            log.exception(
+                "Hit Stripe rate limit checking order %s, can't continue.",
+                order.reference_number,
+            )
+            raise
+        except stripe.StripeError:
+            log.exception(
+                "StripeError encountered checking checkout session %s for stale order %s, can't continue",
+                session_id,
+                order.reference_number,
+            )
+            raise
+
+        if session["status"] == STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED:
+            continue
+
+        keep_ids.add(order.id)
+
+        if session["status"] != STRIPE_OVERALL_CHECKOUT_STATUS_PAID:
+            log.info(
+                "Keeping stale order %s: CheckoutSession %s is %s",
+                order.reference_number,
+                session_id,
+                session["status"],
+            )
+            continue
+
+        locked_order = Order.objects.select_for_update().get(pk=order.id)
+        if locked_order.state in [
+            OrderStatus.FULFILLED,
+            OrderStatus.CANCELED,
+            OrderStatus.ERRORED,
+            OrderStatus.REFUNDED,
+            OrderStatus.DECLINED,
+        ]:
+            continue
+
+        log.debug(
+            "Stale order %s was paid in Stripe, fulfilling it",
+            locked_order.reference_number,
+        )
+
+        with transaction.atomic():
+            fulfill_completed_order(locked_order, session["transaction"])
+
+    return keep_ids
 
 
 def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs):  # noqa: RUF013
@@ -754,6 +987,14 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
 
     if not order_recent_transaction:
         message = f"There is no associated transaction against order_id {order.id}"
+        log.error(message)
+        return False, message
+
+    # Nothing was charged for a $0 order, so there's no processor transaction
+    # to refund. Most of these are the course run orders made for a program
+    # purchase, where the payment (and the refund) is on the program's order.
+    if order.total_price_paid == 0:
+        message = _zero_value_order_refund_message(order)
         log.error(message)
         return False, message
 
@@ -809,6 +1050,141 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
     return True, message
 
 
+def auto_refund_request(refund_request_id: int) -> tuple[bool, str]:
+    """
+    Refund the order behind a pending refund request when it qualifies for
+    automatic approval (`Order.is_auto_refund_eligible`) and its payment can be
+    refunded through the gateway, and mark the request approved. The learner is
+    unenrolled, as on the Google Sheets path.
+
+    The order row is locked while the request is checked and claimed
+    (marked approved), and that is committed before the gateway is called, so
+    concurrent or repeated runs see a non-pending request, or another request
+    for the order already being refunded, and do nothing. The
+    refund itself runs outside that transaction, so the refund record is
+    committed as soon as the gateway responds. If the refund fails, the
+    request goes back to pending for support.
+
+    Returns:
+        (auto_refunded, error): error is set only when a refund was attempted
+        and failed; the request is then left pending for support.
+    """
+    with transaction.atomic():
+        refund_request = RefundRequest.objects.get(pk=refund_request_id)
+        order = Order.objects.select_for_update().get(pk=refund_request.order_id)
+        # Re-read under the lock: another task may have decided it already.
+        refund_request.refresh_from_db()
+        if (
+            refund_request.status != RefundRequestStatus.PENDING
+            or not order.is_auto_refund_eligible
+            # Stripe, admin-fulfilled, PayPal and $0 orders can't be refunded
+            # through the gateway, so they go to support without an attempt.
+            or order.total_price_paid <= 0
+            or not _has_gateway_refundable_payment(order)
+            # Claiming a request only protects that request. Another request
+            # for this order already being refunded would double-refund it.
+            or order.refund_requests.filter(status=RefundRequestStatus.APPROVED)
+            .exclude(pk=refund_request.pk)
+            .exists()
+        ):
+            return False, ""
+
+        refund_request.status = RefundRequestStatus.APPROVED
+        refund_request.save(update_fields=["status", "updated_on"])
+
+    try:
+        refunded, message = refund_order(
+            order_id=order.id,
+            refund_reason=f"Auto-approved refund request {refund_request.id}",
+            unenroll=True,
+        )
+        if not refunded:
+            raise Exception(message)  # noqa: TRY002, TRY301
+    except Exception as exc:
+        log.exception(
+            "Automatic refund failed for refund request %s; leaving it pending",
+            refund_request_id,
+        )
+        refund_request.status = RefundRequestStatus.PENDING
+        refund_request.save(update_fields=["status", "updated_on"])
+        return False, str(exc)
+    return True, ""
+
+
+def find_paid_program_order_for_zero_value_order(order: Order) -> Order | None:
+    """
+    Find the order where the learner actually paid for the program.
+
+    Buying a program costs money once, on the program's order. When the
+    learner then enrolls in each course, the system also makes a $0 order for
+    that course, just to record that they have a seat (see
+    create_verified_program_course_run_order). To refund, you need the
+    program's order, not the $0 course order. This finds it.
+
+    The $0 order uses the program's 100% discount (see
+    create_verified_program_discount), and that discount is how we know which
+    program it came from. Matching on the course alone isn't enough: the
+    course may be in more than one program the learner bought.
+
+    Args:
+    - order (Order): the $0 order
+    Returns:
+    - FulfilledOrder, the learner's order placed before this one that paid for
+      that program, or None if there isn't exactly one
+    """
+    program_ctype = ContentType.objects.get_for_model(Program)
+    program_ids = Product.objects.filter(
+        content_type=program_ctype,
+        discounts__discount__redemption_type=REDEMPTION_TYPE_INTERNAL,
+        discounts__discount__order_redemptions__redeemed_order=order,
+    ).values_list("object_id", flat=True)
+
+    candidates = list(
+        FulfilledOrder.objects.filter(
+            purchaser=order.purchaser,
+            state=OrderStatus.FULFILLED,
+            created_on__lt=order.created_on,
+            lines__purchased_content_type=program_ctype,
+            lines__purchased_object_id__in=program_ids,
+            lines__discounted_unit_price__gt=0,
+        ).distinct()[:2]
+    )
+
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _zero_value_order_refund_message(order: Order) -> str:
+    """Explain why a $0 order can't be refunded, and what to refund instead."""
+    message = f"Order {order.reference_number} is a $0 order, so there is no payment to refund."
+    program_order = find_paid_program_order_for_zero_value_order(order)
+    if not program_order:
+        return message
+
+    message += f" It was granted by program order {program_order.reference_number}"
+    if _has_gateway_refundable_payment(program_order):
+        return f"{message} - refund that order instead."
+    return f"{message}, which has no payment gateway transaction to refund - Finance needs to refund it manually."
+
+
+def _has_gateway_refundable_payment(order: Order) -> bool:
+    """
+    Whether refund_order can refund the order's payment through the gateway.
+
+    Orders fulfilled administratively (ADMIN_FULFILLED_PAYMENT_DATA) and
+    PayPal payments have no CyberSource transaction refund_order can use.
+    """
+    payment = order.transactions.filter(
+        transaction_type=TRANSACTION_TYPE_PAYMENT
+    ).first()
+    data = payment.data if payment else {}
+    return (
+        not data.get("is_administrative")
+        and "paypal_token" not in data
+        and "req_amount" in data
+        and "req_currency" in data
+    )
+
+
 def record_order_refund(
     order: Order,
     *,
@@ -842,7 +1218,7 @@ def record_order_refund(
 
     # If unenroll requested, perform unenrollment after successful refund
     if unenroll:
-        perform_downgrade_from_order.delay(order.id)
+        transaction.on_commit(lambda: perform_downgrade_from_order.delay(order.id))
 
     return refund_transaction
 
@@ -861,7 +1237,7 @@ def downgrade_learner_from_order(order_id):
     # them back into the course as an audit learner. (See ticket #3696.)
     active_runs = [
         run
-        for run in order.purchased_runs
+        for run in order.enrolled_paid_runs
         if CourseRunEnrollment.objects.filter(user=order.purchaser, run=run).exists()
     ]
 
@@ -905,7 +1281,7 @@ def unenroll_learner_from_order(order_id):
     """
     order = Order.objects.get(pk=order_id)
 
-    for run in order.purchased_runs:
+    for run in order.enrolled_paid_runs:
         for enrollment in run.enrollments.filter(user=order.purchaser).all():
             try:
                 if (
@@ -980,25 +1356,9 @@ def _retrieve_pending_stripe_orders(orders):
     # later in event processing.
 
     for order in orders:
-        checkout_session_transactions = order.transactions.filter(
-            reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION
-        )
+        checkout_session_id = get_stripe_checkout_session_id(order)
 
-        if not checkout_session_transactions.exists():
-            log.info(
-                "Order %s (ref %s) has no apparent CheckoutSession logged.",
-                order.id,
-                order.reference_number,
-            )
-            continue
-
-        session_transaction = checkout_session_transactions.first()
-        checkout_session_id = session_transaction.data.get("id")
-
-        if (
-            session_transaction.data.get("object") != STRIPE_OBJECT_CHECKOUT_SESSION
-            or not checkout_session_id
-        ):
+        if not checkout_session_id:
             log.info(
                 "Order %s (ref %s) has no apparent CheckoutSession logged.",
                 order.id,
@@ -1854,6 +2214,7 @@ def create_verified_program_course_run_enrollment(request, courserun, program):
 
     processed_order = generate_checkout_payload(
         request,
+        basket=basket,
         skip_discount_check=True,
         skip_receipt=True,
         raise_compliance_data_errors=True,
@@ -1897,6 +2258,249 @@ def _get_stripe_checkout_session_v1():
 
     stripe_gateway = PaymentGateway.get_gateway_class(MITOL_PAYMENT_GATEWAY_STRIPE)
     return stripe_gateway.stripe_client.v1.checkout.sessions
+
+
+def get_stripe_checkout_session_id(order) -> str | None:
+    """Return the ID of the CheckoutSession recorded for the order, if any."""
+
+    session_transaction = order.transactions.filter(
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+        data__object=STRIPE_OBJECT_CHECKOUT_SESSION,
+    ).first()
+
+    return session_transaction.data.get("id") if session_transaction else None
+
+
+def expire_stripe_checkout_session(order) -> bool:
+    """
+    Expire the order's CheckoutSession, so its payment page can't be used.
+
+    Stripe only expires open sessions, so if the expire call is refused the
+    session's payment is checked instead. The order of an expired session is
+    cancelled here: Stripe also sends the checkout.session.expired webhook,
+    which cancels it too, but that can arrive late or not at all.
+
+    Args:
+    - order (Order): the Stripe order
+    Returns:
+    - bool: False if the session's payment succeeded or may still succeed,
+      True if the session can no longer be paid
+    """
+
+    session_id = get_stripe_checkout_session_id(order)
+
+    if not session_id:
+        return True
+
+    try:
+        _get_stripe_checkout_session_v1().expire(session_id)
+    except stripe.InvalidRequestError:
+        try:
+            session = process_stripe_checkout_session_status(session_id)
+        except stripe.InvalidRequestError as error:
+            if error.code != STRIPE_ERROR_CODE_RESOURCE_MISSING:
+                raise
+
+            # Stripe has no such session (e.g. it was made with other keys),
+            # so there's no page left to pay on, and no webhook will cancel
+            # the order.
+            log.warning(
+                "CheckoutSession %s for order %s doesn't exist in Stripe",
+                session_id,
+                order.reference_number,
+            )
+            _cancel_order_of_expired_session(order)
+            return True
+
+        # A failed payment needs a new payment method, which a completed
+        # session won't take, so the learner has to check out again.
+        unpayable = session["status"] == STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED or (
+            session["status"] == STRIPE_OVERALL_CHECKOUT_STATUS_PENDING_ACTION
+            and session["action_reason"]
+            == STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_PAYMENT_METHOD
+        )
+
+        # Stripe only refuses to expire a session that's no longer open, so
+        # one that can't be paid is finished, and so is its order.
+        if unpayable:
+            _cancel_order_of_expired_session(order)
+
+        return unpayable
+
+    log.info(
+        "Expired CheckoutSession %s for order %s",
+        session_id,
+        order.reference_number,
+    )
+    _cancel_order_of_expired_session(order)
+
+    return True
+
+
+def _cancel_order_of_expired_session(order):
+    """
+    Cancel the order if it's still pending, now its CheckoutSession is expired.
+
+    The order is locked, so this doesn't overwrite a state a webhook or staff
+    moved it to meanwhile.
+    """
+
+    with transaction.atomic():
+        locked_order = Order.objects.select_for_update().get(pk=order.pk)
+
+        if locked_order.state == OrderStatus.PENDING:
+            locked_order.get_object_flow().cancel()
+
+
+def _cancel_if_no_stripe_session(order) -> str | None:
+    """
+    Cancel a pending Stripe order that has no CheckoutSession logged yet.
+
+    Another checkout may still be opening the session. The order is locked
+    the same way that checkout logs the session, so either the session is
+    logged first and is left for expiring, or the order is cancelled first
+    and that checkout refuses the page.
+
+    Returns:
+    - str|None: None if the order has a session to expire, otherwise the
+      order's state now: canceled, or whatever it moved to meanwhile (e.g.
+      fulfilled by a webhook)
+    """
+
+    with transaction.atomic():
+        locked_order = Order.objects.select_for_update().get(pk=order.pk)
+
+        if locked_order.state != OrderStatus.PENDING:
+            return locked_order.state
+
+        if get_stripe_checkout_session_id(locked_order):
+            return None
+
+        locked_order.get_object_flow().cancel()
+
+    log.info(
+        "Cancelled order %s, superseded before its CheckoutSession was logged",
+        order.reference_number,
+    )
+    return OrderStatus.CANCELED
+
+
+def supersede_open_stripe_checkouts(order, *, since=None) -> dict | None:
+    """
+    Expire the CheckoutSessions of the purchaser's earlier Stripe orders.
+
+    Checking out again (e.g. from another tab) replaces any checkout that's
+    still in flight, so only the newest payment page can be used.
+
+    Args:
+    - order (Order): the new order, which is left alone
+    - since (datetime): when this checkout started. An order fulfilled since
+      then (e.g. by a webhook racing this checkout) for something in this one
+      refuses checkout, as the checkout's duplicate checks ran before it.
+    Returns:
+    - None if the learner can check out, otherwise the error payload: either
+      an earlier order for something in this one has been paid (or is being
+      paid), or Stripe couldn't confirm an earlier session can't be paid
+    """
+
+    earlier_orders = (
+        Order.objects.filter(
+            purchaser=order.purchaser,
+            state=OrderStatus.PENDING,
+            gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+            # A free order never opens a payment page, and is only pending
+            # while it's being fulfilled.
+            total_price_paid__gt=0,
+        )
+        # Only older orders, so two checkouts at once don't cancel each other.
+        .filter(pk__lt=order.pk)
+        .prefetch_related("lines")
+        .order_by("created_on")
+    )
+
+    recently_fulfilled_orders = (
+        Order.objects.filter(
+            purchaser=order.purchaser,
+            state=OrderStatus.FULFILLED,
+            updated_on__gte=since,
+        ).prefetch_related("lines")
+        if since
+        else Order.objects.none()
+    )
+
+    if not earlier_orders and not recently_fulfilled_orders:
+        return None
+
+    products = {
+        (line.purchased_content_type_id, line.purchased_object_id)
+        for line in order.lines.all()
+    }
+
+    def _overlaps(other_order):
+        return any(
+            (line.purchased_content_type_id, line.purchased_object_id) in products
+            for line in other_order.lines.all()
+        )
+
+    paid_order = next(
+        (
+            fulfilled_order
+            for fulfilled_order in recently_fulfilled_orders
+            if _overlaps(fulfilled_order)
+        ),
+        None,
+    )
+    unavailable = False
+
+    for earlier_order in earlier_orders:
+        state_without_session = _cancel_if_no_stripe_session(earlier_order)
+
+        if state_without_session is not None:
+            # A webhook may have fulfilled it since it was read above.
+            if (
+                state_without_session == OrderStatus.FULFILLED
+                and not paid_order
+                and _overlaps(earlier_order)
+            ):
+                paid_order = earlier_order
+            continue
+
+        try:
+            expired = expire_stripe_checkout_session(earlier_order)
+        except stripe.StripeError:
+            log.exception(
+                "Couldn't expire the CheckoutSession for order %s",
+                earlier_order.reference_number,
+            )
+            unavailable = True
+            continue
+
+        if not expired and not paid_order and _overlaps(earlier_order):
+            log.info(
+                "Not checking out user %s again: order %s is already being paid",
+                order.purchaser_id,
+                earlier_order.reference_number,
+            )
+            paid_order = earlier_order
+
+    # Telling the learner a payment is going through beats a retryable error.
+    if paid_order:
+        # It may have been fulfilled since it was read, e.g. during the check.
+        paid_order.refresh_from_db(fields=["state"])
+        return {
+            "payment_in_progress": True,
+            "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+            "order": paid_order,
+            "order_id": paid_order.id,
+        }
+
+    if unavailable:
+        return {
+            "checkout_unavailable": True,
+            "error": USER_MSG_TYPE_PAYMENT_ERROR,
+        }
+
+    return None
 
 
 def process_stripe_checkout_session_status(checkout_session: dict | str):
@@ -1969,7 +2573,7 @@ def process_stripe_checkout_session_status(checkout_session: dict | str):
             cs.status == "expired" and cs.payment_status == STRIPE_PAYMENT_STATUS_UNPAID
         ):
             session_status["status"] = STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED
-            session_status["cancel_reason"] = "expired-unpaid"
+            session_status["cancel_reason"] = STRIPE_CANCEL_REASON_EXPIRED_UNPAID
         else:
             # weird state again - expired and paid or expired and no-payment-required
 
@@ -2055,12 +2659,81 @@ def process_stripe_checkout_completed(event):
             status_obj["status"],
             status_obj["action_reason"],
         )
+    elif order.state in [
+        OrderStatus.FULFILLED,
+        OrderStatus.REFUNDED,
+        OrderStatus.PARTIALLY_REFUNDED,
+    ]:
+        # completed and async_payment_succeeded can both see a paid session,
+        # so whichever arrives second has nothing to do.
+        log.info(
+            "process_stripe_checkout_completed: session %s for order %s is paid, but the order is already %s",
+            session_id,
+            order_reference_number,
+            order.state,
+        )
+    elif order.state != OrderStatus.PENDING:
+        # The learner paid, but the order was canceled (e.g. by staff in the
+        # admin), declined or errored first, so it can't be fulfilled. Stripe
+        # won't retry a 200, so this has to be loud enough for someone to
+        # refund the payment.
+        log.error(
+            "process_stripe_checkout_completed: session %s for order %s is paid, but the order is %s, so it can't be fulfilled; the payment needs refunding",
+            session_id,
+            order_reference_number,
+            order.state,
+        )
     else:
         basket = Basket.objects.filter(user=order.purchaser).first()
 
         fulfill_completed_order(order, event.to_dict(for_json=True), basket)
 
         order.refresh_from_db()
+
+    return order
+
+
+def process_stripe_checkout_async_payment_failed(event):
+    """
+    Process the checkout async payment failed event.
+
+    Delayed payment methods complete the checkout session before the payment
+    clears. If the payment then fails, the session won't expire, so the
+    pending order is marked as errored here.
+    """
+
+    checkout_session = process_stripe_checkout_session_event(event)
+
+    order_reference_number = checkout_session.client_reference_id
+    session_id = checkout_session.id
+
+    order = Order.objects.filter(reference_number=order_reference_number).first()
+    StripeEventLog.objects.filter(event_id=event.id).update(related_order=order)
+
+    if not order:
+        log.error(
+            "process_stripe_checkout_async_payment_failed: session %s for order %s has no matching order",
+            session_id,
+            order_reference_number,
+        )
+        return False
+
+    if order.state != OrderStatus.PENDING:
+        log.warning(
+            "process_stripe_checkout_async_payment_failed: session %s for order %s failed, but the order is already %s",
+            session_id,
+            order_reference_number,
+            order.state,
+        )
+        return order
+
+    log.info(
+        "process_stripe_checkout_async_payment_failed: delayed payment for session %s (order %s) failed",
+        session_id,
+        order_reference_number,
+    )
+    order.get_object_flow().errored(api_response_data=event.to_dict(for_json=True))
+    order.refresh_from_db()
 
     return order
 
@@ -2086,13 +2759,23 @@ def process_stripe_checkout_expired(event):
         session_id,
         order_reference_number,
     )
+    order = Order.objects.filter(reference_number=order_reference_number).first()
+
+    if not order:
+        # Not every session belongs to an order: the payment method type admin
+        # creates one to check the defaults with Stripe, then expires it.
+        log.warning(
+            "process_stripe_checkout_expired: session %s for order %s has no matching order, ignoring",
+            session_id,
+            order_reference_number,
+        )
+        return False
+
     log.warning(
         "process_stripe_checkout_expired: checkout session %s for order %s expired - cancelling the in-flight order",
         session_id,
         order_reference_number,
     )
-
-    order = Order.objects.filter(reference_number=order_reference_number).get()
     StripeEventLog.objects.filter(event_id=event.id).update(related_order=order)
 
     order.get_object_flow().cancel(api_response_data=event.to_dict(for_json=True))

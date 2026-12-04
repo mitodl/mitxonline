@@ -1,25 +1,35 @@
 """Admin management for Ecommerce module"""
 
 import logging
+from functools import partial
 
 import reversion
 from django.contrib import admin, messages
 from django.contrib.admin.decorators import display
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
 from django.core.exceptions import ObjectDoesNotExist
+from django.db import transaction
+from django.db.models import Q
 from django.http import HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
+from django.utils.html import format_html
+from django.utils.http import urlencode
 from django.views.generic import TemplateView
 from mitol.common.admin import TimestampedModelAdmin
-from mitol.payment_gateway.models import StripeWebhookSecret, StripeWebhookSecretRoute
+from mitol.payment_gateway.constants import MITOL_PAYMENT_GATEWAY_STRIPE
+from mitol.payment_gateway.models import (
+    StripePaymentMethodType,
+    StripeWebhookSecret,
+    StripeWebhookSecretRoute,
+)
 from reversion.admin import VersionAdmin
 from viewflow import fsm
 
 from ecommerce.api import refund_order
 from ecommerce.constants import REDEMPTION_TYPE_INTERNAL
 from ecommerce.discount_sources import fulfilled_redemptions_funded_by
-from ecommerce.forms import AdminRefundOrderForm
+from ecommerce.forms import AdminRefundOrderForm, StripePaymentMethodTypeAdminForm
 from ecommerce.models import (
     Basket,
     BasketDiscount,
@@ -41,6 +51,7 @@ from ecommerce.models import (
     Transaction,
     UserDiscount,
 )
+from ecommerce.tasks import expire_cancelled_stripe_checkout
 from main.admin import ReadOnlyModelAdmin
 
 log = logging.getLogger(__name__)
@@ -76,6 +87,55 @@ class TransactionAdmin(VersionAdmin):
         return False
 
 
+class YesNoAllListFilter(admin.SimpleListFilter):
+    """
+    Base for a list filter with "Yes" and "No" options; "All" applies no filter.
+
+    Subclasses set title and parameter_name, and implement get_q to return the
+    Q object that matches the "Yes" case. "No" excludes those rows.
+    """
+
+    def lookups(self, request, model_admin):  # noqa: ARG002
+        """Return the Yes/No options; Django adds "All" itself."""
+        return (("yes", "Yes"), ("no", "No"))
+
+    def get_q(self):
+        """Return the Q object matching the "Yes" case."""
+        raise NotImplementedError
+
+    def queryset(self, request, queryset):  # noqa: ARG002
+        """Filter the queryset by the selected option."""
+        if self.value() == "yes":
+            return queryset.filter(self.get_q())
+        if self.value() == "no":
+            return queryset.exclude(self.get_q())
+        return queryset
+
+
+class ZeroValueProductFilter(YesNoAllListFilter):
+    """Filter products by whether their price is zero."""
+
+    title = "zero value"
+    parameter_name = "zero_value"
+
+    def get_q(self):
+        return Q(price=0)
+
+
+class B2BProductFilter(YesNoAllListFilter):
+    """
+    Filter products by whether their purchasable object is B2B only.
+
+    Products have no B2B flag of their own; course runs and programs do.
+    """
+
+    title = "B2B"
+    parameter_name = "b2b"
+
+    def get_q(self):
+        return Q(courserunproducts__b2b_only=True) | Q(programs__b2b_only=True)
+
+
 @admin.register(Product)
 class ProductAdmin(VersionAdmin):
     """Admin for Product"""
@@ -88,8 +148,20 @@ class ProductAdmin(VersionAdmin):
         "courserunproducts__courseware_id",
         "programruns__program__readable_id",
     )
-    list_display = ("id", "content_object", "description", "price", "is_active")
-    list_filter = ("content_type", "is_active")
+    list_display = (
+        "id",
+        "content_object",
+        "description",
+        "price",
+        "is_active",
+        "checkout_link",
+    )
+    list_filter = (
+        "content_type",
+        "is_active",
+        ZeroValueProductFilter,
+        B2BProductFilter,
+    )
 
     def change_view(self, request, object_id, form_url="", extra_context=None):
         product = Product.all_objects.get(id=object_id)
@@ -102,11 +174,38 @@ class ProductAdmin(VersionAdmin):
         """Return the content object details"""
         return str(obj.purchasable_object)
 
+    @display(description="Checkout")
+    def checkout_link(self, obj):
+        """
+        Link to checkout for the product, opened in a new tab.
+
+        The link goes to the same URL as the storefront's Enroll buttons
+        (CheckoutProductView), so it behaves the same way for the staff user
+        who clicks it:
+        - It replaces the cart: the basket's items and discounts are removed
+          before the product is added, whatever ENABLE_MULTIPLE_CART_ITEMS says.
+        - For a course run product, if the user holds a paid verified
+          enrollment in a program the run's course belongs to, it enrolls them
+          in the run and redirects to the dashboard instead of the cart.
+
+        Inactive products get no link: the cart view empties the basket and
+        then skips inactive products, so the link would only clear the cart.
+        """
+        if not obj.is_active:
+            return self.get_empty_value_display()
+        return format_html(
+            '<a href="{}?{}" target="_blank" rel="noopener">Checkout</a>',
+            reverse("checkout-product"),
+            urlencode({"product_id": obj.id}),
+        )
+
     def get_queryset(self, request):  # noqa: ARG002
         """
         Return the all objects for the Product Admin
         """
-        return self.model.all_objects.get_queryset()
+        return self.model.all_objects.get_queryset().prefetch_related(
+            "purchasable_object"
+        )
 
     def save_model(self, request, obj, form, change):
         """Ensure Product saves via admin always produce a reversion entry."""
@@ -352,6 +451,27 @@ class PendingOrderAdmin(FlowOrderAdmin):
         """Filter only to pending orders"""
         return super().get_queryset(request).filter(state=OrderStatus.PENDING)
 
+    def transition_view(self, request, object_id, slug):
+        """
+        Expire the Stripe session of an order staff cancel, as cancelling the
+        order alone leaves its payment page payable.
+        """
+
+        response = super().transition_view(request, object_id, slug)
+
+        canceled_order = Order.objects.filter(
+            pk=object_id,
+            state=OrderStatus.CANCELED,
+            gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        ).first()
+
+        if slug == "cancel" and request.method == "POST" and canceled_order:
+            transaction.on_commit(
+                partial(expire_cancelled_stripe_checkout.delay, canceled_order.id)
+            )
+
+        return response
+
 
 @admin.register(CanceledOrder)
 class CanceledOrderAdmin(BaseOrderAdmin):
@@ -445,7 +565,7 @@ class AdminRefundOrderView(LoginRequiredMixin, PermissionRequiredMixin, Template
 
                 # Call the refund CyberSource API with provided reason and amount
                 try:
-                    refund_api_success, _ = refund_order(
+                    refund_api_success, refund_message = refund_order(
                         order_id=order.id,
                         refund_amount=refund_amount,
                         refund_reason=refund_reason,
@@ -468,15 +588,21 @@ class AdminRefundOrderView(LoginRequiredMixin, PermissionRequiredMixin, Template
 
                 if not refund_api_success:
                     messages.error(
-                        request, f"Order {order.reference_number} refund failed."
+                        request,
+                        f"Order {order.reference_number} refund failed. {refund_message}".strip(),
+                    )
+                    return HttpResponseRedirect(
+                        reverse(
+                            "admin:ecommerce_fulfilledorder_change", args=(order.id,)
+                        )
                     )
 
-                elif refund_api_success and should_unenroll:
+                if should_unenroll:
                     messages.success(
                         request,
                         f"Order {order.reference_number} refunded and unenrollment is in progress.",
                     )
-                elif refund_api_success:
+                else:
                     messages.success(
                         request, f"Order {order.reference_number} refunded."
                     )
@@ -631,3 +757,51 @@ class StripeWebhookSecretAdmin(admin.ModelAdmin):
         """Return the all_objects manager."""
 
         return StripeWebhookSecret.all_objects
+
+
+@admin.register(StripePaymentMethodType)
+class StripePaymentMethodTypeAdmin(admin.ModelAdmin):
+    """Admin for the StripePaymentMethodType model from payment_gateway."""
+
+    model = StripePaymentMethodType
+    form = StripePaymentMethodTypeAdminForm
+    list_display = [
+        "name",
+        "gateway",
+        "is_default",
+        "display_stripe_type",
+        "display_stripe_id",
+        "problems",
+    ]
+    list_filter = [
+        "is_default",
+    ]
+
+    @staticmethod
+    def _gateway_data(obj):
+        """
+        Return the gateway data, or an empty dict if it isn't a JSON object.
+
+        The model's stripe_type/stripe_id properties raise TypeError on
+        non-object data, which would take down the whole changelist.
+        """
+
+        return obj.gateway_data if isinstance(obj.gateway_data, dict) else {}
+
+    @admin.display(description="Stripe type")
+    def display_stripe_type(self, obj):
+        """Return the Stripe type without failing on bad gateway data."""
+
+        return self._gateway_data(obj).get("type") or "-"
+
+    @admin.display(description="Stripe ID")
+    def display_stripe_id(self, obj):
+        """Return the Stripe ID without failing on bad gateway data."""
+
+        return self._gateway_data(obj).get("id") or "-"
+
+    @admin.display(description="Problems")
+    def problems(self, obj):
+        """Flag rows whose gateway data checkout would skip."""
+
+        return " ".join(obj.get_validation_errors()) or "-"

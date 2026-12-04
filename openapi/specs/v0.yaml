@@ -259,7 +259,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CreateB2BEnrollment'
+                $ref: '#/components/schemas/CreateB2BEnrollmentError'
           description: ''
   /api/v0/b2b/manager/organizations/:
     get:
@@ -949,7 +949,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '409':
           content:
@@ -981,7 +981,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '502':
           content:
@@ -1017,9 +1017,15 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisioningDetail'
+          description: ''
+        '409':
           content:
             application/json:
               schema:
@@ -1066,6 +1072,56 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PaginatedOrganizationProvisioningAuditList'
+          description: ''
+  /api/v0/b2b/provisioning/organizations/{org_key}/logo/:
+    put:
+      operationId: b2b_provisioning_organizations_logo_update
+      description: |-
+        Replace the organization's logo.
+
+        The logo is stored only in MITx Online, so this works for an
+        organization with no Keycloak record, and the response does not read
+        domains or redirect_url from Keycloak (they are null, as in the list).
+      parameters:
+      - in: path
+        name: org_key
+        schema:
+          type: string
+          description: The short key used for the organization (for edX).
+        required: true
+      tags:
+      - b2b
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/OrganizationLogoRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
+          description: ''
+    delete:
+      operationId: b2b_provisioning_organizations_logo_destroy
+      description: Remove the organization's logo.
+      parameters:
+      - in: path
+        name: org_key
+        schema:
+          type: string
+          description: The short key used for the organization (for edX).
+        required: true
+      tags:
+      - b2b
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
   /api/v0/b2b/provisioning/organizations/{org_key}/onboarding/:
     post:
@@ -1202,7 +1258,8 @@ paths:
         Update a contract.
 
         Queues the enrollment code check for a contract that uses codes, so a
-        changed price, seat cap or membership type reaches its codes.
+        changed price, seat cap or membership type reaches its codes. A changed
+        Google Sheet or tab gets the codes written out to it from scratch.
       parameters:
       - in: path
         name: id
@@ -1461,6 +1518,54 @@ paths:
                   $ref: '#/components/schemas/RemovedContractRun'
           description: ''
         '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisioningDetail'
+          description: ''
+  /api/v0/b2b/provisioning/organizations/{parent_lookup_organization__org_key}/contracts/{id}/programs/order/:
+    post:
+      operationId: b2b_provisioning_organizations_contracts_programs_order_create
+      description: |-
+        Put the contract's programs in order.
+
+        The list must name each of the contract's programs once. Add and
+        remove programs with the courseware routes.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        description: A unique integer value identifying this Contract.
+        required: true
+      - in: path
+        name: parent_lookup_organization__org_key
+        schema:
+          type: string
+        description: The organization's org key.
+        required: true
+      tags:
+      - b2b
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContractProgramOrderRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ContractProgramOrderRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ContractProgramOrderRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisionedContract'
+          description: ''
+        '400':
           content:
             application/json:
               schema:
@@ -1775,7 +1880,7 @@ paths:
   /api/v0/b2b/provisioning/organizations/{parent_lookup_organization__org_key}/identity-providers/{alias}/:
     get:
       operationId: b2b_provisioning_organizations_identity_providers_retrieve
-      description: Return a single identity provider.
+      description: Return an identity provider, including its attribute mappers.
       parameters:
       - in: path
         name: alias
@@ -1796,7 +1901,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/OrganizationIdentityProvider'
+                $ref: '#/components/schemas/OrganizationIdentityProviderDetail'
+          description: ''
+        '502':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisioningDetail'
           description: ''
     patch:
       operationId: b2b_provisioning_organizations_identity_providers_partial_update
@@ -2255,6 +2366,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CheckoutPayload'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - $ref: '#/components/schemas/CheckoutPayload'
+                - type: string
+                  enum:
+                  - No basket
           description: ''
   /api/v0/baskets/clear/:
     delete:
@@ -4231,6 +4352,7 @@ components:
       - organization_updated
       - onboarding_changed
       - identity_provider_created
+      - identity_provider_adopted
       - identity_provider_updated
       - identity_provider_transitioned
       - identity_provider_metadata_refreshed
@@ -4243,6 +4365,7 @@ components:
         * `organization_updated` - Organization updated
         * `onboarding_changed` - Onboarding state changed
         * `identity_provider_created` - Identity provider created
+        * `identity_provider_adopted` - Identity provider adopted
         * `identity_provider_updated` - Identity provider updated
         * `identity_provider_transitioned` - Identity provider state changed
         * `identity_provider_metadata_refreshed` - Identity provider metadata refreshed
@@ -4254,6 +4377,7 @@ components:
       - Organization updated
       - Onboarding state changed
       - Identity provider created
+      - Identity provider adopted
       - Identity provider updated
       - Identity provider state changed
       - Identity provider metadata refreshed
@@ -4274,6 +4398,17 @@ components:
           maxLength: 255
       required:
       - email
+    B2BEnrollRequestFieldErrors:
+      type: object
+      properties:
+        program_id:
+          type: array
+          items:
+            type: string
+        contract_slug:
+          type: array
+          items:
+            type: string
     B2BEnrollRequestRequest:
       type: object
       description: |-
@@ -4291,6 +4426,31 @@ components:
         contract_slug:
           type: string
           description: The slug for the contract the user is in.
+    B2BEnrollRequestValidationError:
+      type: object
+      description: Default DRF is_valid(raise_exception=True) error shape for B2BEnrollRequestSerializer.
+      properties:
+        errors:
+          $ref: '#/components/schemas/B2BEnrollRequestFieldErrors'
+      required:
+      - errors
+    B2BEnrollmentFailure:
+      type: object
+      description: |-
+        A create_b2b_enrollment result that isn't a success, for the API docs.
+
+        Only result is always there. A b2b-error-requires-checkout result adds
+        price, and checkout_result when the checkout attempt itself failed.
+      properties:
+        result:
+          $ref: '#/components/schemas/ResultEnum'
+        price:
+          type: string
+          format: decimal
+        checkout_result:
+          $ref: '#/components/schemas/GenerateCheckoutPayload'
+      required:
+      - result
     BaseContractPage:
       type: object
       description: Simplified serializer for the ContractPage model.
@@ -4605,6 +4765,22 @@ components:
       - basket
       - id
       - product
+    BasketItemWithProduct:
+      type: object
+      properties:
+        basket:
+          type: integer
+        product:
+          allOf:
+          - $ref: '#/components/schemas/Product'
+          readOnly: true
+        id:
+          type: integer
+          readOnly: true
+      required:
+      - basket
+      - id
+      - product
     BasketWithProduct:
       type: object
       description: Serializer for Basket model with product details
@@ -4622,36 +4798,18 @@ components:
         basket_items:
           type: array
           items:
-            type: object
-            properties:
-              basket:
-                type: integer
-              product:
-                type: object
-                properties:
-                  id:
-                    type: integer
-                  price:
-                    type: number
-                  description:
-                    type: string
-                  is_active:
-                    type: boolean
-                  purchasable_object:
-                    type: object
-              id:
-                type: integer
+            $ref: '#/components/schemas/BasketItemWithProduct'
           readOnly: true
         total_price:
-          type: number
-          format: double
+          type: string
+          format: decimal
+          readOnly: true
           description: Get total price of all items in basket before discounts
-          readOnly: true
         discounted_price:
-          type: number
-          format: double
-          description: Get total price after any discounts are applied
+          type: string
+          format: decimal
           readOnly: true
+          description: Get total price after any discounts are applied
         discounts:
           type: array
           items:
@@ -4849,6 +5007,7 @@ components:
             Error message for the order, if there is one.
 
             * `enroll-blocked` - enroll-blocked
+            * `enroll-compliance-declined` - enroll-compliance-declined
             * `enroll-duplicated` - enroll-duplicated
             * `course-non-upgradable` - course-non-upgradable
             * `discount-invalid` - discount-invalid
@@ -4856,12 +5015,20 @@ components:
             * `b2b-invalid-basket` - b2b-invalid-basket
             * `basket-empty` - basket-empty
             * `profile-incomplete` - profile-incomplete
+            * `payment-pending-processing` - payment-pending-processing
+            * `payment-error` - payment-error
         missing_fields:
           type: array
           items:
             type: string
           readOnly: true
           description: With a profile-incomplete error, the profile fields to fix.
+        reason_code:
+          type: string
+          readOnly: true
+          nullable: true
+          description: With an enroll-compliance-declined error, the support code
+            (CS_700).
       required:
       - error
       - method
@@ -4869,6 +5036,7 @@ components:
       - no_checkout
       - order_id
       - payload
+      - reason_code
       - url
     CompanySizeEnum:
       enum:
@@ -5013,6 +5181,19 @@ components:
       - readable_id
       - sort_order
       - title
+    ContractProgramOrderRequest:
+      type: object
+      description: Request body for putting a contract's programs in order.
+      properties:
+        programs:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          description: The readable IDs of every program in the contract, first to
+            last.
+      required:
+      - programs
     ContractRunSetup:
       type: object
       description: The edX clone status of one contract run.
@@ -5252,6 +5433,79 @@ components:
       - code
       - name
       - states
+    CoursePage:
+      type: object
+      description: Course page model serializer
+      properties:
+        feature_image_src:
+          type: string
+          nullable: true
+          readOnly: true
+        page_url:
+          type: string
+          format: uri
+          readOnly: true
+        description:
+          type: string
+          description: Get cleaned description text.
+          readOnly: true
+        live:
+          type: boolean
+          readOnly: true
+        length:
+          type: string
+          nullable: true
+          description: Get cleaned length text.
+          readOnly: true
+        effort:
+          type: string
+          nullable: true
+          description: Get cleaned effort text.
+          readOnly: true
+        financial_assistance_form_url:
+          type: string
+          format: uri
+          readOnly: true
+        current_price:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,5}(?:\.\d{0,2})?$
+          readOnly: true
+          nullable: true
+          description: Get the current price of the course product.
+        instructors:
+          type: array
+          items: {}
+          description: Get instructor information
+          readOnly: true
+      required:
+      - current_price
+      - description
+      - effort
+      - feature_image_src
+      - financial_assistance_form_url
+      - instructors
+      - length
+      - live
+      - page_url
+    CourseProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        page:
+          allOf:
+          - $ref: '#/components/schemas/CoursePage'
+          readOnly: true
+          nullable: true
+      required:
+      - id
+      - page
+      - title
     CourseRunCloneStatusEnum:
       enum:
       - pending
@@ -5269,6 +5523,74 @@ components:
       - Cloning
       - Cloned
       - Failed
+    CourseRunProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/CourseRunPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          description: The title of the course. This value is synced automatically
+            with edX studio.
+          maxLength: 255
+        run_tag:
+          type: string
+          description: 'A string that identifies the set of runs that this run belongs
+            to (example: ''R2'')'
+          maxLength: 100
+        start_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The day the course begins. This value is synced automatically
+            with edX studio.
+        end_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day the course is active. This value is synced automatically
+            with edX studio.
+        course:
+          allOf:
+          - $ref: '#/components/schemas/CourseProductPurchasableObject'
+          readOnly: true
+        readable_id:
+          type: string
+        enrollment_start:
+          type: string
+          format: date-time
+          nullable: true
+          description: The first day students can enroll. This value is synced automatically
+            with edX studio.
+        enrollment_end:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day students can enroll. This value is synced automatically
+            with edX studio.
+        course_number:
+          type: string
+          description: |-
+            Returns:
+                str: Course number (last part of readable_id, after the final +)
+          readOnly: true
+      required:
+      - course
+      - course_number
+      - id
+      - readable_id
+      - run_tag
+      - title
+      - type
+    CourseRunPurchasableObjectTypeEnum:
+      type: string
+      enum:
+      - courserun
     CoursewareAddition:
       type: object
       description: What adding courseware to a contract did.
@@ -5277,9 +5599,12 @@ components:
           type: integer
         courses_without_source_run:
           type: integer
+        courses_with_invalid_key:
+          type: integer
         skipped_reason:
           type: string
       required:
+      - courses_with_invalid_key
       - courses_without_source_run
       - runs_added
       - skipped_reason
@@ -5309,6 +5634,11 @@ components:
       - order
       - price
       - result
+    CreateB2BEnrollmentError:
+      oneOf:
+      - $ref: '#/components/schemas/B2BEnrollmentFailure'
+      - $ref: '#/components/schemas/EnrollmentError'
+      - $ref: '#/components/schemas/B2BEnrollRequestValidationError'
     CreateBasketWithProductIDRequest:
       type: object
       description: Defines the schema for a product ID and quantity in the CreateBasketWithProductsSerializer.
@@ -5367,6 +5697,9 @@ components:
           type: string
           description: A welcome message for learners.
           maxLength: 255
+        welcome_message_extra:
+          type: string
+          description: Additional welcome message content for learners.
         contract_start:
           type: string
           format: date
@@ -5391,6 +5724,16 @@ components:
           nullable: true
           description: The fixed price for enrollment under this contract. (Set to
             zero or leave blank for free.)
+        google_sheet_target:
+          type: string
+          nullable: true
+          description: The URL for the Google Sheet to use to send codes and updates.
+          maxLength: 1024
+        google_sheet_target_tab:
+          type: string
+          description: The index or title of the worksheet in the Google Sheet to
+            put the codes.
+          maxLength: 100
       required:
       - membership_type
       - name
@@ -5490,13 +5833,19 @@ components:
           default: ''
           maxLength: 255
         metadata_url:
-          type: string
-          format: uri
+          oneOf:
+          - type: string
+            format: uri
+          - type: string
+            maxLength: 0
         metadata_xml:
           type: string
         discovery_url:
-          type: string
-          format: uri
+          oneOf:
+          - type: string
+            format: uri
+          - type: string
+            maxLength: 0
         client_id:
           type: string
         client_secret:
@@ -5528,9 +5877,12 @@ components:
           pattern: ^[A-Za-z0-9_.\-]+$
           maxLength: 30
         org_key_prefix:
-          type: string
-          pattern: ^[A-Za-z0-9_.\-]+$
-          maxLength: 30
+          oneOf:
+          - type: string
+            pattern: ^[A-Za-z0-9_.\-]+$
+            maxLength: 30
+          - type: string
+            maxLength: 0
         domains:
           type: array
           items:
@@ -5780,9 +6132,28 @@ components:
       - clicked
       - failed
       - pending
+    EnrollmentError:
+      type: object
+      description: |-
+        Body of a courses.exceptions.EnrollmentError, for the API docs.
+
+        reason_code and missing_fields are only there when the cause declares
+        them (e.g. CS_700 for a compliance decline, CS_701 for profile fields).
+      properties:
+        detail:
+          type: string
+        reason_code:
+          type: string
+        missing_fields:
+          type: array
+          items:
+            type: string
+      required:
+      - detail
     ErrorEnum:
       enum:
       - enroll-blocked
+      - enroll-compliance-declined
       - enroll-duplicated
       - course-non-upgradable
       - discount-invalid
@@ -5790,9 +6161,12 @@ components:
       - b2b-invalid-basket
       - basket-empty
       - profile-incomplete
+      - payment-pending-processing
+      - payment-error
       type: string
       description: |-
         * `enroll-blocked` - enroll-blocked
+        * `enroll-compliance-declined` - enroll-compliance-declined
         * `enroll-duplicated` - enroll-duplicated
         * `course-non-upgradable` - course-non-upgradable
         * `discount-invalid` - discount-invalid
@@ -5800,8 +6174,11 @@ components:
         * `b2b-invalid-basket` - b2b-invalid-basket
         * `basket-empty` - basket-empty
         * `profile-incomplete` - profile-incomplete
+        * `payment-pending-processing` - payment-pending-processing
+        * `payment-error` - payment-error
       x-enum-descriptions:
       - enroll-blocked
+      - enroll-compliance-declined
       - enroll-duplicated
       - course-non-upgradable
       - discount-invalid
@@ -5809,6 +6186,8 @@ components:
       - b2b-invalid-basket
       - basket-empty
       - profile-incomplete
+      - payment-pending-processing
+      - payment-error
     ExpiredEnrollmentCode:
       type: object
       description: An unused enrollment code taken out of a contract.
@@ -6390,7 +6769,7 @@ components:
           type: integer
         product:
           allOf:
-          - $ref: '#/components/schemas/Product'
+          - $ref: '#/components/schemas/LineProduct'
           readOnly: true
       required:
       - id
@@ -6399,6 +6778,154 @@ components:
       - quantity
       - total_price
       - unit_price
+    LineCourse:
+      type: object
+      description: |-
+        The course of a purchased run, without its CMS page. `readable_id` matches
+        what a program line carries, and is what a client needs to build the
+        course's product page URL.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        readable_id:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 255
+      required:
+      - id
+      - readable_id
+      - title
+    LineCourseRun:
+      type: object
+      description: A purchased course run, with its course but not the course's CMS
+        page.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/CourseRunPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          description: The title of the course. This value is synced automatically
+            with edX studio.
+          maxLength: 255
+        run_tag:
+          type: string
+          description: 'A string that identifies the set of runs that this run belongs
+            to (example: ''R2'')'
+          maxLength: 100
+        start_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The day the course begins. This value is synced automatically
+            with edX studio.
+        end_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day the course is active. This value is synced automatically
+            with edX studio.
+        course:
+          allOf:
+          - $ref: '#/components/schemas/LineCourse'
+          readOnly: true
+        readable_id:
+          type: string
+        enrollment_start:
+          type: string
+          format: date-time
+          nullable: true
+          description: The first day students can enroll. This value is synced automatically
+            with edX studio.
+        enrollment_end:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day students can enroll. This value is synced automatically
+            with edX studio.
+        course_number:
+          type: string
+          description: |-
+            Returns:
+                str: Course number (last part of readable_id, after the final +)
+          readOnly: true
+      required:
+      - course
+      - course_number
+      - id
+      - readable_id
+      - run_tag
+      - title
+      - type
+    LineProduct:
+      type: object
+      description: A line's product and the courseware it bought, without the CMS
+        page.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        price:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,5}(?:\.\d{0,2})?$
+        description:
+          type: string
+        is_active:
+          type: boolean
+          description: Controls visibility of the product in the app.
+        purchasable_object:
+          allOf:
+          - $ref: '#/components/schemas/LineProductPurchasableObject'
+          readOnly: true
+          nullable: true
+      required:
+      - description
+      - id
+      - price
+      - purchasable_object
+    LineProductPurchasableObject:
+      oneOf:
+      - $ref: '#/components/schemas/ProgramRunProductPurchasableObject'
+      - $ref: '#/components/schemas/LineCourseRun'
+      - $ref: '#/components/schemas/LineProgram'
+      discriminator:
+        propertyName: type
+        mapping:
+          programrun: '#/components/schemas/ProgramRunProductPurchasableObject'
+          courserun: '#/components/schemas/LineCourseRun'
+          program: '#/components/schemas/LineProgram'
+    LineProgram:
+      type: object
+      description: A purchased program, without its CMS page.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/ProgramPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        readable_id:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 255
+      required:
+      - id
+      - readable_id
+      - title
+      - type
     ManagerContractDetail:
       type: object
       description: Serializer for detailed contract view with statistics.
@@ -7090,10 +7617,23 @@ components:
           format: date-time
           readOnly: true
           nullable: true
+        pulumi_managed:
+          type: boolean
+          readOnly: true
+          description: Created by ol-infrastructure and still in its Pulumi state.
+            The provisioning API won't change it until it is released, because the
+            next pulumi up would revert the change, and a metadata refresh can drop
+            settings Pulumi chose on purpose.
         service_provider:
           allOf:
           - $ref: '#/components/schemas/IdentityProviderServiceProvider'
           readOnly: true
+        login_url:
+          type: string
+          readOnly: true
+          nullable: true
+          description: A link that signs a user in through this IdP. Null when the
+            login client isn't configured.
         created_on:
           type: string
           format: date-time
@@ -7109,12 +7649,123 @@ components:
       - id
       - internal_id
       - lifecycle_state
+      - login_url
       - metadata_artifact
       - metadata_fetched_at
       - metadata_source
       - protocol
+      - pulumi_managed
       - service_provider
       - updated_on
+    OrganizationIdentityProviderDetail:
+      type: object
+      description: |-
+        A single identity provider, with the attribute mappers Keycloak holds.
+
+        The mappers are stored only in Keycloak, so the view reads them back and
+        attaches them. They are left off the list and off an organization's nested
+        identity providers, which would cost a Keycloak call per IdP.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        alias:
+          type: string
+          readOnly: true
+          description: The Keycloak IdP alias. Realm-wide, not per-organization.
+        protocol:
+          allOf:
+          - $ref: '#/components/schemas/IdentityProviderProtocolEnum'
+          readOnly: true
+        display_name:
+          type: string
+          readOnly: true
+        lifecycle_state:
+          allOf:
+          - $ref: '#/components/schemas/IdentityProviderLifecycleStateEnum'
+          readOnly: true
+        internal_id:
+          type: string
+          readOnly: true
+          description: Keycloak's internalId for the IdP instance.
+        metadata_source:
+          type: string
+          readOnly: true
+          description: 'The metadata URL, or the inline XML, the config was parsed
+            from. Not blankable: refreshing an IdP re-reads this, so a row without
+            one cannot be refreshed.'
+        metadata_artifact:
+          readOnly: true
+          nullable: true
+          description: The config map Keycloak parsed out of the metadata. Persisted
+            so a partner's metadata endpoint going away can neither destroy config
+            nor block a deploy.
+        metadata_fetched_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+        pulumi_managed:
+          type: boolean
+          readOnly: true
+          description: Created by ol-infrastructure and still in its Pulumi state.
+            The provisioning API won't change it until it is released, because the
+            next pulumi up would revert the change, and a metadata refresh can drop
+            settings Pulumi chose on purpose.
+        service_provider:
+          allOf:
+          - $ref: '#/components/schemas/IdentityProviderServiceProvider'
+          readOnly: true
+        login_url:
+          type: string
+          readOnly: true
+          nullable: true
+          description: A link that signs a user in through this IdP. Null when the
+            login client isn't configured.
+        created_on:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_on:
+          type: string
+          format: date-time
+          readOnly: true
+        attribute_map:
+          type: object
+          additionalProperties:
+            type: string
+          readOnly: true
+        attribute_name_map:
+          type: object
+          additionalProperties:
+            type: string
+          readOnly: true
+      required:
+      - alias
+      - attribute_map
+      - attribute_name_map
+      - created_on
+      - display_name
+      - id
+      - internal_id
+      - lifecycle_state
+      - login_url
+      - metadata_artifact
+      - metadata_fetched_at
+      - metadata_source
+      - protocol
+      - pulumi_managed
+      - service_provider
+      - updated_on
+    OrganizationLogoRequest:
+      type: object
+      description: Request body for replacing an organization's logo.
+      properties:
+        logo:
+          type: string
+          format: binary
+      required:
+      - logo
     OrganizationManagerCheck:
       type: object
       description: Response shape for the org-manager check.
@@ -7157,6 +7808,7 @@ components:
         logo:
           type: string
           format: uri
+          nullable: true
           readOnly: true
           description: The organization's logo. Will be displayed in the app in various
             places.
@@ -7623,8 +8275,11 @@ components:
         protocol:
           $ref: '#/components/schemas/IdentityProviderProtocolEnum'
         metadata_url:
-          type: string
-          format: uri
+          oneOf:
+          - type: string
+            format: uri
+          - type: string
+            maxLength: 0
         metadata_xml:
           type: string
       required:
@@ -7738,6 +8393,9 @@ components:
           type: string
           description: A welcome message for learners.
           maxLength: 255
+        welcome_message_extra:
+          type: string
+          description: Additional welcome message content for learners.
         contract_start:
           type: string
           format: date
@@ -7762,6 +8420,16 @@ components:
           nullable: true
           description: The fixed price for enrollment under this contract. (Set to
             zero or leave blank for free.)
+        google_sheet_target:
+          type: string
+          nullable: true
+          description: The URL for the Google Sheet to use to send codes and updates.
+          maxLength: 1024
+        google_sheet_target_tab:
+          type: string
+          description: The index or title of the worksheet in the Google Sheet to
+            put the codes.
+          maxLength: 100
         active:
           type: boolean
           description: Whether this contract is active or not. Date rules still apply.
@@ -7838,6 +8506,15 @@ components:
           items:
             type: string
             minLength: 1
+        org_key_prefix:
+          description: Courseware ID prefix. Changeable only until the organization
+            has a contract run; blank means no prefix.
+          oneOf:
+          - type: string
+            pattern: ^[A-Za-z0-9_.\-]+$
+            maxLength: 30
+          - type: string
+            maxLength: 0
     PatchedUserDiscountMetaRequest:
       type: object
       description: Serializes UserDiscount but only allows depth = 1
@@ -7967,63 +8644,10 @@ components:
           type: boolean
           description: Controls visibility of the product in the app.
         purchasable_object:
-          oneOf:
-          - type: object
-            properties:
-              id:
-                type: integer
-              run_tag:
-                type: string
-              start_date:
-                type: string
-                format: date-time
-              end_date:
-                type: string
-                format: date-time
-          - type: object
-            properties:
-              id:
-                type: integer
-              title:
-                type: string
-              run_tag:
-                type: string
-              start_date:
-                type: string
-                format: date-time
-              end_date:
-                type: string
-                format: date-time
-              course:
-                type: object
-                properties:
-                  id:
-                    type: integer
-                  title:
-                    type: string
-                  page:
-                    type: object
-              readable_id:
-                type: string
-              enrollment_start:
-                type: string
-                format: date-time
-              enrollment_end:
-                type: string
-                format: date-time
-              course_number:
-                type: string
-          - type: object
-            properties:
-              id:
-                type: integer
-              title:
-                type: string
-              readable_id:
-                type: string
-              page:
-                type: object
+          allOf:
+          - $ref: '#/components/schemas/ProductPurchasableObject'
           readOnly: true
+          nullable: true
       required:
       - description
       - id
@@ -8055,6 +8679,17 @@ components:
       - id
       - price
       - product_flexible_price
+    ProductPurchasableObject:
+      oneOf:
+      - $ref: '#/components/schemas/ProgramRunProductPurchasableObject'
+      - $ref: '#/components/schemas/CourseRunProductPurchasableObject'
+      - $ref: '#/components/schemas/ProgramProductPurchasableObject'
+      discriminator:
+        propertyName: type
+        mapping:
+          programrun: '#/components/schemas/ProgramRunProductPurchasableObject'
+          courserun: '#/components/schemas/CourseRunProductPurchasableObject'
+          program: '#/components/schemas/ProgramProductPurchasableObject'
     ProductRequest:
       type: object
       description: Serializes a product, including the purchasable object.
@@ -8072,6 +8707,125 @@ components:
       required:
       - description
       - price
+    ProgramPage:
+      type: object
+      description: Program page model serializer
+      properties:
+        feature_image_src:
+          type: string
+          nullable: true
+          readOnly: true
+        page_url:
+          type: string
+          format: uri
+          readOnly: true
+        financial_assistance_form_url:
+          type: string
+          format: uri
+          readOnly: true
+        description:
+          type: string
+          description: The description shown on the product page.
+          readOnly: true
+        live:
+          type: boolean
+          readOnly: true
+        include_in_learn_catalog:
+          type: boolean
+          nullable: true
+          description: If true, Learn should include this in its catalog.
+        length:
+          type: string
+          description: A short description indicating how long it takes to complete
+            (e.g. '4 weeks').
+          maxLength: 50
+        effort:
+          type: string
+          nullable: true
+          description: A short description indicating how much effort is required
+            (e.g. 1-3 hours per week).
+          maxLength: 100
+        price:
+          type: string
+          nullable: true
+          description: Get the price text from the program page.
+          readOnly: true
+        list_price:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          readOnly: true
+          nullable: true
+      required:
+      - description
+      - feature_image_src
+      - financial_assistance_form_url
+      - list_price
+      - live
+      - page_url
+      - price
+    ProgramProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/ProgramPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        readable_id:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 255
+        page:
+          allOf:
+          - $ref: '#/components/schemas/ProgramPage'
+          readOnly: true
+          nullable: true
+      required:
+      - id
+      - page
+      - readable_id
+      - title
+      - type
+    ProgramPurchasableObjectTypeEnum:
+      type: string
+      enum:
+      - program
+    ProgramRunProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/ProgramRunPurchasableObjectTypeEnum'
+          readOnly: true
+        run_tag:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 10
+        start_date:
+          type: string
+          format: date-time
+          nullable: true
+        end_date:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+      - id
+      - run_tag
+      - type
+    ProgramRunPurchasableObjectTypeEnum:
+      type: string
+      enum:
+      - programrun
     ProvisionedContract:
       type: object
       description: A contract as the staff contract API sees it.
@@ -8110,6 +8864,10 @@ components:
           type: string
           readOnly: true
           description: A welcome message for learners.
+        welcome_message_extra:
+          type: string
+          readOnly: true
+          description: Additional welcome message content for learners.
         contract_start:
           type: string
           format: date
@@ -8140,6 +8898,16 @@ components:
           nullable: true
           description: The fixed price for enrollment under this contract. (Set to
             zero or leave blank for free.)
+        google_sheet_target:
+          type: string
+          readOnly: true
+          nullable: true
+          description: The URL for the Google Sheet to use to send codes and updates.
+        google_sheet_target_tab:
+          type: string
+          readOnly: true
+          description: The index or title of the worksheet in the Google Sheet to
+            put the codes.
         programs:
           type: array
           items:
@@ -8151,6 +8919,8 @@ components:
       - contract_start
       - description
       - enrollment_fixed_price
+      - google_sheet_target
+      - google_sheet_target_tab
       - id
       - max_learners
       - membership_type
@@ -8159,6 +8929,7 @@ components:
       - programs
       - slug
       - welcome_message
+      - welcome_message_extra
     ProvisionedOrganization:
       type: object
       description: |-
@@ -8187,6 +8958,13 @@ components:
           type: string
           readOnly: true
           description: Any useful extra information about the organization
+        logo:
+          type: string
+          format: uri
+          nullable: true
+          readOnly: true
+          description: The organization's logo. Will be displayed in the app in various
+            places.
         slug:
           type: string
           readOnly: true
@@ -8226,6 +9004,94 @@ components:
       - domains
       - id
       - identity_providers
+      - logo
+      - name
+      - onboarding
+      - org_key
+      - org_key_prefix
+      - redirect_url
+      - slug
+      - sso_organization_id
+    ProvisionedOrganizationDetail:
+      type: object
+      description: |-
+        One organization, with whether its courseware ID prefix is locked.
+
+        contract_runs_exist costs two queries, so the list leaves it out.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        name:
+          type: string
+          readOnly: true
+          description: The name of the organization
+        org_key:
+          type: string
+          readOnly: true
+          description: The short key used for the organization (for edX).
+        org_key_prefix:
+          type: string
+          readOnly: true
+          description: Prepended to the org key in courseware IDs, e.g. UAI_. Blank
+            means no prefix.
+        description:
+          type: string
+          readOnly: true
+          description: Any useful extra information about the organization
+        logo:
+          type: string
+          format: uri
+          nullable: true
+          readOnly: true
+          description: The organization's logo. Will be displayed in the app in various
+            places.
+        slug:
+          type: string
+          readOnly: true
+          description: The name of the page as it will appear in URLs e.g http://domain.com/blog/[my-slug]/
+          pattern: ^[-\w]+$
+        sso_organization_id:
+          type: string
+          format: uuid
+          readOnly: true
+          nullable: true
+          title: Organization SSO ID
+          description: The UUID for the organization in the SSO provider.
+        domains:
+          type: array
+          items:
+            type: string
+          nullable: true
+          description: Return the organization's Keycloak domains, if they were fetched.
+          readOnly: true
+        redirect_url:
+          type: string
+          nullable: true
+          description: Return the organization's Keycloak redirect URL, if it was
+            fetched.
+          readOnly: true
+        onboarding:
+          allOf:
+          - $ref: '#/components/schemas/OrganizationOnboarding'
+          readOnly: true
+        identity_providers:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationIdentityProvider'
+          readOnly: true
+        contract_runs_exist:
+          type: boolean
+          readOnly: true
+          description: Whether course runs have been added to the organization's contracts,
+            which locks org_key_prefix.
+      required:
+      - contract_runs_exist
+      - description
+      - domains
+      - id
+      - identity_providers
+      - logo
       - name
       - onboarding
       - org_key
@@ -8943,6 +9809,7 @@ components:
         logo:
           type: string
           format: uri
+          nullable: true
           readOnly: true
           description: The organization's logo. Will be displayed in the app in various
             places.

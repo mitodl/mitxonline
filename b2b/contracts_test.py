@@ -3,6 +3,7 @@
 from decimal import Decimal
 
 import pytest
+from opaque_keys import InvalidKeyError
 
 from b2b.api import ensure_enrollment_codes_exist
 from b2b.constants import (
@@ -14,6 +15,7 @@ from b2b.constants import (
     PROVISIONING_ACTION_CONTRACT_VARIANT_UPDATED,
 )
 from b2b.contracts import (
+    _remove_run_from_contract,
     add_contract_variant_set,
     add_courseware_to_contract,
     create_contract,
@@ -40,6 +42,7 @@ from courses.factories import (
 from courses.models import CourseRun
 from users.factories import UserFactory
 from variants.factories import CourseSupportedVariantFactory
+from variants.models import SupportedVariant
 
 pytestmark = [pytest.mark.django_db]
 
@@ -122,6 +125,77 @@ def test_add_program():
     assert list(contract.programs) == [program]
 
 
+def test_add_program_skips_a_course_with_an_invalid_source_run_key():
+    """A source run ID that isn't a course key skips that course, not the program."""
+
+    contract = ContractPageFactory.create()
+    program = ProgramFactory.create()
+    bad_run = _source_run()
+    CourseRun.all_objects.filter(id=bad_run.id).update(courseware_id="not-a-course-key")
+    usable = _source_run().course
+    # The bad course goes first, so the usable one is only reached if the loop
+    # carries on past it.
+    program.add_requirement(bad_run.course)
+    program.add_requirement(usable)
+
+    added = add_courseware_to_contract(contract, program, skip_edx=True)
+
+    assert added.runs_added == 1
+    assert added.courses_without_source_run == 0
+    assert added.courses_with_invalid_key == 1
+    assert list(contract.programs) == [program]
+    assert [run.course for run in contract.get_course_runs()] == [usable]
+
+
+def test_add_course_with_one_invalid_source_run_key_creates_nothing():
+    """One bad source run ID fails the course before any of its runs are made."""
+
+    contract = ContractPageFactory.create()
+    SupportedVariant.objects.create(variant_object=contract, language="fr")
+    course = _source_run().course
+    SupportedVariant.objects.create(variant_object=course, language="fr")
+    bad_run = CourseRunFactory.create(course=course, is_source_run=True, language="fr")
+    CourseRun.all_objects.filter(id=bad_run.id).update(courseware_id="not-a-course-key")
+
+    with pytest.raises(InvalidKeyError):
+        add_courseware_to_contract(contract, course, skip_edx=True)
+
+    assert not contract.get_course_runs().exists()
+
+
+def test_add_course_to_contract_with_no_variant_sets_creates_nothing():
+    """No variant sets on the contract means no runs, not a run for every variant."""
+
+    contract = ContractPageFactory.create()
+    contract.variant_options.all().delete()
+    course = _source_run().course
+
+    with pytest.raises(SourceCourseIncompleteError):
+        add_courseware_to_contract(contract, course, skip_edx=True)
+
+    assert not contract.get_course_runs().exists()
+
+
+@pytest.mark.parametrize("has_default_variant", [True, False])
+def test_add_program_to_contract_with_no_variant_sets_creates_nothing(
+    has_default_variant,
+):
+    """Every course is skipped, including one with no default variant set."""
+
+    contract = ContractPageFactory.create()
+    contract.variant_options.all().delete()
+    program = ProgramFactory.create()
+    course = _source_run().course
+    if not has_default_variant:
+        course.possible_variant_sets.all().delete()
+    program.add_requirement(course)
+
+    added = add_courseware_to_contract(contract, program, skip_edx=True)
+
+    assert (added.runs_added, added.courses_without_source_run) == (0, 1)
+    assert not contract.get_course_runs().exists()
+
+
 def test_add_run_in_another_contract_leaves_existing():
     """A run that is linked to other contracts can be added to another contract."""
 
@@ -144,7 +218,7 @@ def test_add_run_already_in_contract_is_skipped(active):
     """
 
     contract = ContractPageFactory.create(active=active)
-    run = CourseRunFactory.create(b2b_contract=contract)
+    run = CourseRunFactory.create(b2b_contracts=[contract])
 
     added = add_courseware_to_contract(contract, run)
 
@@ -175,6 +249,22 @@ def test_remove_course(has_enrollments):
     assert not contract.get_products().exists()
 
 
+@pytest.mark.parametrize("active", [True, False])
+def test_remove_run_from_contract_removes_association(active):
+    """Unenrolled runs are unlinked even when the contract is inactive."""
+
+    contract = ContractPageFactory.create(active=active)
+    run = CourseRunFactory.create(b2b_contracts=[contract])
+    memberships = CourseRun.b2b_contracts.through.objects.filter(
+        courserun=run, contractpage=contract
+    )
+    assert memberships.exists()
+
+    assert _remove_run_from_contract(contract, run) is True
+
+    assert not memberships.exists()
+
+
 @pytest.mark.parametrize("other_contract_active", [True, False])
 @pytest.mark.parametrize("has_enrollments", [True, False])
 def test_remove_run_another_contract_holds(other_contract_active, has_enrollments):
@@ -201,9 +291,7 @@ def test_remove_run_another_contract_holds(other_contract_active, has_enrollment
     removed_run.refresh_from_db()
     assert unlinked is not has_enrollments
     assert removed_run.live is True
-    assert removed_run.b2b_contract_id == (
-        contract.id if has_enrollments else other_contract.id
-    )
+    assert removed_run.b2b_contracts.filter(pk=contract.pk).exists() is has_enrollments
     assert other_contract.get_products().count() == products
     assert CourseRun.b2b_contracts.through.objects.filter(
         courserun=run, contractpage=other_contract
@@ -417,6 +505,41 @@ def test_sync_contract_variants_covers_program_courses():
 
     assert sync_contract_variants(contract, skip_edx=True)["runs_created"] == []
     assert contract.get_course_runs().count() == 4
+
+
+def test_sync_contract_variants_covers_nested_program_courses():
+    """
+    The courses of a program nested in a contract program get the new set's
+    runs, including one with no runs yet, and one with no source run is reported.
+    """
+
+    contract = ContractPageFactory.create()
+    program = ProgramFactory.create()
+    nested_program = ProgramFactory.create()
+    program.add_program_requirement(nested_program)
+    course = _bilingual_source_course()
+    nested_program.add_requirement(course)
+    add_courseware_to_contract(contract, program, skip_edx=True)
+    late_course = _bilingual_source_course()
+    nested_program.add_requirement(late_course)
+    sourceless_course = CourseRunFactory.create().course
+    CourseSupportedVariantFactory.create(
+        variant_object=sourceless_course,
+        language="fr",
+        variant_length="",
+        variant_industry="",
+    )
+    nested_program.add_requirement(sourceless_course)
+    french = add_contract_variant_set(contract, language="fr")
+
+    synced = sync_contract_variants(contract, skip_edx=True)
+
+    assert sorted(
+        (run.course_id, run.language) for run in synced["runs_created"]
+    ) == sorted([(course.id, "fr"), (late_course.id, "en"), (late_course.id, "fr")])
+    assert {"course": sourceless_course, "variant": french} in synced[
+        "missing_source_runs"
+    ]
 
 
 def test_sync_contract_variants_skips_removed_course():

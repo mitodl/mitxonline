@@ -2,11 +2,9 @@ import random
 import uuid
 from datetime import timedelta
 from decimal import Decimal
-from importlib import import_module
 
 import pytest
 import reversion
-from django.apps import apps as django_apps
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
 from django.db.models import ProtectedError
@@ -18,9 +16,8 @@ from mitol.payment_gateway.constants import MITOL_PAYMENT_GATEWAY_CYBERSOURCE
 from reversion.models import Version
 
 from b2b.factories import ContractPageFactory
-from b2b.models import DiscountContractAttachmentRedemption
 from compliance.api import ExportComplianceResult
-from compliance.exceptions import ExportComplianceDataError
+from compliance.exceptions import ExportComplianceDataError, ExportComplianceError
 from courses.factories import (
     BlockedCountryFactory,
     CourseRunEnrollmentFactory,
@@ -38,7 +35,6 @@ from ecommerce.constants import (
     DISCOUNT_TYPE_FIXED_PRICE,
     DISCOUNT_TYPE_PAID_AMOUNT_OFF,
     DISCOUNT_TYPE_PERCENT_OFF,
-    PAYMENT_TYPE_MARKETING,
     PAYMENT_TYPE_SALES,
     REDEMPTION_TYPE_INTERNAL,
     REDEMPTION_TYPE_ONE_TIME,
@@ -1029,7 +1025,9 @@ def test_fulfill_skip_receipt(
     mocker, fake, django_capture_on_commit_callbacks, skip_receipt, email_sent
 ):
     """Test that fulfill respects the skip_receipt flag for sending receipt email."""
-    mocker.patch("courses.api.create_run_enrollments", autospec=True)
+    mocker.patch(
+        "courses.api.create_run_enrollments", autospec=True, return_value=([], True)
+    )
     mock_send_receipt = mocker.patch(
         "ecommerce.tasks.send_ecommerce_order_receipt.delay"
     )
@@ -1341,14 +1339,16 @@ def test_refund_status_ineligible_for_unfulfilled_orders(state):
 @pytest.mark.skip_nplusone_check
 def test_refund_status_ineligible_for_b2b_orders():
     """B2B contract orders are handled off the self-service path."""
+    contract = ContractPageFactory.create()
     order = OrderFactory.create(state=OrderStatus.FULFILLED)
-    run = CourseRunFactory.create(b2b_contract=ContractPageFactory.create())
+    run = CourseRunFactory.create(b2b_only=True, b2b_contracts=[contract])
     with reversion.create_revision():
         product = ProductFactory.create(purchasable_object=run)
     LineFactory.create(
         order=order,
         purchased_object=run,
         product_version=Version.objects.get_for_object(product).last(),
+        b2b_contract=contract,
     )
 
     assert order.refund_status == OrderRefundStatus.INELIGIBLE
@@ -2031,9 +2031,12 @@ def test_has_user_blocked_products(mocker, blocked_country, compliance):
     )
     user.save()
 
-    assert basket_item.basket.has_user_blocked_products(user) == (
-        blocked_country or compliance
-    )
+    if compliance:
+        # A decline is raised, not reported as a country block (mitodl/hq#14499)
+        with pytest.raises(ExportComplianceError):
+            basket_item.basket.has_user_blocked_products(user)
+    else:
+        assert basket_item.basket.has_user_blocked_products(user) == blocked_country
     mocked_compliance_check.assert_called_once_with(user, courserun)
 
 
@@ -2255,35 +2258,47 @@ def _enrollment_code(run, **kwargs):
     return discount
 
 
-def test_backfill_discount_b2b_contract():
-    """The backfill links each enrollment code to the one contract it is for."""
-
-    contract_a, contract_b = ContractPageFactory.create_batch(2)
-    own_run = CourseRunFactory.create(b2b_contracts=[contract_a])
-    shared_run = CourseRunFactory.create(b2b_contracts=[contract_a, contract_b])
-    original_run = CourseRunFactory.create(
-        b2b_contract=contract_b, b2b_contracts=[contract_a]
+def test_line_product_shares_a_prefetched_purchased_object(
+    django_assert_num_queries,
+):
+    """
+    A line hands its prefetched `purchased_object` to the product it rebuilds,
+    so reading the product's courseware costs no further query.
+    """
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    line = LineFactory.create(
+        product_version=Version.objects.get_for_object(product).last()
+    )
+    line = (
+        Line.objects.select_related("product_version")
+        .prefetch_related("purchased_object")
+        .get(pk=line.pk)
     )
 
-    own = _enrollment_code(own_run)
-    redeemed = _enrollment_code(shared_run)
-    DiscountContractAttachmentRedemption.objects.create(
-        discount=redeemed, contract=contract_b, assigned_email="a@example.com"
+    with django_assert_num_queries(0):
+        assert line.product.purchasable_object is line.purchased_object
+
+
+def test_line_product_resolves_its_own_courseware_when_the_ids_disagree(
+    django_assert_num_queries,
+):
+    """
+    A line whose denormalized ids name something other than the snapshotted
+    product's courseware leaves the product to resolve the snapshot's.
+    """
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    line = LineFactory.create(
+        product_version=Version.objects.get_for_object(product).last(),
+        purchased_object=CourseRunFactory.create(),
     )
-    original = _enrollment_code(original_run)
-    ambiguous = _enrollment_code(shared_run)
-    not_a_code = _enrollment_code(own_run, payment_type=PAYMENT_TYPE_MARKETING)
+    line = (
+        Line.objects.select_related("product_version")
+        .prefetch_related("purchased_object")
+        .get(pk=line.pk)
+    )
+    snapshotted = product.purchasable_object
 
-    import_module(
-        "ecommerce.migrations.0058_backfill_discount_b2b_contract"
-    ).backfill_discount_contracts(django_apps, None)
-
-    for discount, contract in (
-        (own, contract_a),
-        (redeemed, contract_b),
-        (original, contract_b),
-        (ambiguous, None),
-        (not_a_code, None),
-    ):
-        discount.refresh_from_db()
-        assert discount.b2b_contract == contract
+    with django_assert_num_queries(1):
+        assert line.product.purchasable_object == snapshotted

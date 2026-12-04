@@ -76,6 +76,18 @@ def test_s3_settings(settings_sandbox):
         settings_vars.get("STORAGES", {}).get("default", {}).get("BACKEND")
         == "storages.backends.s3boto3.S3Boto3Storage"
     )
+    assert settings_vars["AWS_S3_CUSTOM_DOMAIN"] is None
+
+    settings_vars = settings_sandbox.patch(
+        {
+            "MITX_ONLINE_USE_S3": "True",
+            "AWS_ACCESS_KEY_ID": "1",
+            "AWS_SECRET_ACCESS_KEY": "2",
+            "AWS_STORAGE_BUCKET_NAME": "3",
+            "AWS_S3_CUSTOM_DOMAIN": "mitxonline.example.com/media",
+        }
+    )
+    assert settings_vars["AWS_S3_CUSTOM_DOMAIN"] == "mitxonline.example.com/media"
 
 
 def test_admin_settings(settings_sandbox, settings):
@@ -174,3 +186,16 @@ def test_bump_my_version_format(settings):
     assert re.fullmatch(version_pattern, settings.VERSION) or re.fullmatch(
         semver_pattern, settings.VERSION
     ), f'VERSION "{settings.VERSION}" does not match calver or semver format'
+
+
+@pytest.mark.parametrize("months", ["0", "-1"])
+def test_export_compliance_manual_approval_months_minimum(settings_sandbox, months):
+    """An approval period under one month is rejected at startup"""
+    with pytest.raises(ImproperlyConfigured):
+        settings_sandbox.patch({"EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS": months})
+
+    # Restore a valid value so the sandbox's teardown reload succeeds.
+    settings_vars = settings_sandbox.patch(
+        {"EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS": "1"}
+    )
+    assert settings_vars["EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS"] == 1

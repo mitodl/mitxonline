@@ -53,6 +53,16 @@ open_spectacular_settings = {
         "CourseRunCloneStatusEnum": (
             "openedx.constants.COURSE_RUN_CLONE_STATUS_CHOICES"
         ),
+        # `type` on each variant of a product's purchasable_object.
+        "CourseRunPurchasableObjectTypeEnum": (
+            "ecommerce.constants.COURSERUN_PURCHASABLE_OBJECT_TYPES"
+        ),
+        "ProgramRunPurchasableObjectTypeEnum": (
+            "ecommerce.constants.PROGRAMRUN_PURCHASABLE_OBJECT_TYPES"
+        ),
+        "ProgramPurchasableObjectTypeEnum": (
+            "ecommerce.constants.PROGRAM_PURCHASABLE_OBJECT_TYPES"
+        ),
     },
     "POSTPROCESSING_HOOKS": [
         "drf_spectacular.hooks.postprocess_schema_enums",

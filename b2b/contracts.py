@@ -23,11 +23,15 @@ from b2b.constants import (
     PROVISIONING_ACTION_CONTRACT_VARIANT_ADDED,
     PROVISIONING_ACTION_CONTRACT_VARIANT_UPDATED,
 )
-from b2b.exceptions import ContractVariantError, SourceCourseIncompleteError
+from b2b.exceptions import (
+    ContractProgramOrderError,
+    ContractVariantError,
+    SourceCourseIncompleteError,
+)
 from b2b.models import ContractPage, ContractProgramItem, OrganizationPage
 from b2b.provisioning import _audit
 from b2b.tasks import queue_enrollment_code_check
-from courses.models import Course, CourseRun, CourseRunEnrollment
+from courses.models import Course, CourseRun, CourseRunEnrollment, Program
 from courses.retirement import (
     deactivate_run_products,
     get_run_products,
@@ -54,6 +58,7 @@ class CoursewareAddition:
 
     runs_added: int = 0
     courses_without_source_run: int = 0
+    courses_with_invalid_key: int = 0
     skipped_reason: str = ""
 
 
@@ -83,10 +88,13 @@ def create_contract(  # noqa: PLR0913
     membership_type: str,
     description: str = "",
     welcome_message: str = "",
+    welcome_message_extra: str = "",
     contract_start=None,
     contract_end=None,
     max_learners: int | None = None,
     enrollment_fixed_price=None,
+    google_sheet_target: str = "",
+    google_sheet_target_tab: str = "Sheet1",
 ) -> ContractPage:
     """
     Create a contract under an organization, with a default variant set.
@@ -100,10 +108,13 @@ def create_contract(  # noqa: PLR0913
         organization=organization,
         description=description,
         welcome_message=welcome_message,
+        welcome_message_extra=welcome_message_extra,
         contract_start=contract_start,
         contract_end=contract_end,
         max_learners=max_learners,
         enrollment_fixed_price=enrollment_fixed_price,
+        google_sheet_target=google_sheet_target,
+        google_sheet_target_tab=google_sheet_target_tab,
     )
     organization.add_child(instance=contract)
     contract.save()
@@ -127,7 +138,7 @@ def add_courseware_to_contract(  # noqa: PLR0913
     Add a program, course or course run to a contract.
 
     - A program gets contract runs for each of its courses that has a source
-      run, and is linked to the contract.
+      run with a valid course key, and is linked to the contract.
     - A course gets contract runs from its source runs.
     - An existing run is attached as it is. A run already in another contract
       is left there and reported as skipped: a run can legitimately belong to
@@ -135,7 +146,8 @@ def add_courseware_to_contract(  # noqa: PLR0913
       learners' courseware with it.
 
     Runs are created for the variant sets in filter_variants, which defaults to
-    the contract's active variant sets. no_reruns defaults to True, unlike
+    the contract's active variant sets. A contract with no active variant sets
+    gets no runs. no_reruns defaults to True, unlike
     create_contract_run, so repeating a call does not mint another run.
     org_prefix defaults to the organization's own prefix.
     """
@@ -144,7 +156,7 @@ def add_courseware_to_contract(  # noqa: PLR0913
         filter_variants = list(contract.active_variant_options())
 
     if courseware.is_program:
-        runs_added, no_source = contract.add_program_courses(
+        runs_added, no_source, invalid_key = contract.add_program_courses(
             courseware,
             skip_edx=skip_edx,
             no_reruns=no_reruns,
@@ -154,7 +166,9 @@ def add_courseware_to_contract(  # noqa: PLR0913
             filter_variants=filter_variants,
         )
         return CoursewareAddition(
-            runs_added=runs_added, courses_without_source_run=no_source
+            runs_added=runs_added,
+            courses_without_source_run=no_source,
+            courses_with_invalid_key=invalid_key,
         )
 
     if courseware.is_run:
@@ -190,10 +204,7 @@ def _run_holders(run: CourseRun) -> QuerySet[ContractPage]:
     isn't valid for use right now (e.g. one that hasn't started) counts.
     """
 
-    holders = Q(course_runs=run)
-    if run.b2b_contract_id:
-        holders |= Q(pk=run.b2b_contract_id)
-    return ContractPage.objects.filter(holders).order_by("pk")
+    return ContractPage.objects.filter(course_runs=run).order_by("pk")
 
 
 def _unlink_shared_run(contract: ContractPage, run: CourseRun) -> bool | None:
@@ -208,20 +219,15 @@ def _unlink_shared_run(contract: ContractPage, run: CourseRun) -> bool | None:
     the run.
     """
 
-    other_holder = _run_holders(run).exclude(pk=contract.pk).first()
-    if other_holder is None:
+    if not _run_holders(run).exclude(pk=contract.pk).exists():
         return None
 
     if CourseRunEnrollment.objects.filter(run=run, b2b_contract=contract).exists():
         return False
 
-    if run.b2b_contract_id == contract.pk:
-        # Code that still reads the legacy FK (e.g. is_contract_order, the
-        # discount source run filter) takes a run without one for a
-        # non-contract run, so hand it to a contract that still holds the run.
-        run.b2b_contract = other_holder
-        run.save()
-    run.b2b_contracts.remove(contract)
+    CourseRun.b2b_contracts.through.objects.filter(
+        courserun_id=run.pk, contractpage_id=contract.pk
+    ).delete()
 
     return True
 
@@ -253,9 +259,9 @@ def _remove_run_from_contract(contract: ContractPage, run: CourseRun) -> bool:
         run.enrollment_end = now
 
     if unlinked:
-        if run.b2b_contract == contract:
-            run.b2b_contract = None
-        run.b2b_contracts.remove(contract)
+        CourseRun.b2b_contracts.through.objects.filter(
+            courserun_id=run.pk, contractpage_id=contract.pk
+        ).delete()
 
     run.save()
 
@@ -302,8 +308,10 @@ def remove_courseware_from_contract(
     """
     Remove a program, course or course run from a contract.
 
-    A program is unlinked from the contract, and its contract runs are removed
-    too only if remove_program_runs is set. A course has no link of its own, so
+    A program is unlinked from the contract, and its contract runs (including
+    those of programs nested in it) are removed too only if remove_program_runs
+    is set. Runs of courses another of the contract's programs still includes
+    are kept. A course has no link of its own, so
     removing it removes its contract runs. Only runs in this contract are
     touched.
 
@@ -313,24 +321,52 @@ def remove_courseware_from_contract(
     contract_runs = CourseRun.objects.filter(b2b_contracts=contract)
 
     if courseware.is_program:
+        ContractProgramItem.objects.filter(
+            contract=contract, program=courseware
+        ).delete()
+        # A course the contract's remaining programs still reach keeps its runs.
         runs = (
             list(
                 contract_runs.filter(
-                    course__in=[course for course, _ in courseware.courses]
+                    course__in=courseware.courses_qset_recursive
+                ).exclude(
+                    course__in_programs__program_id__in=_contract_program_ids(contract)
                 )
             )
             if remove_program_runs
             else []
         )
-        ContractProgramItem.objects.filter(
-            contract=contract, program=courseware
-        ).delete()
     elif courseware.is_run:
         runs = list(contract_runs.filter(id=courseware.id))
     else:
         runs = list(contract_runs.filter(course=courseware))
 
     return [(run, _remove_run_from_contract(contract, run)) for run in runs]
+
+
+@transaction.atomic
+def set_contract_program_order(contract: ContractPage, readable_ids: list[str]):
+    """
+    Put the contract's programs in the given order.
+
+    readable_ids must name each of the contract's programs once, so a program
+    linked or unlinked since the caller read the list is refused rather than
+    silently left out of the order or added to the contract.
+    """
+
+    items = {
+        item.program.readable_id: item
+        for item in ContractProgramItem.objects.select_for_update(of=("self",))
+        .select_related("program")
+        .filter(contract=contract)
+    }
+    if len(readable_ids) != len(set(readable_ids)) or set(readable_ids) != set(items):
+        msg = "The order must list each of the contract's programs once."
+        raise ContractProgramOrderError(msg)
+
+    for sort_order, readable_id in enumerate(readable_ids):
+        items[readable_id].sort_order = sort_order
+    ContractProgramItem.objects.bulk_update(items.values(), ["sort_order"])
 
 
 def expected_enrollment_code_count(contract: ContractPage) -> int:
@@ -364,6 +400,18 @@ def queue_enrollment_code_check_if_required(contract: ContractPage):
 
     if contract.requires_enrollment_codes:
         queue_enrollment_code_check.delay(contract.id)
+
+
+def clear_sheet_locations(contract: ContractPage):
+    """
+    Forget where the contract's codes are in its Google Sheet.
+
+    Called when the sheet or tab changes. With no locations left, the next
+    sheet update writes every code out to the new sheet from the top, and
+    keeps doing so until a write succeeds.
+    """
+
+    Discount.objects.filter(b2b_contract=contract).update(b2b_sheet_location="")
 
 
 def get_contract_setup_status(contract: ContractPage) -> dict:
@@ -507,6 +555,14 @@ def _lock_contract_variant_sets(contract: ContractPage) -> None:
     ContractPage.objects.select_for_update(of=("self",)).get(pk=contract.pk)
 
 
+def _contract_program_ids(contract: ContractPage) -> set[int]:
+    """The ids of the contract's programs and of every program nested in them."""
+
+    return Program.expand_nested_program_ids(
+        contract.contract_programs.values_list("program_id", flat=True)
+    )
+
+
 def _variant_fields(variant) -> tuple[str, str, str]:
     return (variant.language, variant.variant_length, variant.variant_industry)
 
@@ -515,7 +571,8 @@ def get_contract_variant_coverage(contract: ContractPage) -> list[dict]:
     """
     Report what each of the contract's variant sets matches.
 
-    The contract's courses are those of its runs and of its programs. For each
+    The contract's courses are those of its runs and of its programs, including
+    programs nested in them. For each
     variant set, a course is listed if one of its own active variant sets has
     the same language, length and industry. That is the condition
     add_courseware_to_contract uses to pick source runs, so a listed course
@@ -534,7 +591,7 @@ def get_contract_variant_coverage(contract: ContractPage) -> list[dict]:
 
     courses = list(
         Course.objects.filter(
-            Q(in_programs__program__contract_memberships__contract=contract)
+            Q(in_programs__program_id__in=_contract_program_ids(contract))
             | Q(courseruns__b2b_contracts=contract)
         )
         .distinct()
@@ -598,8 +655,8 @@ def sync_contract_variants(contract: ContractPage, *, skip_edx: bool = False) ->
     A course and variant that already has a run in the contract is left alone,
     so repeating the call creates nothing more.
 
-    Only courses still in the contract get runs: those of its programs, and
-    those with a live run in it. A removed course whose closed run stays linked
+    Only courses still in the contract get runs: those of its programs
+    (including programs nested in them), and those with a live run in it. A removed course whose closed run stays linked
     for its enrolled learners is skipped, so a new set doesn't bring it back.
 
     Returns a dict with `runs_created` (the new CourseRuns),
@@ -614,7 +671,7 @@ def sync_contract_variants(contract: ContractPage, *, skip_edx: bool = False) ->
     failed = []
     current_course_ids = set(
         Course.objects.filter(
-            Q(in_programs__program__contract_memberships__contract=contract)
+            Q(in_programs__program_id__in=_contract_program_ids(contract))
             | Q(courseruns__b2b_contracts=contract, courseruns__live=True)
         ).values_list("id", flat=True)
     )

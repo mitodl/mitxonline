@@ -39,7 +39,7 @@ from main.env import get_float
 from main.sentry import init_sentry
 from openapi.settings_spectacular import open_spectacular_settings
 
-VERSION = "2026.10.28.1"
+VERSION = "2026.12.2.1"
 
 log = logging.getLogger()
 
@@ -67,11 +67,23 @@ SENTRY_LOG_LEVEL = get_string(
 )
 SENTRY_TRACES_SAMPLE_RATE = get_float("SENTRY_TRACES_SAMPLE_RATE", 0)
 SENTRY_PROFILES_SAMPLE_RATE = get_float("SENTRY_PROFILES_SAMPLE_RATE", 0)
+SENTRY_USER_HASH_KEY = get_string(
+    name="SENTRY_USER_HASH_KEY",
+    default="",
+    description=(
+        "HMAC key for the hashed user id sent to Sentry in place of the user. "
+        "Rotating it makes every user look new to Sentry. Empty sends no user."
+    ),
+)
 init_sentry(
     dsn=SENTRY_DSN,
     environment=ENVIRONMENT,
     version=VERSION,
-    send_default_pii=True,
+    # Off: on, the SDK sends the user's email, username and IP, and every
+    # cookie but Django's session and CSRF cookies. SENTRY_USER_HASH_KEY
+    # restores user counts without the identity.
+    collect_user_info=False,
+    user_hash_key=SENTRY_USER_HASH_KEY,
     log_level=SENTRY_LOG_LEVEL,
     heroku_app_name=HEROKU_APP_NAME,
     traces_sample_rate=SENTRY_TRACES_SAMPLE_RATE,
@@ -269,6 +281,7 @@ INSTALLED_APPS = (
     "sheets",
     "compliance",
     "openedx",
+    "location",
     # must be after "users" to pick up custom user model
     "ecommerce",
     "flexiblepricing",
@@ -286,6 +299,7 @@ INSTALLED_APPS = (
     "mitol.olposthog.apps.OlPosthog",
     "mitol.scim.apps.ScimApp",
     # "mitol.oauth_toolkit_extensions.apps.OAuthToolkitExtensionsApp",
+    "mitol.geoip.apps.GeoIPApp",
     "viewflow",
     "openapi",
     "drf_spectacular",
@@ -298,6 +312,9 @@ INSTALLED_APPS = (
 #     INSTALLED_APPS += ("localdev.seed",)  # noqa: ERA001
 
 MIDDLEWARE = (
+    # Outermost, so an error raised in any later middleware can still be
+    # attributed to the user once AuthenticationMiddleware has set one.
+    "main.sentry.SentryUserHashMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "corsheaders.middleware.CorsMiddleware",
@@ -305,6 +322,9 @@ MIDDLEWARE = (
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "mitol.apigateway.middleware.ApisixUserMiddleware",
     "main.middleware.AnonymousBasketHandoffMiddleware",
+    # After ApisixUserMiddleware, so request.user is the gateway's view of who
+    # is calling rather than a stale Django session (hq#12763).
+    "main.middleware.BasketOwnerHandoffMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "main.middleware.HostBasedCSRFMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
@@ -342,6 +362,12 @@ ANONYMOUS_BASKET_CULL_AGE = get_int(
     name="ANONYMOUS_BASKET_CULL_AGE",
     default=global_settings.SESSION_COOKIE_AGE,
     description="Seconds of inactivity after which an anonymous (unclaimed) basket is deleted",
+)
+
+PENDING_ORDER_CULL_AGE_DAYS = get_int(
+    name="PENDING_ORDER_CULL_AGE_DAYS",
+    default=60,
+    description="Age in days after which an unresolved PendingOrder is deleted",
 )
 
 B2B_USER_LATEST_SESSION_CACHE_TIMEOUT = get_int(
@@ -497,6 +523,21 @@ KEYCLOAK_ADMIN_CLIENT_SECRET = get_string(
     description="The client secret for the admin client.",
 )
 
+KEYCLOAK_MEMBERSHIP_CLIENT_ID = get_string(
+    name="KEYCLOAK_MEMBERSHIP_CLIENT_ID",
+    default=None,
+    description=(
+        "The client ID of the service account that adds users to Keycloak "
+        "organizations during enrollment."
+    ),
+)
+
+KEYCLOAK_MEMBERSHIP_CLIENT_SECRET = get_string(
+    name="KEYCLOAK_MEMBERSHIP_CLIENT_SECRET",
+    default=None,
+    description="The client secret for KEYCLOAK_MEMBERSHIP_CLIENT_ID.",
+)
+
 KEYCLOAK_ADMIN_CLIENT_SCOPES = get_string(
     name="KEYCLOAK_ADMIN_CLIENT_SCOPES",
     default=None,
@@ -516,13 +557,6 @@ KEYCLOAK_ADMIN_CLIENT_NO_VERIFY_SSL = get_bool(
 
 # Serve static files with dj-static
 STATIC_URL = "/static/"
-CLOUDFRONT_DIST = get_string(
-    name="CLOUDFRONT_DIST",
-    default=None,
-    description="The Cloundfront distribution to use for static assets",
-)
-if CLOUDFRONT_DIST:
-    STATIC_URL = urljoin(f"https://{CLOUDFRONT_DIST}.cloudfront.net", STATIC_URL)
 
 STATICFILES_FINDERS = [
     "django.contrib.staticfiles.finders.FileSystemFinder",
@@ -666,12 +700,6 @@ MIT_LEARN_FROM_EMAIL = get_string(
     description="From email address for outgoing application emails",
 )
 
-MIT_LEARN_REPLY_TO_EMAIL = get_string(
-    name="MIT_LEARN_REPLY_TO_EMAIL",
-    default=MIT_LEARN_FROM_EMAIL,
-    description="Reply-to email address for UAI enrollment emails (defaults to MIT_LEARN_FROM_EMAIL)",
-)
-
 MIT_LEARN_BASE_URL = get_string(
     name="MIT_LEARN_BASE_URL",
     default=f"https://{ENV_TO_LEARN_HOSTNAME_MAP.get(ENVIRONMENT, 'learn.mit.edu')}",
@@ -690,7 +718,7 @@ MIT_LEARN_API_BASE_URL = get_string(
 MIT_LEARN_DASHBOARD_URL = get_string(
     name="MIT_LEARN_DASHBOARD_URL",
     default=f"{MIT_LEARN_BASE_URL}/dashboard",
-    description="Dashboard URL for UAI enrollment emails",
+    description="MIT Learn dashboard URL, used for email links and /dashboard/ redirects",
 )
 
 MIT_LEARN_TERMS_URL = get_string(
@@ -751,6 +779,24 @@ LOGGING["handlers"]["mail_admins"] = {
     "class": "django.utils.log.AdminEmailHandler",
 }
 LOGGING["loggers"]["django.request"]["handlers"].append("mail_admins")
+
+# django.template logs every failed template variable lookup at DEBUG with a full
+# traceback. Wagtail and Django admin templates rely on missing variables
+# rendering as empty, so letting this logger inherit DJANGO_LOG_LEVEL=DEBUG
+# floods the console. With DEBUG=True, structlog's rich traceback formatter also
+# renders every frame's locals, which slows each request to a crawl. Keep it
+# quiet by default; set DJANGO_TEMPLATE_LOG_LEVEL=DEBUG to see these lookups.
+# Applied in main.apps.RootConfig.ready(), because mitol-django-observability
+# re-runs dictConfig in its own ready() and resets any django.* child logger
+# configured here.
+DJANGO_TEMPLATE_LOG_LEVEL = get_string(
+    name="DJANGO_TEMPLATE_LOG_LEVEL",
+    default="INFO",
+    description=(
+        "The log level for django.template. DEBUG logs a traceback for every "
+        "missing template variable."
+    ),
+).upper()
 
 # server-status
 STATUS_TOKEN = get_string(
@@ -821,6 +867,14 @@ AWS_SECRET_ACCESS_KEY = get_string(
 AWS_STORAGE_BUCKET_NAME = get_string(
     name="AWS_STORAGE_BUCKET_NAME", default=None, description="S3 Bucket name."
 )
+AWS_S3_CUSTOM_DOMAIN = get_string(
+    name="AWS_S3_CUSTOM_DOMAIN",
+    default=None,
+    description=(
+        "Host (and optional path) that media URLs are built on instead of the bucket's "
+        "S3 hostname, e.g. mitxonline.mit.edu/media to serve them through the CDN."
+    ),
+)
 AWS_QUERYSTRING_AUTH = get_bool(
     name="AWS_QUERYSTRING_AUTH",
     default=False,
@@ -846,8 +900,6 @@ if MITX_ONLINE_USE_S3 and (
         "AWS_STORAGE_BUCKET_NAME"
     )
 if MITX_ONLINE_USE_S3:
-    if CLOUDFRONT_DIST:
-        AWS_S3_CUSTOM_DOMAIN = f"{CLOUDFRONT_DIST}.cloudfront.net"
     # Override default storage backend to use S3 (Django 5.0+)
     STORAGES = global_settings.STORAGES.copy()
     STORAGES["default"]["BACKEND"] = "storages.backends.s3boto3.S3Boto3Storage"
@@ -987,14 +1039,6 @@ REPAIR_OPENEDX_USERS_FREQUENCY = get_int(
 )
 REPAIR_OPENEDX_USERS_OFFSET = int(REPAIR_OPENEDX_USERS_FREQUENCY / 2)
 
-REFRESH_FEATURED_HOMEPAGE_ITEMS_FREQ = get_int(
-    name="REFRESH_FEATURED_HOMEPAGE_ITEMS_FREQ",
-    default=180,
-    description="How many seconds between refreshing featured items for the homepage cache",
-)
-
-REFRESH_FEATURED_HOMEPAGE_ITEMS_OFFSET = int(REFRESH_FEATURED_HOMEPAGE_ITEMS_FREQ / 2)
-
 KEYCLOAK_ORG_SYNC_FREQUENCY = get_int(
     name="KEYCLOAK_ORG_SYNC_FREQUENCY",
     default=86400,
@@ -1059,13 +1103,6 @@ CELERY_BEAT_SCHEDULE = {
             month_of_year="*",
         ),
     },
-    "refresh-featured-homepage-items": {
-        "task": "cms.tasks.refresh_featured_homepage_items",
-        "schedule": OffsettingSchedule(
-            run_every=timedelta(seconds=REFRESH_FEATURED_HOMEPAGE_ITEMS_FREQ),
-            offset=timedelta(seconds=REFRESH_FEATURED_HOMEPAGE_ITEMS_OFFSET),
-        ),
-    },
     "sync-keycloak": {
         "task": "b2b.tasks.queue_organization_sync",
         "schedule": OffsettingSchedule(
@@ -1114,6 +1151,10 @@ CELERY_BEAT_SCHEDULE = {
     "cull-anonymous-baskets": {
         "task": "ecommerce.tasks.perform_cull_anonymous_baskets",
         "schedule": crontab(minute=0, hour=4),
+    },
+    "cull-stale-pending-orders": {
+        "task": "ecommerce.tasks.perform_cull_stale_pending_orders",
+        "schedule": crontab(minute=30, hour=4),
     },
 }
 
@@ -1224,6 +1265,19 @@ CYBERSOURCE_INQUIRY_LOG_NACL_ENCRYPTION_KEY = get_string(
         "export compliance request/response payloads."
     ),
 )
+
+EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS = get_int(
+    name="EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS",
+    default=12,
+    description=(
+        "Months a manual export compliance approval lets the learner enroll "
+        "in any course run or program without a new CyberSource check."
+    ),
+)
+if EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS < 1:
+    raise ImproperlyConfigured(
+        "EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS must be at least 1"  # noqa: EM101
+    )
 
 # mitol-django-common
 MITOL_COMMON_USER_FACTORY = "users.factories.UserFactory"
@@ -1347,6 +1401,21 @@ OPENEDX_COURSES_SERVICE_WORKER_CLIENT_SECRET = get_string(
     name="OPENEDX_COURSES_SERVICE_WORKER_CLIENT_SECRET",
     default=OPENEDX_API_CLIENT_SECRET,
     description="OAuth2 client secret for retirement service worker",
+)
+
+OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_ID = get_string(
+    name="OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_ID",
+    default=None,
+    description=(
+        "OAuth2 client id whose client-credentials JWT manages enrollments through the "
+        "Open edX v2 enrollment API. The application's user must be global staff. When "
+        "unset, enrollments use the v1 API with OPENEDX_SERVICE_WORKER_API_TOKEN."
+    ),
+)
+OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_SECRET = get_string(
+    name="OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_SECRET",
+    default=None,
+    description="OAuth2 client secret for OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_ID",
 )
 
 EDX_API_CLIENT_TIMEOUT = get_int(
@@ -1500,19 +1569,6 @@ HUBSPOT_TASK_DELAY = get_int(
     description="Number of milliseconds to wait between consecutive Hubspot calls",
 )
 
-# HomePage Hubspot Form Settings
-HUBSPOT_HOME_PAGE_FORM_GUID = get_string(
-    name="HUBSPOT_HOME_PAGE_FORM_GUID",
-    default="",
-    description="Hubspot ID for the home page contact form",
-)
-
-HUBSPOT_PORTAL_ID = get_string(
-    name="HUBSPOT_PORTAL_ID",
-    default="",
-    description="Hubspot Portal ID",
-)
-
 UAI_MITOL_HUBSPOT_API_PRIVATE_TOKEN = get_string(
     name="UAI_MITOL_HUBSPOT_API_PRIVATE_TOKEN",
     default=None,
@@ -1559,24 +1615,9 @@ MITOL_APIGATEWAY_USERINFO_MODEL_MAP = {
     },
 }
 
-MITOL_APIGATEWAY_USERINFO_ID_SEARCH_FIELD = "global_id"
-
-# Set to True to create users that we see but aren't aware of.
-# Set to False if you're managing that elsewhere (like with social-auth).
-MITOL_APIGATEWAY_USERINFO_CREATE = get_bool(
-    name="MITOL_APIGATEWAY_USERINFO_CREATE",
-    default=True,
-    description="Create users that we see but aren't aware of",
-)
-
-# Set to True to update users we've seen before. If you set this to False, make
-# sure there's a backchannel way to update the user data (SCIM, etc) or user
-# info will fall out of sync with the IdP pretty quickly.
-MITOL_APIGATEWAY_USERINFO_UPDATE = get_bool(
-    name="MITOL_APIGATEWAY_USERINFO_UPDATE",
-    default=True,
-    description="Update users we've seen before",
-)
+# MITOL_APIGATEWAY_USERINFO_CREATE (default True) and
+# MITOL_APIGATEWAY_USERINFO_UPDATE (default False) are read from the environment
+# by mitol.apigateway.settings. Declaring them here again raises at import.
 
 # URL configuation
 
@@ -1637,6 +1678,15 @@ DISABLE_USER_REPAIR_TASK = get_bool(
     description="Disable the task so it no-ops",
 )
 
+EDX_MIGRATION_WAREHOUSE = get_string(
+    name="EDX_MIGRATION_WAREHOUSE",
+    default="trino",
+    description=(
+        "Which data platform warehouse migrate_edx_data reads from: trino "
+        "(TRINO_* settings) or starrocks (STARROCKS_* settings)"
+    ),
+)
+
 TRINO_HOST = get_string(
     name="TRINO_HOST",
     default=None,
@@ -1667,6 +1717,30 @@ TRINO_PASSWORD = get_string(
     description="Password for Trino authentication",
 )
 
+STARROCKS_HOST = get_string(
+    name="STARROCKS_HOST",
+    default=None,
+    description="Host of the data platform's StarRocks FE, read by migrate_edx_data",
+)
+
+STARROCKS_PORT = get_int(
+    name="STARROCKS_PORT",
+    default=9030,
+    description="MySQL protocol port of the data platform's StarRocks FE",
+)
+
+STARROCKS_USER = get_string(
+    name="STARROCKS_USER",
+    default=None,
+    description="Username for StarRocks authentication",
+)
+
+STARROCKS_PASSWORD = get_string(
+    name="STARROCKS_PASSWORD",
+    default=None,
+    description="Password for StarRocks authentication",
+)
+
 VERIFIABLE_CREDENTIAL_SIGNER_URL = get_string(
     name="VERIFIABLE_CREDENTIAL_SIGNER_URL",
     default="",
@@ -1691,5 +1765,39 @@ MIT_LEARN_ATTACH_URL = get_string(
     description="The URL to use for generating contract attachment URLs for B2B.",
 )
 
+B2B_IDP_LOGIN_CLIENT_ID = get_string(
+    name="B2B_IDP_LOGIN_CLIENT_ID",
+    default=None,
+    description=(
+        "The Keycloak client ID used in the login link for a B2B identity"
+        " provider. It is the client of the app partner learners land in."
+    ),
+)
+
+B2B_IDP_LOGIN_REDIRECT_URI = get_string(
+    name="B2B_IDP_LOGIN_REDIRECT_URI",
+    default=None,
+    description=(
+        "Where Keycloak sends the browser after a login through a B2B identity"
+        " provider's login link. It is the API gateway login URL of the app"
+        " partner learners land in, and a valid redirect URI of"
+        " B2B_IDP_LOGIN_CLIENT_ID."
+    ),
+)
+
 if ECOMMERCE_DEFAULT_PAYMENT_GATEWAY == "None":  # noqa: F405
     ECOMMERCE_DEFAULT_PAYMENT_GATEWAY = MITOL_PAYMENT_GATEWAY_CYBERSOURCE
+
+# User location settings
+
+LOCATION_FORCE_COUNTRY = get_string(
+    name="LOCATION_FORCE_COUNTRY",
+    default="",
+    description="Force the system to resolve a user's location to this country code.",
+)
+
+LOCATION_FORCE_PROFILE_COUNTRY = get_bool(
+    name="LOCATION_FORCE_PROFILE_COUNTRY",
+    default=False,
+    description="Force the system to always resolve a user's location to the country set in their profile.",
+)

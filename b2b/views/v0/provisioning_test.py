@@ -1,9 +1,16 @@
 """Tests for the staff-only B2B provisioning API's HTTP surface."""
 
+from urllib.parse import parse_qs, urlsplit
+
 import faker
 import pytest
+from authlib.integrations.base_client.errors import OAuthError
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection as db_connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
-from requests.exceptions import HTTPError
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import HTTPError, Timeout
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -18,8 +25,13 @@ from b2b.constants import (
     PROVISIONING_ACTION_ONBOARDING_CHANGED,
 )
 from b2b.exceptions import AliasCollisionError, OrganizationNameCollisionError
-from b2b.factories import OrganizationIndexPageFactory, OrganizationPageFactory
+from b2b.factories import (
+    ContractPageFactory,
+    OrganizationIndexPageFactory,
+    OrganizationPageFactory,
+)
 from b2b.keycloak_admin_dataclasses import (
+    IdentityProviderMapperRepresentation,
     OrganizationDomainRepresentation,
     OrganizationRepresentation,
 )
@@ -29,7 +41,8 @@ from b2b.models import (
     OrganizationPage,
     OrganizationProvisioningAudit,
 )
-from b2b.provisioning import set_onboarding_state
+from b2b.provisioning import IDP_ATTRIBUTE_MAPPERS, set_onboarding_state
+from courses.factories import CourseRunFactory
 
 pytestmark = [pytest.mark.django_db]
 FAKE = faker.Faker()
@@ -59,6 +72,7 @@ def mocked_connection(mocker):
         redirect_url="https://learn.mit.edu/dashboard/organization/exampleu",
         domains=[OrganizationDomainRepresentation(name="example.edu", verified=True)],
     )
+    connection.client.list.return_value = []
     for target in (
         "b2b.views.v0.provisioning.KeycloakConnection",
         "b2b.provisioning.KeycloakConnection",
@@ -257,6 +271,108 @@ def test_patch_rejects_an_org_key_change(admin_drf_client):
     assert organization.name != "Renamed"
 
 
+@pytest.mark.parametrize("prefix", ["UAI+", "UA I"])
+def test_patch_rejects_a_prefix_that_breaks_a_course_key(
+    admin_drf_client, mocker, prefix
+):
+    """A corrected prefix gets the same key pattern check as one on create."""
+
+    update = mocker.patch("b2b.views.v0.provisioning.update_organization")
+    organization = OrganizationPageFactory.create(
+        org_key="EXAMPLEU", org_key_prefix="OLD_"
+    )
+
+    response = admin_drf_client.patch(
+        _organization_url(organization.org_key),
+        {"org_key_prefix": prefix},
+        format="json",
+    )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "org_key_prefix" in response.json()["errors"]
+    update.assert_not_called()
+
+
+@pytest.mark.zeal_allow("wagtailcore.Page", "get()")
+def test_patch_corrects_the_prefix_before_any_contract_run(admin_drf_client):
+    """org_key_prefix can change while nothing has been built from it."""
+
+    organization = OrganizationPageFactory.create(
+        org_key="EXAMPLEU", org_key_prefix="OLD_"
+    )
+
+    response = admin_drf_client.patch(
+        _organization_url(organization.org_key),
+        {"org_key_prefix": "NEW_"},
+        format="json",
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["org_key_prefix"] == "NEW_"
+    assert response.json()["contract_runs_exist"] is False
+    organization.refresh_from_db()
+    assert organization.org_key_prefix == "NEW_"
+
+
+def test_patch_refuses_a_prefix_change_after_a_contract_run(admin_drf_client):
+    """The refusal says why, so the dashboard can show it."""
+
+    organization = OrganizationPageFactory.create(
+        org_key="EXAMPLEU", org_key_prefix="OLD_"
+    )
+    CourseRunFactory.create().b2b_contracts.add(
+        ContractPageFactory.create(organization=organization)
+    )
+
+    response = admin_drf_client.patch(
+        _organization_url(organization.org_key),
+        {"org_key_prefix": "NEW_"},
+        format="json",
+    )
+
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert "course runs" in response.json()["detail"]
+    organization.refresh_from_db()
+    assert organization.org_key_prefix == "OLD_"
+
+
+@pytest.mark.parametrize(
+    ("run", "locked"),
+    [("linked", True), ("unlinked_with_prefix", True), (None, False)],
+)
+def test_organization_detail_reports_whether_contract_runs_exist(
+    admin_drf_client, run, locked
+):
+    """
+    The detail says whether the prefix is locked, and the list leaves it out.
+
+    A run unlinked from the contract still counts when its ID carries the
+    prefix. The list would have to look through every course run for each
+    row, so none of its queries may touch them.
+    """
+
+    organization = OrganizationPageFactory.create(
+        org_key="EXAMPLEU", org_key_prefix="UAI_"
+    )
+    contract = ContractPageFactory.create(organization=organization)
+    if run == "linked":
+        CourseRunFactory.create().b2b_contracts.add(contract)
+    elif run == "unlinked_with_prefix":
+        CourseRunFactory.create(courseware_id="course-v1:UAI_EXAMPLEU+CS101+1T1C2026")
+
+    detail = admin_drf_client.get(_organization_url(organization.org_key)).json()
+    with CaptureQueriesContext(db_connection) as list_queries:
+        (listed,) = admin_drf_client.get(_organizations_url()).json()["results"]
+
+    assert detail["contract_runs_exist"] is locked
+    assert "contract_runs_exist" not in listed
+    assert not [
+        query["sql"]
+        for query in list_queries.captured_queries
+        if "courses_courserun" in query["sql"]
+    ]
+
+
 def test_patch_updates_the_mutable_fields(admin_drf_client, mocker):
     """name, description, redirect_url and domains are all updatable."""
 
@@ -297,6 +413,82 @@ def test_patching_an_unprovisioned_organization_is_a_conflict(admin_drf_client):
 
     assert response.status_code == status.HTTP_409_CONFLICT
     assert "LEGACYU" in response.json()["detail"]
+
+
+def _logo_url(org_key):
+    return reverse(
+        "b2b:b2b-provisioning-organization-logo", kwargs={"org_key": org_key}
+    )
+
+
+@pytest.mark.zeal_allow("wagtailcore.Page", "get()")
+def test_put_logo_stores_it_without_keycloak(
+    admin_drf_client, logo_upload, mocked_connection
+):
+    """The logo is stored and returned as a URL, and Keycloak isn't asked."""
+
+    organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
+
+    response = admin_drf_client.put(
+        _logo_url(organization.org_key),
+        {"logo": logo_upload()},
+        format="multipart",
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    organization.refresh_from_db()
+    assert organization.logo.name.startswith("organization_logos/logo")
+    assert response.json()["logo"].endswith(organization.logo.url)
+    assert response.json()["domains"] is None
+    mocked_connection.organizations.get.assert_not_called()
+    assert OrganizationProvisioningAudit.objects.filter(
+        organization=organization
+    ).exists()
+
+
+def test_put_logo_rejects_a_file_that_is_not_an_image(admin_drf_client, logo_upload):
+    """A file Pillow can't open is a 400 and leaves the logo alone."""
+
+    organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
+    logo_upload()  # isolates MEDIA_ROOT
+
+    response = admin_drf_client.put(
+        _logo_url(organization.org_key),
+        {"logo": SimpleUploadedFile("logo.png", b"not an image")},
+        format="multipart",
+    )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "logo" in response.json()["errors"]
+    organization.refresh_from_db()
+    assert not organization.logo
+
+
+@pytest.mark.zeal_allow("wagtailcore.Page", "get()")
+def test_delete_logo_clears_it(admin_drf_client, logo_upload):
+    """DELETE removes the logo."""
+
+    organization = OrganizationPageFactory.create(
+        org_key="EXAMPLEU", logo=logo_upload()
+    )
+
+    response = admin_drf_client.delete(_logo_url(organization.org_key))
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["logo"] is None
+    organization.refresh_from_db()
+    assert not organization.logo
+
+
+@pytest.mark.parametrize("method", ["put", "delete"])
+def test_logo_is_staff_only(user_drf_client, method):
+    """A non-staff user cannot change an organization's logo."""
+
+    organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
+
+    response = getattr(user_drf_client, method)(_logo_url(organization.org_key))
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
 
 
 def test_set_onboarding_state(admin_drf_client):
@@ -729,6 +921,29 @@ def test_transition_rejects_skipping_testing(admin_drf_client):
     assert identity_provider.lifecycle_state == IDP_STATE_DRAFT
 
 
+def test_changing_a_pulumi_managed_idp_is_a_conflict(
+    admin_drf_client, mocked_connection
+):
+    """An IdP Pulumi still declares is a 409 naming it, and Keycloak isn't called."""
+
+    organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
+    identity_provider = _identity_provider(organization, state=IDP_STATE_ACTIVE)
+    identity_provider.pulumi_managed = True
+    identity_provider.save()
+
+    response = admin_drf_client.post(
+        _identity_provider_url(organization.org_key, "exampleu", suffix="transition"),
+        {"state": IDP_STATE_TESTING},
+        format="json",
+    )
+
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert "exampleu" in response.json()["detail"]
+    mocked_connection.identity_providers.update.assert_not_called()
+    identity_provider.refresh_from_db()
+    assert identity_provider.lifecycle_state == IDP_STATE_ACTIVE
+
+
 def test_transition_to_testing(admin_drf_client, mocker):
     """The allowed move writes both systems through the provisioning layer."""
 
@@ -921,12 +1136,27 @@ def test_list_organizations_filters_on_onboarding_state(staff_drf_client):
     assert [org["org_key"] for org in response.json()["results"]] == [live.org_key]
 
 
+REALM_URL_CASES = [
+    ("https://sso.example.mit.edu", "https://sso.example.mit.edu/realms/olapps"),
+    ("https://sso.example.mit.edu/", "https://sso.example.mit.edu/realms/olapps"),
+    (
+        "https://sso.example.mit.edu/auth",
+        "https://sso.example.mit.edu/auth/realms/olapps",
+    ),
+    (
+        "https://sso.example.mit.edu/auth/",
+        "https://sso.example.mit.edu/auth/realms/olapps",
+    ),
+]
+
+
+@pytest.mark.parametrize(("base_url", "realm_url"), REALM_URL_CASES)
 def test_identity_provider_includes_the_service_provider_details(
-    staff_drf_client, settings
+    staff_drf_client, settings, base_url, realm_url
 ):
     """An operator hands the partner these, so the API serves them."""
 
-    settings.KEYCLOAK_BASE_URL = "https://sso.example.mit.edu"
+    settings.KEYCLOAK_BASE_URL = base_url
     settings.KEYCLOAK_REALM_NAME = "olapps"
     organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
     _identity_provider(organization)
@@ -936,10 +1166,193 @@ def test_identity_provider_includes_the_service_provider_details(
     )
 
     assert response.json()["service_provider"] == {
-        "entity_id": "https://sso.example.mit.edu/realms/olapps",
-        "redirect_uri": "https://sso.example.mit.edu/realms/olapps/broker/exampleu/endpoint",
-        "metadata_url": "https://sso.example.mit.edu/realms/olapps/broker/exampleu/endpoint/descriptor",
+        "entity_id": realm_url,
+        "redirect_uri": f"{realm_url}/broker/exampleu/endpoint",
+        "metadata_url": f"{realm_url}/broker/exampleu/endpoint/descriptor",
     }
+
+
+@pytest.mark.parametrize(("base_url", "realm_url"), REALM_URL_CASES)
+def test_identity_provider_includes_a_login_url_with_its_alias_as_the_hint(
+    staff_drf_client, settings, base_url, realm_url
+):
+    """The gateway drops kc_idp_hint, so the link goes to Keycloak directly."""
+
+    settings.KEYCLOAK_BASE_URL = base_url
+    settings.KEYCLOAK_REALM_NAME = "olapps"
+    settings.B2B_IDP_LOGIN_CLIENT_ID = "learn-client"
+    settings.B2B_IDP_LOGIN_REDIRECT_URI = "https://api.learn.example.mit.edu/login"
+    organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
+    _identity_provider(organization)
+
+    response = staff_drf_client.get(
+        _identity_provider_url(organization.org_key, "exampleu")
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    login_url = urlsplit(response.json()["login_url"])
+    assert login_url._replace(query="").geturl() == (
+        f"{realm_url}/protocol/openid-connect/auth"
+    )
+    assert parse_qs(login_url.query) == {
+        "response_type": ["code"],
+        "client_id": ["learn-client"],
+        "redirect_uri": ["https://api.learn.example.mit.edu/login"],
+        "scope": ["openid profile email organization:*"],
+        "kc_idp_hint": ["exampleu"],
+    }
+
+
+def test_login_url_escapes_the_alias(settings):
+    """Nothing restricts an alias's characters, so it can't add parameters."""
+
+    settings.B2B_IDP_LOGIN_CLIENT_ID = "learn-client"
+    settings.B2B_IDP_LOGIN_REDIRECT_URI = "https://api.learn.example.mit.edu/login"
+
+    login_url = OrganizationIdentityProvider(alias="a&client_id=b").login_url
+
+    query = parse_qs(urlsplit(login_url).query)
+    assert query["kc_idp_hint"] == ["a&client_id=b"]
+    assert query["client_id"] == ["learn-client"]
+
+
+@pytest.mark.parametrize(
+    "unset", ["B2B_IDP_LOGIN_CLIENT_ID", "B2B_IDP_LOGIN_REDIRECT_URI"]
+)
+def test_identity_provider_has_no_login_url_without_a_login_client(
+    staff_drf_client, settings, unset
+):
+    """A link missing its client or redirect URI would fail at Keycloak."""
+
+    settings.B2B_IDP_LOGIN_CLIENT_ID = "learn-client"
+    settings.B2B_IDP_LOGIN_REDIRECT_URI = "https://api.learn.example.mit.edu/login"
+    setattr(settings, unset, None)
+    organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
+    _identity_provider(organization)
+
+    response = staff_drf_client.get(
+        _identity_provider_url(organization.org_key, "exampleu")
+    )
+
+    assert response.json()["login_url"] is None
+
+
+def _mapper(protocol, user_attribute, **source):
+    """A Keycloak attribute-importer mapper, as the admin API returns it."""
+
+    return IdentityProviderMapperRepresentation(
+        id=str(FAKE.uuid4()),
+        name=f"exampleu-{user_attribute}-mapper",
+        identity_provider_mapper=IDP_ATTRIBUTE_MAPPERS[protocol],
+        config={"user.attribute": user_attribute, **source},
+    )
+
+
+def test_identity_provider_detail_includes_its_saml_attribute_maps(
+    staff_drf_client, mocked_connection
+):
+    """An edit replaces the whole mapper set, so the form needs the current one."""
+
+    organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
+    _identity_provider(organization)
+    mocked_connection.client.list.return_value = [
+        _mapper(IDP_PROTOCOL_SAML, "email", **{"attribute.friendly.name": "mail"}),
+        _mapper(
+            IDP_PROTOCOL_SAML,
+            "firstName",
+            **{"attribute.name": "urn:oid:2.5.4.42"},
+        ),
+        _mapper(IDP_PROTOCOL_SAML, "lastName"),
+        IdentityProviderMapperRepresentation(
+            id=str(FAKE.uuid4()),
+            name="hardcoded-role",
+            identity_provider_mapper="oidc-hardcoded-role-idp-mapper",
+            config={"role": "partner"},
+        ),
+    ]
+
+    response = staff_drf_client.get(
+        _identity_provider_url(organization.org_key, "exampleu")
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["attribute_map"] == {"email": "mail"}
+    assert response.json()["attribute_name_map"] == {"firstName": "urn:oid:2.5.4.42"}
+
+
+def test_identity_provider_detail_includes_its_oidc_claim_map(
+    staff_drf_client, mocked_connection
+):
+    """OIDC has claims only, so they all arrive in attribute_map."""
+
+    organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
+    identity_provider = _identity_provider(organization)
+    identity_provider.protocol = IDP_PROTOCOL_OIDC
+    identity_provider.save()
+    mocked_connection.client.list.return_value = [
+        _mapper(IDP_PROTOCOL_OIDC, "email", claim="upn"),
+    ]
+
+    response = staff_drf_client.get(
+        _identity_provider_url(organization.org_key, "exampleu")
+    )
+
+    assert response.json()["attribute_map"] == {"email": "upn"}
+    assert response.json()["attribute_name_map"] == {}
+
+
+def test_identity_provider_detail_is_a_502_when_keycloak_fails(
+    staff_drf_client, mocked_connection
+):
+    """Maps we could not read must not look like an IdP with no mappers."""
+
+    organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
+    _identity_provider(organization)
+    mocked_connection.client.list.side_effect = HTTPError("boom")
+
+    response = staff_drf_client.get(
+        _identity_provider_url(organization.org_key, "exampleu")
+    )
+
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RequestsConnectionError("refused"),
+        Timeout("timed out"),
+        OAuthError("invalid_client"),
+    ],
+)
+def test_identity_provider_detail_is_a_502_when_keycloak_is_unreachable(
+    staff_drf_client, mocker, error
+):
+    """Bootstrapping the Keycloak client fails without an HTTPError."""
+
+    organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
+    _identity_provider(organization)
+    mocker.patch("b2b.provisioning.KeycloakConnection", side_effect=error)
+
+    response = staff_drf_client.get(
+        _identity_provider_url(organization.org_key, "exampleu")
+    )
+
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+
+
+def test_identity_provider_list_does_not_read_mappers(
+    staff_drf_client, mocked_connection
+):
+    """The list would cost a Keycloak call per identity provider."""
+
+    organization = OrganizationPageFactory.create(org_key="EXAMPLEU")
+    _identity_provider(organization)
+
+    response = staff_drf_client.get(_identity_providers_url(organization.org_key))
+
+    assert "attribute_map" not in response.json()[0]
+    mocked_connection.client.list.assert_not_called()
 
 
 def test_set_onboarding_state_records_who_did_it(staff_drf_client, staff_user):

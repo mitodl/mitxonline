@@ -15,7 +15,7 @@ from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models import Count, Q, TextChoices
+from django.db.models import Count, Exists, OuterRef, Q, TextChoices
 from django.utils.functional import cached_property
 from mitol.common.models import TimestampedModel
 from mitol.common.utils.datetime import now_in_utc
@@ -28,7 +28,6 @@ from reversion.models import Version
 from viewflow import this
 from viewflow.fsm import State
 
-from compliance.exceptions import ExportComplianceError
 from courses.models import CourseRun, PaidCourseRun, Program
 from courses.utils import is_contract_order, is_uai_order, is_xpro_order
 from ecommerce.constants import (
@@ -154,10 +153,13 @@ class Basket(TimestampedModel):
 
     def has_user_blocked_products(self, user):
         """
-        Return true if any of the courses in the basket block user's country,
-        or the user failed the export compliance check.
+        Return true if any of the courses in the basket block user's country.
+
+        The export compliance check runs first, and its failures are raised
+        rather than reported as a country block, so callers can tell them apart.
 
         Raises:
+            ExportComplianceError: if the user failed the export compliance check
             ExportComplianceDataError: if the user's profile can't be checked
         """
         basket_items = self.basket_items.prefetch_related("product")
@@ -174,12 +176,9 @@ class Basket(TimestampedModel):
                 _verify_exports_compliance_for_enrollment,
             )
 
-            try:
-                _verify_exports_compliance_for_enrollment(
-                    user, basket_items[0].product.purchasable_object
-                )
-            except ExportComplianceError:
-                return True
+            _verify_exports_compliance_for_enrollment(
+                user, basket_items[0].product.purchasable_object
+            )
 
         return any(
             [  # noqa: C419
@@ -954,7 +953,8 @@ class OrderFlow:
             reason=reason,
         )
 
-        send_order_refund_email.delay(self.order.id)
+        # Queue after commit so the worker can see the refund transaction.
+        transaction.on_commit(lambda: send_order_refund_email.delay(self.order.id))
 
         return refund_transaction
 
@@ -1148,15 +1148,18 @@ class Order(TimestampedModel):
     @cached_property
     def is_b2b_order(self):
         """
-        Return True if any purchased run belongs to a B2B contract.
+        Return True if any line item belongs to a B2B contract.
 
         Reads the line's denormalized `purchased_object` rather than resolving
         `product.purchasable_object` through reversion. The two identify the same
         object: `Line` rows are created with `purchased_object_id` and
         `purchased_content_type_id` copied straight off the product, and that
         triple is the line's uniqueness constraint.
+
+        ``OrderHistoryViewSet`` annotates this same name with
+        ``b2b_order_exists()`` so a page of orders doesn't query per row.
         """
-        return any(run.b2b_contract_id for run in self.purchased_runs)
+        return any(line.b2b_contract for line in self.lines.all())
 
     @cached_property
     def funds_fulfilled_redemption(self):
@@ -1249,6 +1252,31 @@ class Order(TimestampedModel):
             else OrderRefundStatus.WINDOW_CLOSED
         )
 
+    @property
+    def is_auto_refund_eligible(self):
+        """
+        True when a refund request for this order can be approved and refunded
+        without a person reviewing it: fulfilled, not B2B, inside the refund
+        window, and none of the cases that need a decision.
+
+        Those are an order that received a paid-amount-off ("complete your
+        program") discount, and one that funded such a discount on another
+        order. Whether the payment can be refunded through the gateway is
+        checked separately, in `auto_refund_request`. Program orders are held back too: refunding
+        them with unenrollment mishandles nested programs (hq#13818), so they
+        stay manual until that is fixed.
+        """
+        return (
+            self.state == OrderStatus.FULFILLED
+            and not self.is_b2b_order
+            and self.is_within_refund_window
+            and not self.purchased_programs
+            and not self.discounts.filter(
+                redeemed_discount__discount_type=DISCOUNT_TYPE_PAID_AMOUNT_OFF
+            ).exists()
+            and not self.funds_fulfilled_redemption
+        )
+
     def _generate_reference_number(self):
         return f"{REFERENCE_NUMBER_PREFIX}{settings.ENVIRONMENT}-{self.id}"
 
@@ -1261,6 +1289,30 @@ class Order(TimestampedModel):
             for line in self.lines.all()
             if isinstance(line.purchased_object, CourseRun)
         ]
+
+    @property
+    def enrolled_paid_runs(self):
+        """
+        Return the CourseRuns whose enrollments this order's payment covers.
+
+        The order line stays fixed to the run bought at checkout, but the
+        PaidCourseRun moves to the new run on deferral, so both are included.
+        Runs also paid for by another fulfilled order are excluded so a refund
+        doesn't revoke a separately purchased seat.
+        """
+        runs = {run.id: run for run in self.purchased_runs}
+        for paid_run in self.paid_course_runs.select_related("course_run"):
+            runs.setdefault(paid_run.course_run_id, paid_run.course_run)
+        still_paid_run_ids = set(
+            PaidCourseRun.objects.filter(
+                user_id=self.purchaser_id,
+                course_run_id__in=runs,
+                order__state=OrderStatus.FULFILLED,
+            )
+            .exclude(order_id=self.pk)
+            .values_list("course_run_id", flat=True)
+        )
+        return [run for run_id, run in runs.items() if run_id not in still_paid_run_ids]
 
     @property
     def purchased_programs(self):
@@ -1537,6 +1589,16 @@ def _product_from_version(version):
     )
 
 
+def b2b_order_exists() -> Exists:
+    """
+    The question ``Order.is_b2b_order`` asks, as an ``Exists`` for annotating
+    an Order queryset under that same name.
+    """
+    return Exists(
+        Line.objects.filter(order_id=OuterRef("pk"), b2b_contract__isnull=False)
+    )
+
+
 class Line(TimestampedModel):
     """A line in an Order."""
 
@@ -1644,17 +1706,6 @@ class Line(TimestampedModel):
         """
         return self.discounted_unit_price.quantize(Decimal("0.01"))
 
-    def record_b2b_contract(self, contract):
-        """
-        Record the contract this line is bought under and save it.
-
-        Skips the write when the contract is unchanged.
-        """
-        contract_id = contract.id if contract else None
-        if self.b2b_contract_id != contract_id:
-            self.b2b_contract_id = contract_id
-            self.save(update_fields=["b2b_contract", "updated_on"])
-
     def record_discounted_unit_price(self):
         """
         Record the post-discount unit price and save it.
@@ -1678,7 +1729,24 @@ class Line(TimestampedModel):
 
     @cached_property
     def product(self):
-        return _product_from_version(self.product_version)
+        product = _product_from_version(self.product_version)
+        # A line's `purchased_object` and its product's `purchasable_object`
+        # are expected to be the same row: the app copies the line's ids off
+        # the product. The product is rebuilt from a snapshot, so only the
+        # line's can be prefetched. If it has been, give it to the product so
+        # reading it there costs no query. The ids can differ when the
+        # snapshot is not the product's current state (a line re-pinned to an
+        # older Version, a product repointed without recording one), and
+        # assigning would overwrite the snapshot's ids, so those are skipped.
+        purchased_object_field = self._meta.get_field("purchased_object")
+        if (
+            purchased_object_field.is_cached(self)
+            and self.purchased_object is not None
+            and (self.purchased_content_type_id, self.purchased_object_id)
+            == (product.content_type_id, product.object_id)
+        ):
+            product.purchasable_object = self.purchased_object
+        return product
 
     @cached_property
     def product_content_type(self):

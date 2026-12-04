@@ -6,7 +6,12 @@ from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_STRIPE,
 )
 
-from courses.constants import CONTENT_TYPE_MODEL_COURSE, CONTENT_TYPE_MODEL_PROGRAM
+from courses.constants import (
+    CONTENT_TYPE_MODEL_COURSE,
+    CONTENT_TYPE_MODEL_COURSERUN,
+    CONTENT_TYPE_MODEL_PROGRAM,
+    CONTENT_TYPE_MODEL_PROGRAMRUN,
+)
 
 REFERENCE_NUMBER_PREFIX = "mitxonline-"
 
@@ -49,6 +54,12 @@ ALL_DISCOUNT_SOURCE_TYPES = [
     CONTENT_TYPE_MODEL_PROGRAM,
 ]
 DISCOUNT_SOURCE_TYPES = list(zip(ALL_DISCOUNT_SOURCE_TYPES, ALL_DISCOUNT_SOURCE_TYPES))
+
+# The `type` each purchasable_object variant publishes, as one-value choice
+# sets so the OpenAPI enum component for each can be named (ENUM_NAME_OVERRIDES).
+COURSERUN_PURCHASABLE_OBJECT_TYPES = [(CONTENT_TYPE_MODEL_COURSERUN,) * 2]
+PROGRAMRUN_PURCHASABLE_OBJECT_TYPES = [(CONTENT_TYPE_MODEL_PROGRAMRUN,) * 2]
+PROGRAM_PURCHASABLE_OBJECT_TYPES = [(CONTENT_TYPE_MODEL_PROGRAM,) * 2]
 
 REDEMPTION_TYPE_ONE_TIME = "one-time"
 REDEMPTION_TYPE_ONE_TIME_PER_USER = "one-time-per-user"
@@ -176,20 +187,41 @@ GEOLOCATION_TYPES = [
 ]
 GEOLOCATION_CHOICES = zip(GEOLOCATION_TYPES, GEOLOCATION_TYPES)
 
+CHECKOUT_RESULT_CALLBACK_ROUTE = "checkout-result-callback"
+CHECKOUT_RESULT_SUCCESS_ROUTE = "checkout-result-success"
+CHECKOUT_RESULT_CANCEL_ROUTE = "checkout-result-cancel"
+# Routes that take the order reference number as a URL parameter.
+CHECKOUT_RESULT_ROUTES_WITH_REFERENCE = {
+    CHECKOUT_RESULT_SUCCESS_ROUTE,
+    CHECKOUT_RESULT_CANCEL_ROUTE,
+}
+
+# CyberSource POSTs a signed payload (which includes our reference number) back
+# to the callback route, so it keeps using that. Stripe only redirects the
+# user back with a GET, so it gets separate success and cancel routes.
 CHECKOUT_SUCCESS_ROUTE_MAP = {
-    "None": "checkout-result-callback",
-    MITOL_PAYMENT_GATEWAY_CYBERSOURCE: "checkout-result-callback",
-    MITOL_PAYMENT_GATEWAY_STRIPE: "checkout-result-callback",
+    "None": CHECKOUT_RESULT_CALLBACK_ROUTE,
+    MITOL_PAYMENT_GATEWAY_CYBERSOURCE: CHECKOUT_RESULT_CALLBACK_ROUTE,
+    MITOL_PAYMENT_GATEWAY_STRIPE: CHECKOUT_RESULT_SUCCESS_ROUTE,
 }
 CHECKOUT_CANCEL_ROUTE_MAP = {
-    "None": "checkout-result-callback",
-    MITOL_PAYMENT_GATEWAY_CYBERSOURCE: "checkout-result-callback",
-    MITOL_PAYMENT_GATEWAY_STRIPE: "checkout-result-callback",
+    "None": CHECKOUT_RESULT_CALLBACK_ROUTE,
+    MITOL_PAYMENT_GATEWAY_CYBERSOURCE: CHECKOUT_RESULT_CALLBACK_ROUTE,
+    MITOL_PAYMENT_GATEWAY_STRIPE: CHECKOUT_RESULT_CANCEL_ROUTE,
 }
+
+# Signs the order reference number in the Stripe cancel URL.
+CHECKOUT_CANCEL_SIGNING_SALT = "ecommerce.stripe-checkout-cancel"
 
 STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION = "Initial CheckoutSession"
 
 STRIPE_OBJECT_CHECKOUT_SESSION = "checkout.session"
+
+# Our cancel reason for a session that expired without being paid.
+STRIPE_CANCEL_REASON_EXPIRED_UNPAID = "expired-unpaid"
+
+# Stripe's error code for an object it has no record of.
+STRIPE_ERROR_CODE_RESOURCE_MISSING = "resource_missing"
 
 STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED = "checkout.session.completed"
 STRIPE_EVENT_CHECKOUT_SESSION_EXPIRED = "checkout.session.expired"
@@ -231,7 +263,8 @@ STRIPE_CHECKOUT_SESSION_STATUS_OPEN = "open"
 
 STRIPE_PAYMENT_INTENT_STATUS_PROCESSING = "processing"
 STRIPE_PAYMENT_INTENT_STATUS_SUCCEEDED = "succeeded"
-STRIPE_PAYMENT_INTENT_STATUS_CANCELLED = "cancelled"
+# Stripe spells this "canceled".
+STRIPE_PAYMENT_INTENT_STATUS_CANCELLED = "canceled"
 STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_ACTION = "requires_action"
 STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_CAPTURE = "requires_capture"
 STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_CONFIRMATION = "requires_confirmation"

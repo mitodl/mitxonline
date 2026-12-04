@@ -7,6 +7,7 @@ import {
   USER_MSG_COOKIE_NAME,
   USER_MSG_TYPE_COMPLETED_AUTH,
   USER_MSG_TYPE_ENROLL_BLOCKED,
+  USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
   USER_MSG_TYPE_ENROLL_DUPLICATED,
   USER_MSG_TYPE_ENROLL_FAILED,
   USER_MSG_TYPE_ENROLLED,
@@ -14,8 +15,7 @@ import {
   USER_MSG_TYPE_PAYMENT_CANCELLED,
   USER_MSG_TYPE_PAYMENT_ERROR,
   USER_MSG_TYPE_PAYMENT_ERROR_UNKNOWN,
-  USER_MSG_TYPE_PAYMENT_ACCEPTED,
-  USER_MSG_TYPE_PAYMENT_ACCEPTED_NO_VALUE,
+  USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
   USER_MSG_TYPE_PAYMENT_REVIEW,
   USER_MSG_TYPE_COURSE_NON_UPGRADABLE,
   USER_MSG_TYPE_DISCOUNT_INVALID,
@@ -62,6 +62,14 @@ export function parseStoredUserMessage(
     msgText =
         "We're sorry, your country is currently blocked from enrolling in this course."
     break
+  case USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED:
+    alertType = ALERT_TYPE_DANGER
+    msgText = `Unable to complete enrollment. Please contact support at ${
+      SETTINGS.support_email
+    }${
+      userMsgJson.code ? ` and mention error code ${userMsgJson.code}` : ""
+    }.`
+    break
   case USER_MSG_TYPE_PROFILE_INCOMPLETE:
     alertType = ALERT_TYPE_DANGER
     msgText =
@@ -105,17 +113,10 @@ export function parseStoredUserMessage(
     alertType = ALERT_TYPE_SUCCESS
     msgText = "Payment is pending review."
     break
-  case USER_MSG_TYPE_PAYMENT_ACCEPTED:
+  case USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING:
     alertType = ALERT_TYPE_SUCCESS
-    msgText = userMsgJson.run ?
-      `Success! You are now enrolled for the paid version of ${userMsgJson.run}.` :
-      null
-    break
-  case USER_MSG_TYPE_PAYMENT_ACCEPTED_NO_VALUE:
-    alertType = ALERT_TYPE_SUCCESS
-    msgText = userMsgJson.run ?
-      `Success! You are now enrolled for the certificate version of ${userMsgJson.run}.` :
-      null
+    msgText =
+        "Thank you! Your payment is being processed. Your enrollment will be updated once it is complete."
     break
   case USER_MSG_TYPE_DISCOUNT_INVALID:
     alertType = ALERT_TYPE_DANGER

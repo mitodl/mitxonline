@@ -17,15 +17,18 @@ wizard (C2) gets its own permission class scoped by invite token.
 import logging
 
 import django_filters
+from authlib.integrations.base_client.errors import OAuthError
+from django.db import transaction
 from django.db.models import Prefetch, Q
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
 from opaque_keys import InvalidKeyError
-from requests.exceptions import HTTPError
+from requests.exceptions import RequestException
 from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound
+from rest_framework.parsers import MultiPartParser
 from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 from rest_framework_extensions.mixins import NestedViewSetMixin
@@ -34,6 +37,7 @@ from b2b.constants import ONBOARDING_STATE_CHOICES
 from b2b.contracts import (
     add_contract_variant_set,
     add_courseware_to_contract,
+    clear_sheet_locations,
     create_contract,
     expire_unused_enrollment_codes,
     get_contract_setup_status,
@@ -41,13 +45,17 @@ from b2b.contracts import (
     queue_enrollment_code_check_if_required,
     remove_courseware_from_contract,
     retry_contract_setup,
+    set_contract_program_order,
     sync_contract_variants,
     update_contract_variant_set,
 )
 from b2b.exceptions import (
     AliasCollisionError,
+    ContractProgramOrderError,
     ContractVariantError,
+    IdentityProviderPulumiManagedError,
     InvalidLifecycleTransitionError,
+    OrganizationKeyPrefixInUseError,
     OrganizationNameCollisionError,
     OrganizationNotProvisionedError,
     OrphanedKeycloakOrganizationError,
@@ -64,9 +72,11 @@ from b2b.provisioning import (
     create_identity_provider,
     create_organization,
     delete_identity_provider,
+    get_identity_provider_attribute_maps,
     parse_identity_provider_metadata,
     refresh_identity_provider_metadata,
     set_onboarding_state,
+    set_organization_logo,
     transition_identity_provider,
     update_identity_provider,
     update_organization,
@@ -78,6 +88,7 @@ from b2b.serializers.v0.manager import (
 )
 from b2b.serializers.v0.provisioning import (
     ContractCoursewareSerializer,
+    ContractProgramOrderSerializer,
     ContractSetupStatusSerializer,
     ContractVariantSetSerializer,
     ContractVariantSyncSerializer,
@@ -88,11 +99,14 @@ from b2b.serializers.v0.provisioning import (
     CreateOrganizationSerializer,
     ExpiredEnrollmentCodeSerializer,
     IdentityProviderTransitionSerializer,
+    OrganizationIdentityProviderDetailSerializer,
     OrganizationIdentityProviderSerializer,
+    OrganizationLogoSerializer,
     OrganizationOnboardingSerializer,
     OrganizationProvisioningAuditSerializer,
     ParseMetadataSerializer,
     ProvisionedContractSerializer,
+    ProvisionedOrganizationDetailSerializer,
     ProvisionedOrganizationSerializer,
     RemoveContractCoursewareSerializer,
     RemovedContractRunSerializer,
@@ -134,6 +148,8 @@ class ProvisioningExceptionMixin:
         if isinstance(
             exc,
             AliasCollisionError
+            | IdentityProviderPulumiManagedError
+            | OrganizationKeyPrefixInUseError
             | OrganizationNameCollisionError
             | OrganizationNotProvisionedError,
         ):
@@ -145,7 +161,10 @@ class ProvisioningExceptionMixin:
                 {"detail": str(exc)},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
-        if isinstance(exc, HTTPError):
+        # RequestException covers HTTPError as well as a connection error or a
+        # timeout, and bootstrapping the client raises OAuthError when the
+        # token request fails.
+        if isinstance(exc, RequestException | OAuthError):
             log.exception("Keycloak call failed during provisioning")
             return Response(
                 {"detail": "The Keycloak admin API call failed."},
@@ -195,6 +214,13 @@ class OrganizationProvisioningViewSet(
     filter_backends = [django_filters.rest_framework.DjangoFilterBackend]
     filterset_class = ProvisionedOrganizationFilterSet
 
+    def get_serializer_class(self):
+        """Use the detail serializer for every response about one organization."""
+
+        if self.action == "list":
+            return ProvisionedOrganizationSerializer
+        return ProvisionedOrganizationDetailSerializer
+
     def _with_keycloak(self, organization, connection=None):
         """
         Attach the organization's live Keycloak representation to the instance.
@@ -229,7 +255,7 @@ class OrganizationProvisioningViewSet(
     @extend_schema(
         request=CreateOrganizationSerializer,
         responses={
-            201: ProvisionedOrganizationSerializer,
+            201: ProvisionedOrganizationDetailSerializer,
             409: DetailSerializer,
             502: DetailSerializer,
         },
@@ -259,7 +285,10 @@ class OrganizationProvisioningViewSet(
         )
 
     @extend_schema(
-        responses={200: ProvisionedOrganizationSerializer, 502: DetailSerializer}
+        responses={
+            200: ProvisionedOrganizationDetailSerializer,
+            502: DetailSerializer,
+        }
     )
     def retrieve(self, request, org_key=None):  # noqa: ARG002
         """Return an organization, including what Keycloak currently holds."""
@@ -271,8 +300,9 @@ class OrganizationProvisioningViewSet(
     @extend_schema(
         request=UpdateOrganizationSerializer,
         responses={
-            200: ProvisionedOrganizationSerializer,
+            200: ProvisionedOrganizationDetailSerializer,
             400: DetailSerializer,
+            409: DetailSerializer,
             502: DetailSerializer,
         },
     )
@@ -295,6 +325,46 @@ class OrganizationProvisioningViewSet(
         return Response(
             self.get_serializer(self._with_keycloak(organization, connection)).data
         )
+
+    @extend_schema(
+        request={"multipart/form-data": OrganizationLogoSerializer},
+        responses={200: ProvisionedOrganizationDetailSerializer},
+    )
+    @action(detail=True, methods=["put"], parser_classes=[MultiPartParser])
+    def logo(self, request, org_key=None):  # noqa: ARG002
+        """
+        Replace the organization's logo.
+
+        The logo is stored only in MITx Online, so this works for an
+        organization with no Keycloak record, and the response does not read
+        domains or redirect_url from Keycloak (they are null, as in the list).
+        """
+
+        organization = self.get_object()
+
+        request_serializer = OrganizationLogoSerializer(data=request.data)
+        request_serializer.is_valid(raise_exception=True)
+
+        organization = set_organization_logo(
+            organization,
+            request_serializer.validated_data["logo"],
+            actor=request.user,
+        )
+
+        return Response(self.get_serializer(organization).data)
+
+    @extend_schema(
+        request=None, responses={200: ProvisionedOrganizationDetailSerializer}
+    )
+    @logo.mapping.delete
+    def delete_logo(self, request, org_key=None):  # noqa: ARG002
+        """Remove the organization's logo."""
+
+        organization = set_organization_logo(
+            self.get_object(), None, actor=request.user
+        )
+
+        return Response(self.get_serializer(organization).data)
 
     @extend_schema(
         request=SetOnboardingStateSerializer,
@@ -403,11 +473,24 @@ class IdentityProviderProvisioningViewSet(
 
         return Response(self.get_serializer(self.get_queryset(), many=True).data)
 
-    @extend_schema(responses={200: OrganizationIdentityProviderSerializer})
+    @extend_schema(
+        responses={
+            200: OrganizationIdentityProviderDetailSerializer,
+            502: DetailSerializer,
+        }
+    )
     def retrieve(self, request, alias=None, **kwargs):  # noqa: ARG002
-        """Return a single identity provider."""
+        """Return an identity provider, including its attribute mappers."""
 
-        return Response(self.get_serializer(self.get_object()).data)
+        identity_provider = self.get_object()
+        (
+            identity_provider.attribute_map,
+            identity_provider.attribute_name_map,
+        ) = get_identity_provider_attribute_maps(identity_provider)
+
+        return Response(
+            OrganizationIdentityProviderDetailSerializer(identity_provider).data
+        )
 
     @extend_schema(
         request=CreateIdentityProviderSerializer,
@@ -638,14 +721,23 @@ class ContractProvisioningViewSet(NestedViewSetMixin, viewsets.GenericViewSet):
         Update a contract.
 
         Queues the enrollment code check for a contract that uses codes, so a
-        changed price, seat cap or membership type reaches its codes.
+        changed price, seat cap or membership type reaches its codes. A changed
+        Google Sheet or tab gets the codes written out to it from scratch.
         """
 
+        contract = self.get_object()
+        sheet_before = (contract.google_sheet_target, contract.google_sheet_target_tab)
         request_serializer = UpdateContractSerializer(
-            self.get_object(), data=request.data, partial=True
+            contract, data=request.data, partial=True
         )
         request_serializer.is_valid(raise_exception=True)
-        contract = request_serializer.save()
+        with transaction.atomic():
+            contract = request_serializer.save()
+            if sheet_before != (
+                contract.google_sheet_target,
+                contract.google_sheet_target_tab,
+            ):
+                clear_sheet_locations(contract)
 
         # The queryset prefetches contract_programs, and that cache is stale
         # once the instance has been saved, so the response would serialize
@@ -657,6 +749,38 @@ class ContractProvisioningViewSet(NestedViewSetMixin, viewsets.GenericViewSet):
         queue_enrollment_code_check_if_required(contract)
 
         return Response(self.get_serializer(contract).data)
+
+    @extend_schema(
+        request=ContractProgramOrderSerializer,
+        responses={200: ProvisionedContractSerializer, 400: DetailSerializer},
+    )
+    @action(detail=True, methods=["post"], url_path="programs/order")
+    def order_programs(self, request, pk=None, **kwargs):  # noqa: ARG002
+        """
+        Put the contract's programs in order.
+
+        The list must name each of the contract's programs once. Add and
+        remove programs with the courseware routes.
+        """
+
+        contract = self.get_object()
+        request_serializer = ContractProgramOrderSerializer(data=request.data)
+        request_serializer.is_valid(raise_exception=True)
+
+        try:
+            set_contract_program_order(
+                contract, request_serializer.validated_data["programs"]
+            )
+        except ContractProgramOrderError:
+            return Response(
+                {"detail": "The order must list each of the contract's programs once."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Re-read so the response has the new order, prefetched.
+        return Response(
+            self.get_serializer(self.get_queryset().get(pk=contract.pk)).data
+        )
 
     @extend_schema(
         request=ContractCoursewareSerializer,

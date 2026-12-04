@@ -21,7 +21,9 @@ pytestmark = [pytest.mark.django_db]
 def _create_run_with_product_and_discount(contract, *, with_enrollment=False):
     """Helper to create a B2B run, product, discount, and optional enrollment."""
 
-    run = CourseRunFactory.create(b2b_contract=contract, live=True, enrollment_end=None)
+    run = CourseRunFactory.create(
+        b2b_contracts=[contract], live=True, enrollment_end=None
+    )
     product = ProductFactory.create(purchasable_object=run, is_active=True)
     discount = DiscountFactory.create()
     DiscountProduct.objects.create(discount=discount, product=product)
@@ -60,7 +62,7 @@ def test_b2b_courseware_remove_run_without_enrollments_unlinks_and_deactivates(m
     )
 
     # Sanity checks
-    assert run.b2b_contract == contract
+    assert run.contract_group_ids == {contract.id}
     assert product.is_active is True
     assert DiscountProduct.objects.filter(product=product).exists()
     assert Discount.objects.filter(id=discount.id).exists()
@@ -73,7 +75,7 @@ def test_b2b_courseware_remove_run_without_enrollments_unlinks_and_deactivates(m
     # Run should be deactivated and unlinked
     assert run.live is False
     assert run.enrollment_end is not None
-    assert run.b2b_contract is None
+    assert run.contract_group_ids == set()
 
     # Product should be deactivated
     assert product.is_active is False
@@ -99,7 +101,7 @@ def test_b2b_courseware_remove_run_with_enrollments_keeps_contract_and_deactivat
     )
 
     # Sanity checks
-    assert run.b2b_contract == contract
+    assert run.contract_group_ids == {contract.id}
     assert product.is_active is True
     assert DiscountProduct.objects.filter(product=product).exists()
     assert Discount.objects.filter(id=discount.id).exists()
@@ -112,7 +114,7 @@ def test_b2b_courseware_remove_run_with_enrollments_keeps_contract_and_deactivat
     # Run should be deactivated but still linked to the contract
     assert run.live is False
     assert run.enrollment_end is not None
-    assert run.b2b_contract == contract
+    assert run.contract_group_ids == {contract.id}
 
     # Product should be deactivated
     assert product.is_active is False
@@ -177,3 +179,31 @@ def test_b2b_courseware_remove_run_does_not_delete_used_discount_contract_attach
     ).exists()
 
     assert Discount.objects.filter(id=discount.id).exists()
+
+
+@pytest.mark.parametrize("variant_args", [[], ["--variant", "zz"]])
+def test_b2b_courseware_add_import_with_no_variant_selection_imports_nothing(
+    mocker, variant_args
+):
+    """No variant sets, or a --variant matching none, imports and creates nothing."""
+
+    mock_import = mocker.patch("courses.api.import_courserun_from_edx")
+    contract = ContractPageFactory.create()
+    if not variant_args:
+        contract.variant_options.all().delete()
+    err = StringIO()
+
+    call_command(
+        "b2b_courseware",
+        "add",
+        "--import",
+        "Engineering",
+        *variant_args,
+        str(contract.id),
+        "course-v1:MITx+6.00x+2T2023",
+        stderr=err,
+    )
+
+    mock_import.assert_not_called()
+    assert "No usable source run for course-v1:MITx+6.00x+2T2023" in err.getvalue()
+    assert not contract.get_course_runs().exists()
