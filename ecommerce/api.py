@@ -1934,17 +1934,23 @@ def apply_discount_to_basket(
     - The discount is not a discount marked as financial assistance
       (``payment_type``), unless allow_finaid is set
     - The discount prices some basket item at or below that item's current
-      discounted price
+      discounted price (comparing line totals, so quantity counts)
+    - The discount doesn't replace a contract's code while a basket item is
+      tied to that contract, unless it's a code for the same contract: checkout
+      rejects an item tied to a paid contract without its code
+      (``b2b.api.validate_basket_for_b2b_purchase``)
 
     For the single-item baskets checkout builds -- ``_create_basket_from_product``
     and ``create_basket_with_products`` in ecommerce/views/v0 empty the basket
     before adding, unless ENABLE_MULTIPLE_CART_ITEMS is on, which it is not by
     default -- the cheapest applicable discount wins whatever order the
-    candidates arrive in: no class of discount outranks another, so a user-tied
-    discount, a financial assistance tier discount, an automatic discount and a
-    typed-in code all compete on price alone, and a candidate that ties the
-    applied price replaces it, which is why the basket view applies the code the
-    learner typed in last. With several items the rule is bullet 3 exactly: a
+    candidates arrive in, except that a tied contract's code stays (bullet 4):
+    otherwise no class of discount outranks another, so a user-tied discount, a
+    financial assistance tier discount, an automatic discount and a typed-in
+    code all compete on price alone, and a candidate that ties the applied price
+    replaces it, which is why the basket view applies the code the learner typed
+    in last. Those views tie an item to a contract only after every other
+    discount is applied. With several items bullet 3 applies as written: a
     candidate is kept when it prices *some* item at or below the applied price,
     so which candidates survive, and the basket total, depend on the order they
     arrive in.
@@ -1959,10 +1965,22 @@ def apply_discount_to_basket(
         allow_finaid (bool): Allow a financial assistance discount through.
     Returns:
         DiscountApplication: APPLIED if the basket now carries the discount,
-        NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3.
+        NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3
+        or 4.
     """
     if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
         return DiscountApplication.NOT_VALID
+
+    if (
+        basket.discounts.filter(
+            redeemed_discount__b2b_contract__in=basket.basket_items.values(
+                "b2b_contract"
+            )
+        )
+        .exclude(redeemed_discount__b2b_contract=discount.b2b_contract_id)
+        .exists()
+    ):
+        return DiscountApplication.NOT_BETTER
 
     defaults = {
         "redeemed_discount": discount,
@@ -1974,7 +1992,12 @@ def apply_discount_to_basket(
 
         for item in basket.basket_items.all():
             test_price = discount.discount_product(item.product, basket.user)
-            if test_price is not None and item.discounted_price >= test_price:
+            # discounted_price is the line total, rounded per unit.
+            if (
+                test_price is not None
+                and item.discounted_price
+                >= test_price.quantize(Decimal("0.01")) * item.quantity
+            ):
                 found_better = True
                 break
 

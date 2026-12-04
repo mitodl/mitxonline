@@ -1953,6 +1953,27 @@ def test_apply_discount_to_basket(user, new_amount, is_valid, expected):
     assert basket.discounts.get().redeemed_discount == applied
 
 
+def test_apply_discount_to_basket_compares_line_totals(user):
+    """A weaker discount doesn't win on a multi-unit line."""
+    basket, _ = Basket.objects.get_or_create(user=user)
+    BasketItem.objects.create(
+        basket=basket, product=ProductFactory.create(), quantity=2
+    )
+    existing_discount = UnlimitedUseDiscountFactory.create(
+        amount=50, discount_type="percent-off"
+    )
+    BasketDiscount.objects.create(
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+        redeemed_discount=existing_discount,
+        redeemed_basket=basket,
+    )
+    weaker = UnlimitedUseDiscountFactory.create(amount=10, discount_type="percent-off")
+
+    assert apply_discount_to_basket(basket, weaker) == DiscountApplication.NOT_BETTER
+    assert basket.discounts.get().redeemed_discount == existing_discount
+
+
 def test_apply_discount_to_basket_prefers_a_full_credit_discount(user):
     """A discount that prices the item at $0.00 must win the best-price comparison."""
     run = CourseRunFactory.create()

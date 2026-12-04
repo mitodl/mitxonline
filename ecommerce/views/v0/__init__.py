@@ -211,7 +211,6 @@ def add_discount_to_basket(request):
     Returns:
         Response: HTTP response
     """
-    basket = establish_basket(request)
     discount_code = request.query_params.get("discount_code")
     # A real code that isn't valid for this basket gets the same response as
     # an unknown one, so this endpoint doesn't confirm that a single-use or
@@ -227,20 +226,24 @@ def add_discount_to_basket(request):
         return not_found
 
     try:
-        result = apply_discount_to_basket(basket, discount)
+        # The lock makes concurrent submissions compare against each other's
+        # result, so a weaker code can't overwrite a stronger one, and keeps
+        # the response's basket the one this request's result describes.
+        with transaction.atomic():
+            basket = establish_basket_for_request(request, for_update=True)
+            result = apply_discount_to_basket(basket, discount)
+            if result == DiscountApplication.NOT_VALID:
+                return not_found
+            data = AddDiscountResponseSerializer(
+                basket, context={"discount_result": result}
+            ).data
     except ValueError:
         return Response(
             {"error": "An error occurred while applying the discount."},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    if result == DiscountApplication.NOT_VALID:
-        return not_found
-
-    return Response(
-        AddDiscountResponseSerializer(basket, context={"discount_result": result}).data,
-        status=status.HTTP_200_OK,
-    )
+    return Response(data, status=status.HTTP_200_OK)
 
 
 def _create_basket_from_product(
