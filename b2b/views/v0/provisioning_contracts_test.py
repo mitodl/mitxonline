@@ -260,6 +260,7 @@ def test_contract_description_keeps_only_rich_text_markup(admin_drf_client):
 SHEET_URL = "https://docs.google.com/spreadsheets/d/abc123/edit"
 
 
+@pytest.mark.zeal_allow("b2b.ContractPage", "get()")
 def test_create_contract_with_welcome_content_and_sheet(admin_drf_client):
     """The extra welcome message and the Google Sheet are set on create."""
 
