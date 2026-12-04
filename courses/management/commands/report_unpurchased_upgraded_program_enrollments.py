@@ -4,27 +4,58 @@ Report upgraded program enrollments with no purchase or B2B contract behind them
 An upgraded program enrollment entitles the learner to verified course run
 enrollments in the program. Before hq#14063 the nightly auto-upgrade task also
 upgraded learners who had collected enough verified run enrollments on their
-own, and the 0112 migration carried those over as upgraded. This lists them so
+own, and the 0115 migration carried those over as upgraded. This lists them so
 they can be reviewed; it changes nothing.
 
 An enrollment counts as backed when the learner has a fulfilled order for the
-program or for a program that requires it (PaidProgram), the enrollment is tied
-to a B2B contract, or the learner belongs to a B2B contract that includes the
-program. The parent case covers a nested program: enrolling in a run through it
-upgrades the nested program's enrollment, but only the purchased parent gets a
-PaidProgram.
+program or for any program above it in the requirements tree (PaidProgram), the
+enrollment is tied to a B2B contract, or the learner belongs to a B2B contract
+that includes the program. The ancestor case covers nested programs: enrolling
+in a run through one upgrades the nested program's enrollment, and that
+enrollment can in turn upgrade a program nested under it, but only the
+purchased program at the top gets a PaidProgram.
 """
 
 import csv
-from collections import Counter
+from collections import Counter, defaultdict
 
 from django.core.management.base import BaseCommand
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Exists, OuterRef
 
 from b2b.models import UserB2BContract
 from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
-from courses.models import PaidProgram, ProgramCertificate, ProgramEnrollment
+from courses.models import (
+    PaidProgram,
+    ProgramCertificate,
+    ProgramEnrollment,
+    ProgramRequirement,
+    ProgramRequirementNodeType,
+)
 from ecommerce.models import OrderStatus
+
+
+def _program_ancestors():
+    """
+    Return {program_id: ids of every program above it in the requirements tree}.
+    """
+    parents = defaultdict(set)
+    for parent_id, child_id in ProgramRequirement.objects.filter(
+        node_type=ProgramRequirementNodeType.PROGRAM,
+        required_program__isnull=False,
+    ).values_list("program_id", "required_program_id"):
+        parents[child_id].add(parent_id)
+
+    ancestors = {}
+    for program_id in parents:
+        seen = set()
+        stack = list(parents[program_id])
+        while stack:
+            parent_id = stack.pop()
+            if parent_id not in seen:
+                seen.add(parent_id)
+                stack.extend(parents.get(parent_id, ()))
+        ancestors[program_id] = seen
+    return ancestors
 
 
 def get_unpurchased_upgraded_program_enrollments():
@@ -34,11 +65,11 @@ def get_unpurchased_upgraded_program_enrollments():
     Returns:
         QuerySet[ProgramEnrollment]: annotated with has_program_cert
     """
-    paid_program = PaidProgram.objects.filter(
-        Q(program_id=OuterRef("program_id"))
-        | Q(program__all_requirements__required_program_id=OuterRef("program_id")),
-        user_id=OuterRef("user_id"),
-        order__state=OrderStatus.FULFILLED,
+    fulfilled_paid_programs = PaidProgram.objects.filter(
+        order__state=OrderStatus.FULFILLED
+    )
+    paid_program = fulfilled_paid_programs.filter(
+        user_id=OuterRef("user_id"), program_id=OuterRef("program_id")
     )
     contract_with_program = UserB2BContract.objects.filter(
         user_id=OuterRef("user_id"),
@@ -50,13 +81,38 @@ def get_unpurchased_upgraded_program_enrollments():
         is_revoked=False,
     )
 
-    return (
+    candidates = (
         ProgramEnrollment.all_objects.filter(
             enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
             b2b_contract__isnull=True,
         )
         .exclude(Exists(paid_program))
         .exclude(Exists(contract_with_program))
+    )
+
+    # A purchase of any ancestor program backs the enrollment. The tree can be
+    # several levels deep, so walk it here rather than in the query.
+    ancestors = _program_ancestors()
+    candidate_rows = [
+        (enrollment_id, user_id, program_id)
+        for enrollment_id, user_id, program_id in candidates.values_list(
+            "id", "user_id", "program_id"
+        )
+        if ancestors.get(program_id)
+    ]
+    paid_by_user = defaultdict(set)
+    for user_id, program_id in fulfilled_paid_programs.filter(
+        user_id__in={user_id for _, user_id, _ in candidate_rows}
+    ).values_list("user_id", "program_id"):
+        paid_by_user[user_id].add(program_id)
+    ancestor_backed_ids = [
+        enrollment_id
+        for enrollment_id, user_id, program_id in candidate_rows
+        if ancestors[program_id] & paid_by_user[user_id]
+    ]
+
+    return (
+        candidates.exclude(id__in=ancestor_backed_ids)
         .annotate(has_program_cert=Exists(program_cert))
         .select_related("program")
         .order_by("program__readable_id", "id")

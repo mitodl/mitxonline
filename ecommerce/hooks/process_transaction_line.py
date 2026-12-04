@@ -150,7 +150,7 @@ def _create_program_enrollment(line) -> str | None:
             line.order.reference_number,
             line.order.purchaser_id,
             purchased_program.readable_id,
-            EDX_ENROLLMENT_VERIFIED_MODE,
+            PROGRAM_ENROLLMENT_UPGRADE_MODE,
             [enrollment.run.courseware_id for enrollment in upgraded],
         )
 
