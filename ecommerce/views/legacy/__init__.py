@@ -13,7 +13,12 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Count, Q
-from django.http import Http404, HttpResponse, HttpResponseRedirect
+from django.http import (
+    Http404,
+    HttpResponse,
+    HttpResponseForbidden,
+    HttpResponseRedirect,
+)
 from django.shortcuts import render
 from django.urls import reverse
 from django.utils.decorators import method_decorator
@@ -862,7 +867,7 @@ class CheckoutCallbackView(View):
         ):
             user_email = (
                 "anonymous"
-                if not request.user or request.user.is_anomymous
+                if not request.user or request.user.is_anonymous
                 else request.user.email
             )
 
@@ -870,9 +875,7 @@ class CheckoutCallbackView(View):
                 "CheckoutCallbackView: unable to validate the processor payload for user %s",
                 user_email,
             )
-            return Response(
-                "Unable to validate request.", status=status.HTTP_403_UNAUTHORIZED
-            )
+            return HttpResponseForbidden("Unable to validate request.")
 
         with transaction.atomic():
             order = api.get_order_from_cybersource_payment_response(request)
