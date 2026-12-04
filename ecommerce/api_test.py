@@ -1160,6 +1160,30 @@ def test_downgrade_learner_from_order_keeps_run_covered_by_other_order(mocker, u
     deactivate_mock.assert_not_called()
 
 
+@pytest.mark.parametrize("has_audit", [True, False])
+def test_downgrade_learner_from_order_keeps_run_covered_by_program_purchase(
+    mocker, user, has_audit
+):
+    """A refunded course order leaves a run alone while a program purchase covers it."""
+    run = CourseRunFactory.create()
+    if not has_audit:
+        run.enrollment_modes.remove(
+            *run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE)
+        )
+    CourseRunEnrollmentFactory.create(user=user, run=run, active=True)
+    program = ProgramFactory.create()
+    program.add_requirement(run.course)
+    course_order = make_purchase(user, run, Decimal("500.00")).order
+    make_purchase(user, program, Decimal("1000.00"))
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=course_order.id)
+
+    create_run_enrollments_mock.assert_not_called()
+    deactivate_mock.assert_not_called()
+
+
 def test_downgrade_learner_from_order_skips_b2b_enrollment(mocker, user):
     """B2B-provisioned enrollments are left to their contract."""
     order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)

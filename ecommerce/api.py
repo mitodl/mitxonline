@@ -1154,20 +1154,32 @@ def _deactivate_refunded_enrollment(enrollment):
         )
 
 
-def _run_covered_by_other_fulfilled_order(order, run):
-    """Whether the purchaser has another fulfilled order that includes the run."""
-    return any(
-        run in other.purchased_runs
-        for other in Order.objects.filter(
-            purchaser=order.purchaser, state=OrderStatus.FULFILLED
-        ).exclude(pk=order.pk)
-    )
+def _run_covered_by_other_purchase(order, run):
+    """
+    Whether the purchaser is still entitled to the run through a different
+    fulfilled order: one that includes the run itself, or a program purchase
+    whose program (or a nested one) contains the run's course.
+    """
+    for other in Order.objects.filter(
+        purchaser=order.purchaser, state=OrderStatus.FULFILLED
+    ).exclude(pk=order.pk):
+        if run in other.purchased_runs:
+            return True
+        if any(
+            program.courses_qset_recursive.filter(id=run.course_id).exists()
+            for program in other.purchased_programs
+        ):
+            return True
+    return False
 
 
 def downgrade_learner_from_order(order_id):
     """
     Pulls the learner's enrollments from a specified order and downgrades them
-    to audit.
+    to audit. A run with no audit track is unenrolled instead. A run the learner
+    is still entitled to through another fulfilled order or a fulfilled program
+    purchase is left alone, and B2B-provisioned enrollments are never unenrolled
+    here, since their contract governs them.
     """
 
     order = Order.objects.get(pk=order_id)
@@ -1180,6 +1192,7 @@ def downgrade_learner_from_order(order_id):
         run
         for run in order.purchased_runs
         if CourseRunEnrollment.objects.filter(user=order.purchaser, run=run).exists()
+        and not _run_covered_by_other_purchase(order, run)
     ]
 
     if not active_runs:
@@ -1191,8 +1204,6 @@ def downgrade_learner_from_order(order_id):
     non_audit_runs = [run for run in active_runs if not run.has_free_audit]
 
     for run in non_audit_runs:
-        if _run_covered_by_other_fulfilled_order(order, run):
-            continue
         # B2B-provisioned enrollments are governed by their contract, not by
         # this payment (same rule as the program refund path).
         for enrollment in CourseRunEnrollment.objects.filter(
@@ -1217,7 +1228,8 @@ def downgrade_learner_from_order(order_id):
 
 def downgrade_enrollments_from_order(order_id):
     """
-    Downgrade all enrollments tied to a refunded order back to audit -
+    Downgrade all enrollments tied to a refunded order back to audit (or
+    unenroll them, where there is no audit track or nothing else covers them) -
     course-run enrollments (via downgrade_learner_from_order) and, for a
     program purchase, the ProgramEnrollment and the program's course-run
     enrollments that are verified only because of it (via
