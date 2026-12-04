@@ -60,6 +60,7 @@ from main.constants import (
     USER_MSG_TYPE_ENROLL_DUPLICATED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PROFILE_INCOMPLETE,
 )
 from main.serializers import DecimalMethodField
@@ -1300,6 +1301,7 @@ class CheckoutPayloadSerializer(serializers.Serializer):
             USER_MSG_TYPE_PROFILE_INCOMPLETE,
             USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
             USER_MSG_TYPE_PAYMENT_ERROR,
+            USER_MSG_TYPE_LOCATION_CHANGED,
         ),
     )
     missing_fields = serializers.ListField(

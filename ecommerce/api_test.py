@@ -81,6 +81,8 @@ from ecommerce.api import (
     get_checkout_cancel_url,
     get_checkout_success_url,
     is_checkout_cancel_signed,
+    locate_basket,
+    lock_basket,
     log_stripe_event,
     process_cybersource_payment_response,
     process_stripe_checkout_async_payment_failed,
@@ -150,6 +152,7 @@ from ecommerce.factories import (
     ProductFactory,
     TransactionFactory,
     UnlimitedUseDiscountFactory,
+    locate_test_basket,
     make_purchase,
 )
 from ecommerce.fixtures import (
@@ -185,11 +188,12 @@ from flexiblepricing.factories import (
     approve_flexible_price,
 )
 from location import api as location_api
-from location.constants import GEOLOCATION_TYPE_GEOIP
+from location.constants import GEOLOCATION_TYPE_GEOIP, GEOLOCATION_TYPE_NONE
 from location.dataclasses import UserCalculatedLocation
 from main.constants import (
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PROFILE_INCOMPLETE,
 )
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
@@ -332,6 +336,7 @@ def create_basket(user, products):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(
         product=products[random.randrange(0, len(products))],  # noqa: S311
@@ -4742,6 +4747,164 @@ def test_generate_checkout_payload_cybersource_skips_supersede(mocker, user, pro
     mock_supersede.assert_not_called()
 
 
+def _checkout(mocker, user):
+    """Check out the user's basket with a mocked gateway; return the payload."""
+
+    mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value={"payload": mocker.MagicMock()},
+    )
+    return generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_CYBERSOURCE
+    )
+
+
+def test_generate_checkout_payload_same_location(mocker, settings, user, taxed_locale):
+    """Checkout goes ahead when the user is where the basket was taxed."""
+
+    settings.LOCATION_FORCE_COUNTRY = "IN"
+    basket = BasketFactory.create(user=user)
+    locate_basket(authed_request(user), basket)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    # The IP isn't part of the location: a new one in the same country is fine.
+    basket.location_data = [
+        {**location, "ip": "5.6.7.8"} for location in basket.location_data
+    ]
+    basket.save()
+    recalculate_basket_tax(basket)
+
+    payload = _checkout(mocker, user)
+
+    assert "location_changed" not in payload
+    order = PendingOrder.objects.get(purchaser=user)
+    assert order.location_country_code == "IN"
+    assert order.lines.get().tax_amount == Decimal("18.00")
+
+
+@pytest.mark.parametrize("lookup_fails", [False, True])
+def test_generate_checkout_payload_location_changed(
+    mocker, settings, user, taxed_locale, lookup_fails
+):
+    """
+    A user who has moved since the basket was taxed, or can't be located any
+    more, goes back to the cart with the basket re-taxed, and no order is made.
+    """
+
+    basket = _located_basket(user, country_code="IN")
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+    assert item.tax_amount == Decimal("18.00")
+    if lookup_fails:
+        mocker.patch(
+            "location.api.determine_user_location", side_effect=RuntimeError("boom")
+        )
+    else:
+        settings.LOCATION_FORCE_COUNTRY = "US"
+
+    payload = _checkout(mocker, user)
+
+    assert payload == {
+        "location_changed": True,
+        "error": USER_MSG_TYPE_LOCATION_CHANGED,
+    }
+    assert not PendingOrder.objects.filter(purchaser=user).exists()
+    basket.refresh_from_db()
+    assert basket.location_country_code == ("" if lookup_fails else "US")
+    assert item.tax_amount == Decimal("0.00")
+
+
+def test_generate_checkout_payload_location_changed_preflight_error(
+    mocker, settings, user, taxed_locale
+):
+    """
+    When a pre-flight check fails too, the basket is still re-taxed for the
+    new location, so the cart the user goes back to shows the right tax.
+    """
+
+    basket = _located_basket(user, country_code="IN")
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+    settings.LOCATION_FORCE_COUNTRY = "US"
+    preflight_error = {"error": "preflight"}
+    mocker.patch("ecommerce.api._run_checkout_preflight", return_value=preflight_error)
+
+    payload = _checkout(mocker, user)
+
+    assert payload == preflight_error
+    assert item.tax_amount == Decimal("0.00")
+
+
+def test_generate_checkout_payload_location_changed_free(
+    mocker, settings, user, taxed_locale
+):
+    """A basket that costs nothing checks out even if the location changed."""
+
+    settings.LOCATION_FORCE_COUNTRY = "US"
+    basket = _located_basket(user, country_code="IN")
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("0.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+
+    payload = _checkout(mocker, user)
+
+    assert payload["no_checkout"] is True
+    assert payload["order"].location_country_code == "US"
+
+
+def test_generate_checkout_payload_location_changed_while_waiting(
+    mocker, settings, user, taxed_locale
+):
+    """
+    If another request re-locates the basket while checkout waits for the
+    basket lock, the user goes back to the cart.
+    """
+
+    settings.LOCATION_FORCE_COUNTRY = "IN"
+    basket = _located_basket(user, country_code="IN")
+    BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    real_lock_basket = lock_basket
+
+    def relocate_then_lock(locked, **kwargs):
+        if kwargs.get("refresh_location"):
+            other = Basket.objects.get(pk=locked.pk)
+            other.set_location(
+                [UserCalculatedLocation("US", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
+            )
+            other.save()
+        return real_lock_basket(locked, **kwargs)
+
+    mocker.patch("ecommerce.api.lock_basket", side_effect=relocate_then_lock)
+
+    payload = _checkout(mocker, user)
+
+    assert payload["location_changed"] is True
+    assert not PendingOrder.objects.filter(purchaser=user).exists()
+
+
+def test_locate_basket_lookup_error(mocker, user, caplog):
+    """A failed lookup records no location instead of raising."""
+
+    mocker.patch(
+        "location.api.determine_user_location", side_effect=RuntimeError("boom")
+    )
+    basket = BasketFactory.create(user=user, located=False)
+
+    locate_basket(authed_request(user), basket)
+
+    basket.refresh_from_db()
+    assert basket.location_source == GEOLOCATION_TYPE_NONE
+    assert basket.location_determined_on is not None
+    assert f"Couldn't determine the location for basket {basket.id}" in caplog.text
+
+
 @pytest.fixture
 def basket_hooks(mocker):
     """Spy on the basket update hooks, recording the order they run in."""
@@ -4925,7 +5088,7 @@ def test_add_product_to_basket_locates_once_per_request(settings, user, mocker):
 
     settings.LOCATION_FORCE_COUNTRY = "IN"
     locate = mocker.spy(location_api, "determine_user_location")
-    basket = BasketFactory.create(user=user)
+    basket = BasketFactory.create(user=user, located=False)
     request = RequestFactory().get("/")
     request.user = user
 

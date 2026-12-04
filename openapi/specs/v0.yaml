@@ -5126,6 +5126,7 @@ components:
             * `profile-incomplete` - profile-incomplete
             * `payment-pending-processing` - payment-pending-processing
             * `payment-error` - payment-error
+            * `location-changed` - location-changed
         missing_fields:
           type: array
           items:
@@ -6286,6 +6287,7 @@ components:
       - profile-incomplete
       - payment-pending-processing
       - payment-error
+      - location-changed
       type: string
       description: |-
         * `enroll-blocked` - enroll-blocked
@@ -6299,6 +6301,7 @@ components:
         * `profile-incomplete` - profile-incomplete
         * `payment-pending-processing` - payment-pending-processing
         * `payment-error` - payment-error
+        * `location-changed` - location-changed
       x-enum-descriptions:
       - enroll-blocked
       - enroll-compliance-declined
@@ -6311,6 +6314,7 @@ components:
       - profile-incomplete
       - payment-pending-processing
       - payment-error
+      - location-changed
     ExpiredEnrollmentCode:
       type: object
       description: An unused enrollment code taken out of a contract.
