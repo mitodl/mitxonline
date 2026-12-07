@@ -1304,6 +1304,12 @@ class CheckoutPayloadSerializer(serializers.Serializer):
             USER_MSG_TYPE_LOCATION_CHANGED,
         ),
     )
+    location_changed = serializers.BooleanField(
+        read_only=True,
+        required=False,
+        default=False,
+        help_text="Set if the user's location changed at checkout, so they need to review the cart.",
+    )
     missing_fields = serializers.ListField(
         child=serializers.CharField(),
         read_only=True,
@@ -1327,6 +1333,7 @@ class CheckoutPayloadSerializer(serializers.Serializer):
             "payload",
             "order_id",
             "error",
+            "location_changed",
             "missing_fields",
             "reason_code",
         ]

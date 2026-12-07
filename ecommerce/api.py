@@ -3,7 +3,7 @@
 import contextlib
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode, urljoin
@@ -26,7 +26,6 @@ from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
     MITOL_PAYMENT_GATEWAY_STRIPE,
 )
-from reversion.models import Version
 
 from b2b.api import (
     get_active_contracts_from_basket_items,
@@ -122,7 +121,12 @@ from ecommerce.tasks import (
     expire_cancelled_stripe_checkout,
     perform_downgrade_from_order,
 )
-from ecommerce.tax import calculate_tax_from_version, get_tax_rate_for_locations
+from ecommerce.tax import (
+    calculate_tax_from_version,
+    current_version_for_rate,
+    get_tax_determination_for_locations,
+    latest_version,
+)
 from flexiblepricing.api import determine_courseware_flexible_price_discount
 from hubspot_sync.task_helpers import sync_hubspot_cart_add, sync_hubspot_deal
 from location.constants import GEOLOCATION_TYPE_NONE
@@ -782,7 +786,7 @@ def run_basket_post_update_hooks(request, basket, update: BasketUpdate):
     )
 
 
-def locate_basket(request, basket: Basket):
+def locate_basket(request, basket: Basket) -> bool:
     """
     Determine where the user is and record it on their basket.
 
@@ -795,7 +799,13 @@ def locate_basket(request, basket: Basket):
     Args:
     - request (HttpRequest): the current request
     - basket (Basket): the basket to locate
+
+    Returns:
+    - bool: whether the user was found somewhere else than the basket had them
+      (see basket_location_key), so its tax needs to be determined again
     """
+
+    previous_location = basket_location_key(basket)
 
     # location.api imports users.models, which pulls in ecommerce models.
     from location.api import determine_user_location  # noqa: PLC0415
@@ -820,6 +830,8 @@ def locate_basket(request, basket: Basket):
         basket.location_country_code or "unknown",
         basket.location_source,
     )
+
+    return basket_location_key(basket) != previous_location
 
 
 def basket_location_key(basket: Basket) -> tuple:
@@ -864,11 +876,18 @@ def _relocate_basket_for_checkout(request, basket: Basket) -> tuple[tuple, tuple
       (see basket_location_key)
     """
 
-    shown_location = basket_location_key(basket)
-    locate_basket(request, basket)
-    checked_location = basket_location_key(basket)
-    if checked_location != shown_location:
-        recalculate_basket_tax(basket)
+    # Hold the basket lock while the location and tax are saved, so a
+    # concurrent cart read never sees the new location with the old tax. The
+    # shown location is read under the lock too, in case another request moved
+    # the basket while this one waited.
+    with transaction.atomic():
+        lock_basket(basket, refresh_location=True)
+        shown_location = basket_location_key(basket)
+        locate_basket(request, basket)
+        checked_location = basket_location_key(basket)
+        if checked_location != shown_location:
+            # They've moved, so the rate and rule are looked up again.
+            recalculate_basket_tax(basket, redetermine=True)
     return shown_location, checked_location
 
 
@@ -987,56 +1006,89 @@ def lock_basket(basket: Basket, *, refresh_location: bool = False):
     location = (
         Basket.objects.select_for_update()
         .filter(pk=basket.pk)
-        .values(*basket.LOCATION_FIELDS)
+        .values(*basket.LOCATION_FIELDS, *basket.TAX_DECISION_FIELDS)
         .first()
     )
     for field, value in (location or {}).items():
         setattr(basket, field, value)
 
 
-def recalculate_basket_tax(basket: Basket):
+def recalculate_basket_tax(basket: Basket, *, redetermine: bool = False):
     """
     Work out the tax on each item in the basket, replacing what was there.
 
-    Whether the user is taxed, and at what rate, comes from the location
-    recorded on the basket (see the BasketLocation hook) and the "tax"
-    LocationFlags. Each item is taxed on its discounted price, so this runs
-    again whenever the basket changes: the BasketTax hook covers item changes
-    and checkout, and a BasketDiscount signal covers discount changes.
+    Whether the user is taxed comes from the location recorded on the basket
+    (see the BasketLocation hook) and the "tax" LocationFlags. Each item is
+    taxed on its discounted price, so this runs again whenever the basket
+    changes: the BasketTax hook covers item changes and checkout, and a
+    BasketDiscount signal covers discount changes.
+
+    What was decided is kept with the basket: the tax records point at the
+    versions of the TaxRate and LocationFlag that were applied (the flag
+    shows which rule was applied to the user), and Basket.tax_determined_on
+    says that the decision was made, even if it was "not taxed". Later calls
+    reuse that decision, so a rate or rule that staff change while the user is
+    shopping or checking out doesn't change what the cart showed, and the
+    order can be explained later. The decision is made again only when the
+    user is found somewhere else.
 
     Args:
     - basket (Basket): the basket to tax
+
+    Kwargs:
+    - redetermine (bool): the basket's location changed, so decide again from
+      the current rates and rules
     """
 
     with transaction.atomic():
         # Two requests replacing the same basket's tax at once could each
         # delete and then insert, leaving both sets; checkout would copy both
         # into the order. Every tax writer takes the basket lock first.
-        # The location may have been saved by another request while this one
-        # waited for the lock.
+        # The location (and whether tax was determined) may have been saved
+        # by another request while this one waited for the lock.
         lock_basket(basket, refresh_location=True)
 
-        # Read the rate under the lock, so a rate change made while this
-        # request waited for it is the one used. The version is the one read
-        # with the rate (latest_version_id), not looked up again, so the two
-        # come from the same snapshot.
-        tax_rate = get_tax_rate_for_locations(basket.user_locations)
-        version = (
-            Version.objects.get(pk=tax_rate.latest_version_id)
-            if tax_rate and tax_rate.latest_version_id is not None
-            else None
-        )
+        tax_rate = None
+        if basket.tax_determined_on is not None and not redetermine:
+            # The decision stands: use the versions it was made at (none, if
+            # the user wasn't taxed).
+            rate_version = basket.tax_rate_version
+            flag_version = basket.tax_location_flag_version
+        else:
+            rate_version = flag_version = None
+            determination = get_tax_determination_for_locations(basket.user_locations)
+            if determination is not None:
+                tax_rate = determination.tax_rate
+                # The rate is read under the lock, so a change made while
+                # this request waited for it is the one used. A rate with no
+                # version, or changed without a revision, raises
+                # TaxRateVersionError, as calculate_tax does.
+                rate_version = current_version_for_rate(tax_rate)
+                flag_version = latest_version(determination.location_flag)
+            basket.tax_determined_on = now_in_utc()
+            basket.tax_rate_version = rate_version
+            basket.tax_location_flag_version = flag_version
+            basket.save(
+                update_fields=[
+                    "tax_determined_on",
+                    "tax_rate_version",
+                    "tax_location_flag_version",
+                ]
+            )
 
         BasketItemTax.objects.filter(basket_item__basket=basket).delete()
 
-        if version is None:
+        if rate_version is None:
             return
 
         for item in basket.basket_items.select_related("product"):
             # The item's discounted price reads its basket; reuse this one.
             item.basket = basket
-            calculated = calculate_tax_from_version(
-                item.discounted_price, version, tax_rate=tax_rate
+            calculated = replace(
+                calculate_tax_from_version(
+                    item.discounted_price, rate_version, tax_rate=tax_rate
+                ),
+                location_flag_version=flag_version,
             )
             BasketItemTax.objects.create(
                 basket_item=item, **BasketItemTax.fields_from(calculated)

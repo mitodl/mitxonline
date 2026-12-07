@@ -5127,6 +5127,12 @@ components:
             * `payment-pending-processing` - payment-pending-processing
             * `payment-error` - payment-error
             * `location-changed` - location-changed
+        location_changed:
+          type: boolean
+          readOnly: true
+          default: false
+          description: Set if the user's location changed at checkout, so they need
+            to review the cart.
         missing_fields:
           type: array
           items:
@@ -5141,6 +5147,7 @@ components:
             (CS_700).
       required:
       - error
+      - location_changed
       - method
       - missing_fields
       - no_checkout
@@ -9767,7 +9774,7 @@ components:
         taxable_amount:
           type: string
           format: decimal
-          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          pattern: ^-?\d{0,15}(?:\.\d{0,5})?$
           readOnly: true
         calculated_on:
           type: string

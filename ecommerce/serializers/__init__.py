@@ -5,6 +5,7 @@ MITxOnline ecommerce serializers
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from django.db.models import prefetch_related_objects
 from drf_spectacular.utils import extend_schema_field, extend_schema_serializer
 from rest_framework import serializers
 
@@ -46,7 +47,7 @@ class TaxRecordSerializer(TaxLineSerializer):
     """A tax charged on one basket item or order line."""
 
     taxable_amount = serializers.DecimalField(
-        max_digits=20, decimal_places=2, read_only=True
+        max_digits=20, decimal_places=5, read_only=True
     )
     calculated_on = serializers.DateTimeField(read_only=True)
 
@@ -492,11 +493,14 @@ class BasketWithProductSerializer(
         Returns:
             List of serialized basket items with product details
         """
+        # One prefetch shared with Basket.get_tax_records, so a cart read
+        # loads the tax rows once.
+        prefetch_related_objects(
+            [instance], "basket_items__product", "basket_items__taxes"
+        )
         return [
             BasketItemWithProductSerializer(instance=basket, context=self.context).data
-            for basket in instance.basket_items.select_related(
-                "product"
-            ).prefetch_related("taxes")
+            for basket in instance.basket_items.all()
         ]
 
     @extend_schema_field(Decimal)
