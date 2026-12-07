@@ -21,4 +21,7 @@ class BasketTax:
         # manager, which imports this module.
         from ecommerce.api import recalculate_basket_tax  # noqa: PLC0415
 
-        recalculate_basket_tax(basket)
+        # A basket keeps the rate version it was taxed at, unless the user
+        # was found somewhere else (see the BasketLocation hook).
+        relocated = basket.pk in getattr(request, "_relocated_baskets", ())
+        recalculate_basket_tax(basket, redetermine=relocated)

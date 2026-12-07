@@ -112,13 +112,11 @@ def locate_test_basket(basket):
     Test requests don't geolocate, so this is usually the profile country.
     """
 
-    # location.api imports users.models, which pulls in ecommerce models.
-    from location.api import determine_user_location  # noqa: PLC0415
+    from ecommerce.api import locate_basket  # noqa: PLC0415
 
     request = RequestFactory().get("/")
     request.user = basket.user
-    basket.set_location(determine_user_location(request))
-    basket.save(update_fields=[*basket.LOCATION_FIELDS])
+    locate_basket(request, basket)
 
 
 class BasketFactory(DjangoModelFactory):

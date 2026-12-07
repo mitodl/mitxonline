@@ -1386,9 +1386,11 @@ class CheckoutErrorSerializer(serializers.Serializer):
             USER_MSG_TYPE_LOCATION_CHANGED,
         ),
     )
-    order_id = serializers.IntegerField(
+    location_changed = serializers.BooleanField(
+        read_only=True,
         required=False,
-        help_text="With a payment-pending-processing error, the ID of the order being paid for.",
+        default=False,
+        help_text="Set if the user's location changed at checkout, so they need to review the cart.",
     )
     missing_fields = serializers.ListField(
         child=serializers.CharField(),
@@ -1402,6 +1404,19 @@ class CheckoutErrorSerializer(serializers.Serializer):
             "CS_701 with a profile-incomplete error."
         ),
     )
+
+    class Meta:
+        fields = [
+            "no_checkout",
+            "url",
+            "method",
+            "payload",
+            "order_id",
+            "error",
+            "location_changed",
+            "missing_fields",
+            "reason_code",
+        ]
 
 
 class OrderStatusSerializer(serializers.ModelSerializer):

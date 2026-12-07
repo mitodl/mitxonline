@@ -37,5 +37,8 @@ class BasketLocation:
         if key in located:
             return
 
-        locate_basket(request, basket)
+        if locate_basket(request, basket):
+            # The BasketTax hook looks up the rate again for a basket that
+            # has moved, instead of keeping the one it was taxed at.
+            request.__dict__.setdefault("_relocated_baskets", set()).add(basket.pk)
         located.add(key)
