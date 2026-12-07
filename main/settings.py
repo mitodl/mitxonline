@@ -1020,6 +1020,16 @@ CRON_ORPHAN_CHECK_DAYS = get_string(
     default="*",
     description="'day_of_week' value for 'check-for-program-orphans' scheduled task (default will run once a day).",
 )
+CRON_DISCOUNT_CHECK_HOURS = get_string(
+    name="CRON_DISCOUNT_CHECK_HOURS",
+    default="3",
+    description="'hours' value for 'check-discount-redemptions' scheduled task (default will run at 3 AM).",
+)
+CRON_DISCOUNT_CHECK_DAYS = get_string(
+    name="CRON_DISCOUNT_CHECK_DAYS",
+    default="2",
+    description="'day_of_week' value for 'check-discount-redemptions' scheduled task (default will run on Tuesday).",
+)
 
 CERTIFICATE_CREATION_WINDOW_IN_DAYS = get_int(
     name="CERTIFICATE_CREATION_WINDOW_IN_DAYS",
@@ -1155,6 +1165,16 @@ CELERY_BEAT_SCHEDULE = {
     "cull-stale-pending-orders": {
         "task": "ecommerce.tasks.perform_cull_stale_pending_orders",
         "schedule": crontab(minute=30, hour=4),
+    },
+    "check-discount-redemptions": {
+        "task": "ecommerce.tasks.perofrm_check_for_duplicate_discount_redemptions",
+        "schedule": crontab(
+            minute=30,
+            hour=CRON_DISCOUNT_CHECK_HOURS,
+            day_of_week=CRON_DISCOUNT_CHECK_DAYS,
+            day_of_month="*",
+            month_of_year="*",
+        ),
     },
 }
 
