@@ -125,7 +125,6 @@ from ecommerce.tax import (
     calculate_tax_from_version,
     current_version_for_rate,
     get_tax_determination_for_locations,
-    latest_version,
 )
 from flexiblepricing.api import determine_courseware_flexible_price_discount
 from hubspot_sync.task_helpers import sync_hubspot_cart_add, sync_hubspot_deal
@@ -886,8 +885,12 @@ def _relocate_basket_for_checkout(request, basket: Basket) -> tuple[int | None, 
         shown_location = basket_location_key(basket)
         locate_basket(request, basket)
         checked_location = basket_location_key(basket)
-        if checked_location != shown_location:
-            # They've moved, so the rate and rule are looked up again.
+        if checked_location != shown_location or basket.tax_determined_on is None:
+            # They've moved, or the basket was never taxed (it predates tax
+            # decisions), so the rate and rule are looked up now. For a basket
+            # never taxed that is the first the user sees of its tax, so
+            # shown_tax (none) differs from the result and they go back to the
+            # cart.
             recalculate_basket_tax(basket, redetermine=True)
     return shown_tax, checked_location
 
@@ -983,7 +986,9 @@ def add_product_to_basket(
 
     # Concurrent adds to the same basket take turns, hooks and all.
     with transaction.atomic():
-        lock_basket(basket)
+        # Another request may have moved the basket since it was loaded; the
+        # location hook compares with what's saved, not what this instance had.
+        lock_basket(basket, refresh_location=True)
 
         run_basket_pre_update_hooks(
             request,
@@ -1090,7 +1095,7 @@ def recalculate_basket_tax(basket: Basket, *, redetermine: bool = False):
                 # version, or changed without a revision, raises
                 # TaxRateVersionError, as calculate_tax does.
                 rate_version = current_version_for_rate(tax_rate)
-                flag_version = latest_version(determination.location_flag)
+                flag_version = determination.location_flag_version
             basket.tax_determined_on = now_in_utc()
             basket.tax_rate_version = rate_version
             basket.tax_location_flag_version = flag_version

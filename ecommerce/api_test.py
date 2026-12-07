@@ -48,6 +48,7 @@ from courses.factories import (
     ProgramFactory,
 )
 from courses.models import PaidCourseRun
+from ecommerce import api as api_module
 from ecommerce.api import (
     ANONYMOUS_BASKET_SESSION_KEY,
     _cancel_if_no_stripe_session,
@@ -183,7 +184,7 @@ from ecommerce.models import (
     UserDiscount,
 )
 from ecommerce.tasks import process_refund_request
-from ecommerce.tax import TaxRateVersionError
+from ecommerce.tax import TaxRateVersionError, get_tax_determination_for_locations
 from flexiblepricing.constants import FlexiblePriceStatus
 from flexiblepricing.factories import (
     FlexiblePriceFactory,
@@ -4890,6 +4891,70 @@ def test_generate_checkout_payload_moved_to_a_different_zero_tax(
     )
 
 
+def test_generate_checkout_payload_basket_never_taxed(mocker, user, taxed_locale):
+    """
+    A basket that was never taxed (one from before tax decisions, say) is taxed
+    at checkout and goes back to the cart, so the user sees the tax first.
+    """
+
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    basket = BasketFactory.create(user=user)
+    item = BasketItem.objects.create(basket=basket, product=product)
+    assert basket.tax_determined_on is None
+
+    payload = _checkout(mocker, user)
+
+    assert payload == {
+        "location_changed": True,
+        "error": USER_MSG_TYPE_LOCATION_CHANGED,
+    }
+    assert item.taxes.get().tax_amount == Decimal("18.00")
+    assert not PendingOrder.objects.filter(purchaser=user).exists()
+
+
+def test_add_product_to_basket_uses_the_saved_location(mocker, settings, user):
+    """
+    An add on a basket instance loaded before another request moved the basket
+    sees the saved location, so the move isn't overwritten without a re-tax.
+    """
+
+    settings.LOCATION_FORCE_COUNTRY = "US"
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    stale = _located_basket(user, "US")
+    moved = Basket.objects.get(pk=stale.pk)
+    moved.set_location(
+        [UserCalculatedLocation("IN", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
+    )
+    moved.save()
+    spy = mocker.spy(api_module, "locate_basket")
+
+    add_product_to_basket(authed_request(user), stale, product)
+
+    # locate_basket saw the saved IN location, found US, and reported a move.
+    assert spy.spy_return is True
+
+
+def test_tax_determination_cites_the_flag_version_it_evaluated(user):
+    """The flag's version comes from the same read as the flag."""
+
+    with reversion.create_revision():
+        flag = LocationFlagFactory.create(
+            flag_type=LOCATION_FLAG_TYPE_TAX,
+            determination_rule=LOCATION_FLAG_RULE_MATCH_ANY,
+            country_code="IN",
+        )
+    TaxRateFactory.create(country_code="IN", tax_rate=Decimal(18), tax_rate_name="VAT")
+    expected = Version.objects.get_for_object(flag).first()
+    basket = _located_basket(user, "IN")
+
+    determination = get_tax_determination_for_locations(basket.user_locations)
+
+    assert determination.location_flag == flag
+    assert determination.location_flag_version == expected
+
+
 def test_generate_checkout_payload_location_changed_preflight_error(
     mocker, settings, user, taxed_locale
 ):
@@ -5265,6 +5330,7 @@ def test_generate_checkout_payload_tax(mocker, settings, user, taxed_locale, tax
         product = ProductFactory.create(price=Decimal("100.00"))
     basket = BasketFactory.create(user=user)
     BasketItem.objects.create(basket=basket, product=product)
+    recalculate_basket_tax(basket)
     mock_start_payment = mocker.patch(
         "ecommerce.api.PaymentGateway.start_payment",
         return_value={"payload": mocker.MagicMock()},
