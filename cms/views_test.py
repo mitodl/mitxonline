@@ -127,7 +127,7 @@ def test_credential_examples_page(admin_client):
     assert response.status_code == 200
     content = response.content.decode()
     assert "Credential description and criteria examples" in content
-    assert "Molecular Biology - Part 2" in content
+    assert "Example 1: Molecular Biology - Part 2" in content
 
 
 def test_credential_examples_page_requires_cms_login(client):
