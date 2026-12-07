@@ -30,6 +30,7 @@ from ecommerce.factories import (
     UnlimitedUseDiscountFactory,
 )
 from ecommerce.models import (
+    Basket,
     BasketDiscount,
     BasketItem,
     Line,
@@ -346,13 +347,18 @@ def create_order_receipt(mocker, user, products, user_client):
     """
     Sets up an order for use with the receipt serializer tests.
     """
-    from ecommerce.api import generate_checkout_payload  # noqa: PLC0415
+    from ecommerce.api import (  # noqa: PLC0415
+        generate_checkout_payload,
+        recalculate_basket_tax,
+    )
 
     mocker.patch(
         "mitol.payment_gateway.api.PaymentGateway.validate_processor_response",
         return_value=True,
     )
     create_basket(user, products)
+    # The cart has been taxed by the time the user checks out.
+    recalculate_basket_tax(Basket.objects.get(user=user))
 
     rf = RequestFactory()
     request = rf.get("/")
