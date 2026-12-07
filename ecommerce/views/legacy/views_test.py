@@ -1811,15 +1811,17 @@ def test_checkout_interstitial_compliance_declined(
 
 
 @pytest.mark.skip_nplusone_check
-def test_checkout_interstitial_location_changed(settings, user, user_client, products):
+def test_checkout_interstitial_location_changed(
+    settings, user, user_client, products, taxed_locale
+):
     """
-    A learner whose location changed since the cart was taxed goes back to the
-    cart to see the new total, and no order is made.
+    A learner whose location changed since the cart was taxed, so that they're
+    taxed differently, goes back to the cart to see it, and no order is made.
     """
     basket = create_basket_with_product(user, products[0])
-    settings.LOCATION_FORCE_COUNTRY = (
-        "IN" if basket.location_country_code != "IN" else "US"
-    )
+    api.recalculate_basket_tax(basket)
+    assert basket.tax_rate_version_id is not None
+    settings.LOCATION_FORCE_COUNTRY = "US"
 
     resp = user_client.get(reverse("checkout_interstitial_page"))
 
