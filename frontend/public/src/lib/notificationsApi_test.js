@@ -113,7 +113,7 @@ describe("notifications API", () => {
           type: USER_MSG_TYPE_LOCATION_CHANGED
         }),
         {
-          text: "Your location has changed, so we've updated the tax on your order. Please review your order total before you continue.",
+          text: "Your location has changed, so the tax on your order has changed. Please review your order before you continue.",
           type: "danger"
         }
       )

@@ -4826,6 +4826,70 @@ def test_generate_checkout_payload_location_changed(
     assert item.tax_amount == Decimal("0.00")
 
 
+def test_generate_checkout_payload_moved_between_untaxed_countries(
+    mocker, settings, user, taxed_locale
+):
+    """A move that leaves the user untaxed doesn't send them back to the cart."""
+
+    settings.LOCATION_FORCE_COUNTRY = "GB"
+    basket = _located_basket(user, country_code="US")
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    recalculate_basket_tax(basket)
+
+    payload = _checkout(mocker, user)
+
+    assert "location_changed" not in payload
+    order = PendingOrder.objects.get(purchaser=user)
+    assert order.location_country_code == "GB"
+    assert order.lines.get().tax_amount == Decimal("0.00")
+
+
+def test_generate_checkout_payload_moved_to_a_different_zero_tax(
+    mocker, settings, user
+):
+    """
+    A move to a country with a different tax goes back to the cart, even when
+    both come to nothing, so the user sees which tax they're charged.
+    """
+
+    for country in ("DE", "FR"):
+        LocationFlagFactory.create(
+            flag_type=LOCATION_FLAG_TYPE_TAX,
+            determination_rule=LOCATION_FLAG_RULE_MATCH_ANY,
+            country_code=country,
+        )
+        TaxRateFactory.create(
+            country_code=country, tax_rate=Decimal(0), tax_rate_name=f"VAT {country}"
+        )
+    settings.LOCATION_FORCE_COUNTRY = "FR"
+    basket = _located_basket(user, country_code="DE")
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    item = BasketItemFactory.create(basket=basket, product=product)
+    recalculate_basket_tax(basket)
+    assert item.taxes.get().tax_rate_name == "VAT DE"
+
+    payload = _checkout(mocker, user)
+
+    assert payload == {
+        "location_changed": True,
+        "error": USER_MSG_TYPE_LOCATION_CHANGED,
+    }
+    assert not PendingOrder.objects.filter(purchaser=user).exists()
+    assert item.taxes.get().tax_rate_name == "VAT FR"
+
+    # They've now seen the FR tax, so checkout goes ahead.
+    payload = _checkout(mocker, user)
+
+    assert "location_changed" not in payload
+    assert (
+        PendingOrder.objects.get(purchaser=user).lines.get().taxes.get().tax_rate_name
+        == "VAT FR"
+    )
+
+
 def test_generate_checkout_payload_location_changed_preflight_error(
     mocker, settings, user, taxed_locale
 ):
@@ -4879,6 +4943,7 @@ def test_generate_checkout_payload_location_changed_while_waiting(
     BasketItemFactory.create(
         basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
     )
+    recalculate_basket_tax(basket)
     real_lock_basket = lock_basket
 
     def relocate_then_lock(locked, **kwargs):

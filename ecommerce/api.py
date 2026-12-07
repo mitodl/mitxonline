@@ -351,7 +351,7 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
 
     # Look the user up again, so the pre-flight checks (blocked countries) use
     # where they are now.
-    shown_location, checked_location = _relocate_basket_for_checkout(request, basket)
+    shown_tax, checked_location = _relocate_basket_for_checkout(request, basket)
 
     preflight_error = _run_checkout_preflight(
         request,
@@ -364,10 +364,12 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     if preflight_error:
         return preflight_error
 
-    # If they've moved, or the lookup failed, send them back to the cart to
-    # see the new total, rather than charge an amount they weren't shown.
-    if location_error := _checkout_location_error(basket, shown_location):
-        return location_error
+    # If they've moved, or the lookup failed, and that changes the tax they're
+    # charged, send them back to the cart to see it, rather than charge a tax
+    # they weren't shown.
+    if tax_error := _checkout_tax_error(basket, shown_tax):
+        return tax_error
+    checked_tax = basket.tax_rate_version_id
 
     # Run the basket hooks once more: this works out the tax again on the
     # final prices (pre-flight can change the basket's discounts).
@@ -375,12 +377,10 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     # request can't re-tax the basket while its tax is copied into the order.
     checkout_update = BasketUpdate(operation=BASKET_UPDATE_CHECKOUT)
     with transaction.atomic():
-        # Another request may have re-located the basket while this one waited
-        # for the lock; use the location it saved, and send the user back to
-        # the cart if it isn't the one just checked.
-        lock_basket(basket, refresh_location=True)
-        if location_error := _checkout_location_error(basket, checked_location):
-            return location_error
+        if tax_error := _checkout_tax_error_under_lock(
+            basket, checked_location, checked_tax
+        ):
+            return tax_error
         run_basket_pre_update_hooks(request, basket, checkout_update)
         run_basket_post_update_hooks(request, basket, checkout_update)
 
@@ -864,7 +864,7 @@ def basket_charges_user(basket: Basket) -> bool:
     return any(item.discounted_price > 0 for item in items)
 
 
-def _relocate_basket_for_checkout(request, basket: Basket) -> tuple[tuple, tuple]:
+def _relocate_basket_for_checkout(request, basket: Basket) -> tuple[int | None, tuple]:
     """
     Look the user up again at checkout, and re-tax the basket if they moved.
 
@@ -872,8 +872,8 @@ def _relocate_basket_for_checkout(request, basket: Basket) -> tuple[tuple, tuple
     whichever checkout check sends the user back to it.
 
     Returns:
-    - tuple: the location the basket was taxed on, and the one found now
-      (see basket_location_key)
+    - tuple: the ID of the TaxRate version the cart was taxed at (None if it
+      wasn't taxed), and the location found now (see basket_location_key)
     """
 
     # Hold the basket lock while the location and tax are saved, so a
@@ -882,35 +882,61 @@ def _relocate_basket_for_checkout(request, basket: Basket) -> tuple[tuple, tuple
     # the basket while this one waited.
     with transaction.atomic():
         lock_basket(basket, refresh_location=True)
+        shown_tax = basket.tax_rate_version_id
         shown_location = basket_location_key(basket)
         locate_basket(request, basket)
         checked_location = basket_location_key(basket)
         if checked_location != shown_location:
             # They've moved, so the rate and rule are looked up again.
             recalculate_basket_tax(basket, redetermine=True)
-    return shown_location, checked_location
+    return shown_tax, checked_location
 
 
-def _checkout_location_error(basket: Basket, expected_location: tuple) -> dict | None:
+def _checkout_tax_error_under_lock(
+    basket: Basket, checked_location: tuple, checked_tax: int | None
+) -> dict | None:
     """
-    The checkout error for a basket that isn't where it's expected to be.
+    Take the basket lock, and check the tax is still the one checkout checked.
 
-    The user was shown tax for expected_location, so a basket somewhere else
-    can't be charged. One that costs nothing can: it has no tax to get wrong.
+    Another request may have re-located the basket while this one waited for
+    the lock: use the location it saved, and tax the basket for it if that
+    hasn't happened yet.
 
     Returns:
     - dict|None: the error payload, or None if checkout can go on
     """
 
-    if basket_location_key(basket) == expected_location or not basket_charges_user(
+    lock_basket(basket, refresh_location=True)
+    if basket_location_key(basket) != checked_location:
+        recalculate_basket_tax(basket, redetermine=True)
+    return _checkout_tax_error(basket, checked_tax)
+
+
+def _checkout_tax_error(basket: Basket, expected_tax_version_id: int | None):
+    """
+    The checkout error for a basket taxed differently than the user was shown.
+
+    The user was shown the tax at expected_tax_version_id (None for no tax). A
+    move that leaves that as it was, such as one between two countries that
+    aren't taxed, needs no second look at the cart. A different tax needs one
+    even if it comes to the same amount, so the user sees which tax they're
+    charged. A basket that costs nothing has no tax to get wrong.
+
+    Returns:
+    - dict|None: the error payload, or None if checkout can go on
+    """
+
+    if basket.tax_rate_version_id == expected_tax_version_id or not basket_charges_user(
         basket
     ):
         return None
 
     log.info(
-        "Basket %s location changed at checkout from %s to %s; back to the cart",
+        "Basket %s tax changed at checkout from version %s to %s "
+        "(location now %s); back to the cart",
         basket.id,
-        expected_location,
+        expected_tax_version_id,
+        basket.tax_rate_version_id,
         basket_location_key(basket),
     )
     return {
