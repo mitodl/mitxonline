@@ -604,6 +604,15 @@ def test_add_discount_to_basket_not_found(
     assert basket.discounts.get().redeemed_discount == existing_discount
 
 
+def test_add_discount_to_basket_requires_code(user_drf_client):
+    """A request without a discount code is a 400."""
+    resp = user_drf_client.post(reverse("v0:baskets_api-add_discount"))
+
+    assert resp.status_code == 400
+    assert resp.json() == {"error": "discount_code is required"}
+    assert_matches_openapi_response(resp, "/api/v0/baskets/add_discount/", "post")
+
+
 @pytest.mark.parametrize("code_exists", [True, False])
 def test_add_discount_to_basket_not_found_without_basket(
     user, user_drf_client, code_exists

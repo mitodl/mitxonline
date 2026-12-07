@@ -2343,7 +2343,8 @@ paths:
         or `not_better` when the basket keeps its current discount. `contract_code_kept`
         means a basket item is tied to a B2B contract and the basket keeps that contract''s
         code, whatever the submitted code would charge. A code that doesn''t exist
-        and a code that isn''t valid for the basket both get the same 404.'
+        and a code that isn''t valid for the basket both get the same 404; a request
+        without `discount_code` gets a 400.'
       parameters:
       - in: query
         name: discount_code

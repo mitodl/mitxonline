@@ -186,7 +186,7 @@ _AddDiscountErrorSerializer = inline_serializer(
         "`contract_code_kept` means a basket item is tied to a B2B contract and the "
         "basket keeps that contract's code, whatever the submitted code would "
         "charge. A code that doesn't exist and a code that isn't valid for the basket "
-        "both get the same 404."
+        "both get the same 404; a request without `discount_code` gets a 400."
     ),
     methods=["POST"],
     request=None,
@@ -214,6 +214,11 @@ def add_discount_to_basket(request):
         Response: HTTP response
     """
     discount_code = request.query_params.get("discount_code")
+    if not discount_code:
+        return Response(
+            {"error": "discount_code is required"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     # A real code that isn't valid for this basket gets the same response as
     # an unknown one, so this endpoint doesn't confirm that a single-use or
     # learner-tied code exists.
@@ -222,29 +227,23 @@ def add_discount_to_basket(request):
         status=status.HTTP_404_NOT_FOUND,
     )
 
-    try:
-        # The lock makes concurrent submissions compare against each other's
-        # result, so a weaker code can't overwrite a stronger one, and keeps
-        # the response's basket the one this request's result describes.
-        with transaction.atomic():
-            # Establish the basket before looking the code up, so an unknown
-            # code and an invalid one both leave the learner with a basket.
-            basket = establish_basket_for_request(request, for_update=True)
-            try:
-                discount = Discount.objects.get(discount_code=discount_code)
-            except Discount.DoesNotExist:
-                return not_found
-            result = apply_discount_to_basket(basket, discount)
-            if result == DiscountApplication.NOT_VALID:
-                return not_found
-            data = AddDiscountResponseSerializer(
-                basket, context={"discount_result": result}
-            ).data
-    except ValueError:
-        return Response(
-            {"error": "An error occurred while applying the discount."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+    # The lock makes concurrent submissions compare against each other's
+    # result, so a weaker code can't overwrite a stronger one, and keeps the
+    # response's basket the one this request's result describes.
+    with transaction.atomic():
+        # Establish the basket before looking the code up, so an unknown code
+        # and an invalid one both leave the learner with a basket.
+        basket = establish_basket_for_request(request, for_update=True)
+        try:
+            discount = Discount.objects.get(discount_code=discount_code)
+        except Discount.DoesNotExist:
+            return not_found
+        result = apply_discount_to_basket(basket, discount)
+        if result == DiscountApplication.NOT_VALID:
+            return not_found
+        data = AddDiscountResponseSerializer(
+            basket, context={"discount_result": result}
+        ).data
 
     return Response(data, status=status.HTTP_200_OK)
 
