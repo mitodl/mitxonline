@@ -2006,7 +2006,7 @@ def _enroll_in_program_for_b2b(
     Enroll the user in the specified program as part of a B2B course enrollment.
 
     Validates that the program belongs to a contract that the specified course
-    also belongs to, and creates a verified ProgramEnrollment if one doesn't
+    also belongs to, and creates an upgraded ProgramEnrollment if one doesn't
     exist.
 
     Args:

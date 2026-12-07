@@ -1141,11 +1141,11 @@ class CheckoutProductView(RedirectView):
             return None
         run = runs[0]
 
-        # Only a program the learner actually paid for counts - a verified
+        # Only a program the learner actually paid for counts - an upgraded
         # enrollment can also be set without a purchase (e.g. by staff), and
         # that shouldn't make the program's courses free.
         # order_by keeps this deterministic if the learner somehow holds more
-        # than one matching verified program enrollment (e.g. the course is
+        # than one matching upgraded program enrollment (e.g. the course is
         # in multiple programs) -- prefer the most recently created one.
         program_enrollment = (
             ProgramEnrollment.objects.filter(
