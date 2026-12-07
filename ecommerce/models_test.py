@@ -2325,39 +2325,30 @@ def test_line_product_resolves_its_own_courseware_when_the_ids_disagree(
         assert line.product.purchasable_object == snapshotted
 
 
-def test_program_discount_code_regex_matches_only_program_codes():
-    """
-    program_discount_code_regex matches the codes make_program_discount_code
-    makes for the given programs, with regex characters in the readable_id
-    taken literally, and nothing that only starts with a readable_id.
-    """
-    readable_id = "program-v1:MITx+DEDP.1"
-    other_readable_id = "program-v1:MITx+SCM"
-    matching = [
-        Discount.make_program_discount_code(readable_id),
-        Discount.make_program_discount_code(other_readable_id),
-    ]
-    not_matching = [
-        f"{readable_id}-SPRING",
-        f"{readable_id}{uuid.uuid4()}",
-        f"{readable_id}-2-{uuid.uuid4()}",
-        f"{readable_id}-{uuid.uuid4()}-extra",
-        f"{readable_id}-{str(uuid.uuid4()).upper()}",
-        # "+" and "." are literal, not "one or more" / "any character"
-        f"program-v1:MITxx+DEDP.1-{uuid.uuid4()}",
-        f"program-v1:MITx+DEDPx1-{uuid.uuid4()}",
-        f"x{readable_id}-{uuid.uuid4()}",
-        Discount.make_program_discount_code("program-v1:MITx+OTHER"),
-    ]
-    for code in matching + not_matching:
-        InternalDiscountFactory.create(discount_code=code)
+@pytest.mark.parametrize(
+    "readable_id", ["program-v1:MITx+DEDP.1", "program-1", "program-v1:MITx+DEDP-2"]
+)
+def test_program_readable_id_from_code_reads_program_codes(readable_id):
+    """program_readable_id_from_code reads back the program in a program code."""
+    code = Discount.make_program_discount_code(readable_id)
 
-    matched = set(
-        Discount.objects.filter(
-            discount_code__regex=Discount.program_discount_code_regex(
-                [readable_id, other_readable_id]
-            )
-        ).values_list("discount_code", flat=True)
-    )
+    assert Discount.program_readable_id_from_code(code) == readable_id
 
-    assert matched == set(matching)
+
+FIXED_UUID = "1af81f22-a6a3-4193-8e51-709d951fdae5"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "program-v1:MITx+DEDP-SPRING",
+        f"program-v1:MITx+DEDP{FIXED_UUID}",
+        f"program-v1:MITx+DEDP-{FIXED_UUID}-extra",
+        f"program-v1:MITx+DEDP-{FIXED_UUID.upper()}",
+        f"-{FIXED_UUID}",
+        "",
+    ],
+)
+def test_program_readable_id_from_code_rejects_other_codes(code):
+    """A code without the program code's exact form names no program."""
+    assert Discount.program_readable_id_from_code(code) is None

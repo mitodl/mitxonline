@@ -455,7 +455,8 @@ class Discount(TimestampedModel):
         help_text="The B2B contract this enrollment code belongs to, if it is one.",
     )
 
-    PROGRAM_DISCOUNT_CODE_UUID_REGEX = (
+    PROGRAM_DISCOUNT_CODE_PATTERN = re.compile(
+        r"(?P<readable_id>.+)-"
         r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
     )
 
@@ -466,24 +467,24 @@ class Discount(TimestampedModel):
         ecommerce.api.create_verified_program_discount).
 
         The code is the program's readable_id, a dash and a UUID, so
-        program_discount_code_regex can tell which program it belongs to.
+        program_readable_id_from_code can tell which program it belongs to.
         """
         return f"{program_readable_id}-{uuid.uuid4()}"
 
     @classmethod
-    def program_discount_code_regex(cls, program_readable_ids: Iterable[str]) -> str:
+    def program_readable_id_from_code(cls, discount_code: str) -> str | None:
         """
-        A database regex that matches only codes make_program_discount_code
-        made for one of these programs.
+        The readable_id in a code make_program_discount_code made, or None
+        if the code doesn't have that form.
 
-        A prefix match isn't enough: "program-v1:MITx+DEDP" is a prefix of a
-        hand-made "program-v1:MITx+DEDP-SPRING" code, and of the codes of a
-        program named "program-v1:MITx+DEDP-2". Matching the whole code (the
-        readable_id, then a dash and a UUID, and nothing else) leaves those
-        out.
+        The whole code has to match (the readable_id, then a dash and a UUID,
+        and nothing else), so a hand-made "program-v1:MITx+DEDP-SPRING" code
+        isn't read as belonging to "program-v1:MITx+DEDP". Callers still have
+        to check the readable_id names a real program, and that the discount
+        is internal.
         """
-        readable_ids = "|".join(re.escape(rid) for rid in program_readable_ids)
-        return f"^({readable_ids})-{cls.PROGRAM_DISCOUNT_CODE_UUID_REGEX}$"
+        match = cls.PROGRAM_DISCOUNT_CODE_PATTERN.fullmatch(discount_code)
+        return match["readable_id"] if match else None
 
     class Meta:
         # A storage-layer backstop for the row-local clauses of
