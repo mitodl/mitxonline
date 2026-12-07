@@ -901,20 +901,8 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
             continue
         released_run_enrollments.append(run_enrollment)
 
-    audit_runs = _release_program_run_enrollments(
+    downgraded_run_enrollments = _release_program_run_enrollments(
         user, program, released_run_enrollments, program_prefix_filter
-    )
-
-    if not audit_runs:
-        return downgraded_program_enrollment, []
-
-    downgraded_run_enrollments, _ = create_run_enrollments(
-        user,
-        audit_runs,
-        mode=EDX_ENROLLMENT_AUDIT_MODE,
-        change_status=ENROLL_CHANGE_STATUS_REFUNDED,
-        keep_failed_enrollments=True,
-        skip_country_block_check=True,
     )
 
     return downgraded_program_enrollment, downgraded_run_enrollments
@@ -930,12 +918,18 @@ def _release_program_run_enrollments(
     of the program purchase. Left fulfilled, their PaidCourseRun rows make
     checkout think the learner already bought the run
     (Basket.has_user_purchased_same_courserun), so a learner whose program was
-    refunded couldn't buy one of its runs on its own. The PaidCourseRun rows
-    are kept as the record of what the order paid for; checkout only counts
-    fulfilled orders.
+    refunded couldn't buy one of its runs on its own.
 
-    Runs with no audit track are then unenrolled; the rest are returned for
-    the caller to downgrade.
+    Runs with no audit track are then unenrolled (which deletes their
+    PaidCourseRun rows); the rest are downgraded to audit.
+
+    The order refunds and the enrollment changes share one transaction.
+    Refunding the orders is what lets checkout sell the run again, so if they
+    committed first, the learner could buy and fulfill the run before the
+    enrollment changes ran, and those changes would then unenroll or downgrade
+    the newly paid enrollment and delete its PaidCourseRun row. In one
+    transaction, checkout sees the run as already purchased until the
+    enrollments are updated too.
 
     Args:
         user (User): the learner
@@ -946,22 +940,22 @@ def _release_program_run_enrollments(
             redeemed a discount from the refunded program's tree
 
     Returns:
-        list of CourseRun: the runs that have an audit track to downgrade to
+        list of CourseRunEnrollment: the enrollments downgraded to audit
     """
     if not run_enrollments:
         return []
 
-    orders = Order.objects.filter(
-        id__in=PaidCourseRun.objects.filter(
-            program_prefix_filter,
-            user=user,
-            course_run__in=[enrollment.run for enrollment in run_enrollments],
-            order__state=OrderStatus.FULFILLED,
-            order__total_price_paid=0,
-        ).values_list("order_id", flat=True)
-    )
     reason = f"Program {program.readable_id} was refunded"
     with transaction.atomic():
+        orders = Order.objects.filter(
+            id__in=PaidCourseRun.objects.filter(
+                program_prefix_filter,
+                user=user,
+                course_run__in=[enrollment.run for enrollment in run_enrollments],
+                order__state=OrderStatus.FULFILLED,
+                order__total_price_paid=0,
+            ).values_list("order_id", flat=True)
+        )
         for order in orders:
             # The program refund sends the learner its own email, so these $0
             # orders don't each send one.
@@ -976,20 +970,32 @@ def _release_program_run_enrollments(
                 send_email=False,
             )
 
-    # After the refund: deactivate_run_enrollment deletes the PaidCourseRun
-    # rows used above to find the orders.
-    audit_runs = []
-    for enrollment in run_enrollments:
-        if enrollment.run.has_free_audit:
-            audit_runs.append(enrollment.run)
-        else:
-            # No audit track to fall back to, so the learner is unenrolled.
-            deactivate_run_enrollment(
-                enrollment,
-                ENROLL_CHANGE_STATUS_REFUNDED,
-                keep_failed_enrollments=True,
-            )
-    return audit_runs
+        # After the refund: deactivate_run_enrollment deletes the PaidCourseRun
+        # rows used above to find the orders.
+        audit_runs = []
+        for enrollment in run_enrollments:
+            if enrollment.run.has_free_audit:
+                audit_runs.append(enrollment.run)
+            else:
+                # No audit track to fall back to, so the learner is unenrolled.
+                deactivate_run_enrollment(
+                    enrollment,
+                    ENROLL_CHANGE_STATUS_REFUNDED,
+                    keep_failed_enrollments=True,
+                )
+
+        if not audit_runs:
+            return []
+
+        downgraded_run_enrollments, _ = create_run_enrollments(
+            user,
+            audit_runs,
+            mode=EDX_ENROLLMENT_AUDIT_MODE,
+            change_status=ENROLL_CHANGE_STATUS_REFUNDED,
+            keep_failed_enrollments=True,
+            skip_country_block_check=True,
+        )
+    return downgraded_run_enrollments
 
 
 def _downgrade_or_deactivate_program_enrollment(user, program):

@@ -1152,6 +1152,54 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         paid_run.order.refresh_from_db()
         assert paid_run.order.state == OrderStatus.REFUNDED
 
+    @pytest.mark.parametrize("has_audit_track", [True, False])
+    def test_program_order_refund_rolls_back_with_enrollment_change(
+        self, mocker, program_setup, has_audit_track
+    ):
+        """
+        The $0 program order is refunded in the same transaction as the
+        enrollment change. If it committed first, checkout could sell the run
+        again and the enrollment change would then hit the new purchase.
+        """
+        if not has_audit_track:
+            program_setup.run.enrollment_modes.filter(
+                mode_slug=EDX_ENROLLMENT_AUDIT_MODE
+            ).delete()
+        run_enrollment = CourseRunEnrollmentFactory.create(
+            user=program_setup.user,
+            run=program_setup.run,
+            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+            active=True,
+        )
+        paid_run = self._paid_course_run(
+            program_setup.user,
+            program_setup.run,
+            total_price_paid=Decimal("0.00"),
+            discount_code=f"{program_setup.program.readable_id}-{uuid4()}",
+        )
+        failing_target = (
+            "courses.api.create_run_enrollments"
+            if has_audit_track
+            else "courses.api.deactivate_run_enrollment"
+        )
+        mocker.patch(failing_target, side_effect=RuntimeError("boom"))
+
+        with pytest.raises(RuntimeError):
+            downgrade_program_enrollment_and_verified_runs(
+                program_setup.user, program_setup.program
+            )
+
+        paid_run.order.refresh_from_db()
+        assert paid_run.order.state == OrderStatus.FULFILLED
+        assert not paid_run.order.transactions.filter(
+            transaction_type=TRANSACTION_TYPE_REFUND
+        ).exists()
+        assert PaidCourseRun.fulfilled_paid_course_run_exists(
+            program_setup.user, program_setup.run
+        )
+        run_enrollment.refresh_from_db()
+        assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+
     def test_downgrades_run_in_nested_program(self, mocker, program_setup):
         """Runs in programs nested in the purchased program are downgraded too."""
         nested_program = ProgramFactory.create()
