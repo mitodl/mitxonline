@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Iterable  # noqa: TC003
 from dataclasses import dataclass
@@ -453,6 +454,36 @@ class Discount(TimestampedModel):
         blank=True,
         help_text="The B2B contract this enrollment code belongs to, if it is one.",
     )
+
+    PROGRAM_DISCOUNT_CODE_UUID_REGEX = (
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    )
+
+    @staticmethod
+    def make_program_discount_code(program_readable_id: str) -> str:
+        """
+        Make the code for a program's internal 100%-off discount (see
+        ecommerce.api.create_verified_program_discount).
+
+        The code is the program's readable_id, a dash and a UUID, so
+        program_discount_code_regex can tell which program it belongs to.
+        """
+        return f"{program_readable_id}-{uuid.uuid4()}"
+
+    @classmethod
+    def program_discount_code_regex(cls, program_readable_ids: Iterable[str]) -> str:
+        """
+        A database regex that matches only codes make_program_discount_code
+        made for one of these programs.
+
+        A prefix match isn't enough: "program-v1:MITx+DEDP" is a prefix of a
+        hand-made "program-v1:MITx+DEDP-SPRING" code, and of the codes of a
+        program named "program-v1:MITx+DEDP-2". Matching the whole code (the
+        readable_id, then a dash and a UUID, and nothing else) leaves those
+        out.
+        """
+        readable_ids = "|".join(re.escape(rid) for rid in program_readable_ids)
+        return f"^({readable_ids})-{cls.PROGRAM_DISCOUNT_CODE_UUID_REGEX}$"
 
     class Meta:
         # A storage-layer backstop for the row-local clauses of

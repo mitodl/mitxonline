@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import operator
 import re
 import time
 from collections import Counter, defaultdict, namedtuple
@@ -12,7 +11,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from functools import reduce
 from traceback import format_exc
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
@@ -94,7 +92,13 @@ from courses.utils import (
     is_letter_grade_valid,
 )
 from ecommerce.constants import REDEMPTION_TYPE_INTERNAL
-from ecommerce.models import Order, OrderStatus, Product
+from ecommerce.models import (
+    Discount,
+    DiscountRedemption,
+    Order,
+    OrderStatus,
+    Product,
+)
 from main import features
 from main.utils import get_learn_product_url
 from openedx.api import (
@@ -804,11 +808,13 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
     from a $0 order redeeming this program's internal enrollment-code
     discount (see create_verified_program_course_run_enrollment, which
     creates a real but zero-value order for a program-verified learner
-    enrolling directly in one of the program's runs). That discount's code
-    is always generated as f"{program.readable_id}-{uuid}" (see
-    create_verified_program_discount), so a fulfilled $0 order is only
-    treated as program-linked when one of its redeemed discount codes
-    starts with the program's readable_id. Those program-linked $0 orders
+    enrolling directly in one of the program's runs). That discount is
+    internal and its code is the program's readable_id, a dash and a UUID
+    (see Discount.make_program_discount_code), so a fulfilled $0 order is
+    only treated as program-linked when it redeemed an internal discount
+    whose whole code has that form for a program in the refunded tree
+    (Discount.program_discount_code_regex). A code that merely starts with
+    the readable_id doesn't count. Those program-linked $0 orders
     are refunded for the runs that are downgraded or unenrolled, so the
     learner can buy the run on its own afterwards.
 
@@ -859,18 +865,20 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
         b2b_contract__isnull=True,
     ).select_related("run")
 
-    # Zero-value orders for runs in nested programs redeem a discount named
-    # after the nested program, so match every program in the tree.
-    program_prefix_filter = reduce(
-        operator.or_,
-        (
-            Q(
-                order__discounts__redeemed_discount__discount_code__startswith=readable_id
-            )
-            for readable_id in Program.objects.filter(
-                id__in=program_tree_ids
-            ).values_list("readable_id", flat=True)
-        ),
+    # Orders that redeemed one of the program tree's internal discounts. Runs
+    # in nested programs redeem a discount named after the nested program, so
+    # match every program in the tree. The whole code has to be one that
+    # create_verified_program_discount makes, so a discount whose code merely
+    # starts with a readable_id isn't counted.
+    program_order_filter = Q(
+        order_id__in=DiscountRedemption.objects.filter(
+            redeemed_discount__redemption_type=REDEMPTION_TYPE_INTERNAL,
+            redeemed_discount__discount_code__regex=Discount.program_discount_code_regex(
+                Program.objects.filter(id__in=program_tree_ids).values_list(
+                    "readable_id", flat=True
+                )
+            ),
+        ).values("redeemed_order_id")
     )
 
     # Courses another fulfilled program purchase still covers, e.g. a nested
@@ -895,21 +903,21 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
                 course_run=run,
                 order__state=OrderStatus.FULFILLED,
             )
-            .exclude(program_prefix_filter, order__total_price_paid=0)
+            .exclude(program_order_filter, order__total_price_paid=0)
             .exists()
         ):
             continue
         released_run_enrollments.append(run_enrollment)
 
     downgraded_run_enrollments = _release_program_run_enrollments(
-        user, program, released_run_enrollments, program_prefix_filter
+        user, program, released_run_enrollments, program_order_filter
     )
 
     return downgraded_program_enrollment, downgraded_run_enrollments
 
 
 def _release_program_run_enrollments(
-    user, program, run_enrollments, program_prefix_filter
+    user, program, run_enrollments, program_order_filter
 ):
     """
     Take away the verified access a refunded program gave these enrollments.
@@ -936,8 +944,8 @@ def _release_program_run_enrollments(
         program (Program): the refunded program
         run_enrollments (list of CourseRunEnrollment): the verified
             enrollments the refund takes away
-        program_prefix_filter (Q): matches PaidCourseRun rows whose order
-            redeemed a discount from the refunded program's tree
+        program_order_filter (Q): matches PaidCourseRun rows whose order
+            redeemed an internal discount of the refunded program's tree
 
     Returns:
         list of CourseRunEnrollment: the enrollments downgraded to audit
@@ -949,7 +957,7 @@ def _release_program_run_enrollments(
     with transaction.atomic():
         orders = Order.objects.filter(
             id__in=PaidCourseRun.objects.filter(
-                program_prefix_filter,
+                program_order_filter,
                 user=user,
                 course_run__in=[enrollment.run for enrollment in run_enrollments],
                 order__state=OrderStatus.FULFILLED,

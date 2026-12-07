@@ -133,10 +133,15 @@ from courses.models import (
     ProgramRequirementNodeType,
     VerifiableCredential,
 )
-from ecommerce.constants import REDEMPTION_TYPE_INTERNAL, TRANSACTION_TYPE_REFUND
+from ecommerce.constants import (
+    REDEMPTION_TYPE_INTERNAL,
+    REDEMPTION_TYPE_UNLIMITED,
+    TRANSACTION_TYPE_REFUND,
+)
 from ecommerce.factories import (
     DiscountFactory,
     DiscountRedemptionFactory,
+    InternalDiscountFactory,
     LineFactory,
     OrderFactory,
     ProductFactory,
@@ -1035,12 +1040,21 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         )
 
     @staticmethod
-    def _paid_course_run(user, run, *, total_price_paid, discount_code=None):
+    def _paid_course_run(
+        user,
+        run,
+        *,
+        total_price_paid,
+        discount_code=None,
+        redemption_type=REDEMPTION_TYPE_INTERNAL,
+    ):
         """
         Create a fulfilled PaidCourseRun for run/user at the given amount.
 
         If discount_code is given, the order redeems a Discount with that
-        code (used to simulate program-linked vs. unrelated $0 orders).
+        code (used to simulate program-linked vs. unrelated $0 orders). The
+        discount is internal, like a program's, unless redemption_type says
+        otherwise.
         """
         order = OrderFactory.create(
             purchaser=user,
@@ -1048,7 +1062,9 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
             total_price_paid=total_price_paid,
         )
         if discount_code is not None:
-            discount = DiscountFactory.create(discount_code=discount_code)
+            discount = InternalDiscountFactory.create(
+                discount_code=discount_code, redemption_type=redemption_type
+            )
             DiscountRedemptionFactory.create(
                 redeemed_by=user,
                 redeemed_discount=discount,
@@ -1524,6 +1540,58 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
         paid_run.order.refresh_from_db()
         assert paid_run.order.state == OrderStatus.FULFILLED
+
+    @pytest.mark.parametrize(
+        ("code_suffix", "redemption_type"),
+        [
+            # Bulk-generated with the readable_id and a dash as the prefix, so
+            # it has the program code's shape, but learners can redeem it.
+            ("-{uuid}", REDEMPTION_TYPE_UNLIMITED),
+            # Internal, but not a code create_verified_program_discount makes.
+            ("-SPRING", REDEMPTION_TYPE_INTERNAL),
+            ("{uuid}", REDEMPTION_TYPE_INTERNAL),
+            # Another program's code, whose readable_id starts with this one's.
+            ("-2-{uuid}", REDEMPTION_TYPE_INTERNAL),
+            ("2-{uuid}", REDEMPTION_TYPE_INTERNAL),
+            # The program's code with something after it.
+            ("-{uuid}-extra", REDEMPTION_TYPE_INTERNAL),
+        ],
+    )
+    def test_preserves_zero_value_run_enrollment_with_lookalike_program_code(
+        self, mocker, program_setup, code_suffix, redemption_type
+    ):
+        """
+        A $0 order whose discount code only starts with the program's
+        readable_id isn't the program's. Its run stays verified and the order
+        stays fulfilled.
+        """
+        run_enrollment = CourseRunEnrollmentFactory.create(
+            user=program_setup.user,
+            run=program_setup.run,
+            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+            active=True,
+        )
+        paid_run = self._paid_course_run(
+            program_setup.user,
+            program_setup.run,
+            total_price_paid=Decimal("0.00"),
+            discount_code=program_setup.program.readable_id
+            + code_suffix.format(uuid=uuid4()),
+            redemption_type=redemption_type,
+        )
+        mocker.patch("courses.api.enroll_in_edx_course_runs")
+
+        _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
+            program_setup.user, program_setup.program
+        )
+
+        assert downgraded_runs == []
+        run_enrollment.refresh_from_db()
+        assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+        assert run_enrollment.active is True
+        paid_run.order.refresh_from_db()
+        assert paid_run.order.state == OrderStatus.FULFILLED
+        assert PaidCourseRun.objects.filter(pk=paid_run.pk).exists()
 
     @pytest.mark.parametrize(
         "is_b2b_enrollment",

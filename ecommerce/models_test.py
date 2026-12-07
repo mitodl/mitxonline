@@ -2323,3 +2323,41 @@ def test_line_product_resolves_its_own_courseware_when_the_ids_disagree(
 
     with django_assert_num_queries(1):
         assert line.product.purchasable_object == snapshotted
+
+
+def test_program_discount_code_regex_matches_only_program_codes():
+    """
+    program_discount_code_regex matches the codes make_program_discount_code
+    makes for the given programs, with regex characters in the readable_id
+    taken literally, and nothing that only starts with a readable_id.
+    """
+    readable_id = "program-v1:MITx+DEDP.1"
+    other_readable_id = "program-v1:MITx+SCM"
+    matching = [
+        Discount.make_program_discount_code(readable_id),
+        Discount.make_program_discount_code(other_readable_id),
+    ]
+    not_matching = [
+        f"{readable_id}-SPRING",
+        f"{readable_id}{uuid.uuid4()}",
+        f"{readable_id}-2-{uuid.uuid4()}",
+        f"{readable_id}-{uuid.uuid4()}-extra",
+        f"{readable_id}-{str(uuid.uuid4()).upper()}",
+        # "+" and "." are literal, not "one or more" / "any character"
+        f"program-v1:MITxx+DEDP.1-{uuid.uuid4()}",
+        f"program-v1:MITx+DEDPx1-{uuid.uuid4()}",
+        f"x{readable_id}-{uuid.uuid4()}",
+        Discount.make_program_discount_code("program-v1:MITx+OTHER"),
+    ]
+    for code in matching + not_matching:
+        InternalDiscountFactory.create(discount_code=code)
+
+    matched = set(
+        Discount.objects.filter(
+            discount_code__regex=Discount.program_discount_code_regex(
+                [readable_id, other_readable_id]
+            )
+        ).values_list("discount_code", flat=True)
+    )
+
+    assert matched == set(matching)
