@@ -143,16 +143,14 @@ class TaxDetermination:
     Attributes:
     - tax_rate (TaxRate): the rate to charge. It carries latest_version_id.
     - location_flag (LocationFlag): the "tax" flag the user matched
+    - location_flag_version (Version|None): the newest version of that flag,
+      read in the same query as the flag, so it is the rule that was
+      evaluated (None if the flag has never been saved in a revision)
     """
 
     tax_rate: TaxRate
     location_flag: LocationFlag
-
-
-def latest_version(obj) -> Version | None:
-    """Return the newest reversion version of an object, if it has one."""
-
-    return Version.objects.get_for_object(obj).order_by("-pk").first()
+    location_flag_version: Version | None
 
 
 def get_tax_rate_for_locations(
@@ -194,15 +192,39 @@ def get_tax_determination_for_locations(
     if not country_codes:
         return None
 
-    flags = LocationFlag.objects.filter(
-        flag_type=LOCATION_FLAG_TYPE_TAX, country_code__in=country_codes
-    ).order_by("country_code", "id")
+    # Each flag comes with the ID of its newest version from the same
+    # statement, as TaxRate does, so the version cited is the rule evaluated.
+    flags = (
+        LocationFlag.objects.filter(
+            flag_type=LOCATION_FLAG_TYPE_TAX, country_code__in=country_codes
+        )
+        .annotate(
+            latest_version_id=Subquery(
+                Version.objects.get_for_model(LocationFlag)
+                .filter(object_id=Cast(OuterRef("pk"), output_field=CharField()))
+                .order_by("-pk")
+                .values("pk")[:1]
+            )
+        )
+        .order_by("country_code", "id")
+    )
 
     for flag in flags:
         if flag.evaluate(locations) and (
             tax_rate := get_tax_rate_for_locale(str(flag.country_code))
         ):
-            return TaxDetermination(tax_rate=tax_rate, location_flag=flag)
+            # Versions are never changed once written, so loading this one
+            # separately can't disagree with the ID read with the flag.
+            flag_version = (
+                Version.objects.get(pk=flag.latest_version_id)
+                if flag.latest_version_id is not None
+                else None
+            )
+            return TaxDetermination(
+                tax_rate=tax_rate,
+                location_flag=flag,
+                location_flag_version=flag_version,
+            )
 
     return None
 
