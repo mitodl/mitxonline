@@ -12,8 +12,11 @@
 (*  - PaidCourseRun is a separate row that deferral re-points at the new   *)
 (*    run (only if its order is FULFILLED) and unenrollment deletes.       *)
 (*  - A refund keeps PaidCourseRun rows (order just becomes REFUNDED).     *)
-(*  - downgrade_learner_from_order acts only on order.purchased_runs and   *)
-(*    only if the enrollment in that run is ACTIVE.                        *)
+(*  - downgrade_learner_from_order acts on order.enrolled_paid_runs (the  *)
+(*    order lines plus the runs its PaidCourseRun rows point at, minus     *)
+(*    runs another fulfilled order also pays for) and only if the          *)
+(*    enrollment in that run is ACTIVE. A deferral moves PaidCourseRun     *)
+(*    only for a FULFILLED order, so a refunded order's row stays put.     *)
 (*  - defer_enrollment has no check that the source enrollment is verified,*)
 (*    and an "already deferred" source skips the downgrade/payment move.   *)
 (*                                                                         *)
@@ -195,10 +198,15 @@ Refund(o) ==
     /\ queue' = [queue EXCEPT ![o] = TRUE]
     /\ UNCHANGED <<lines, pcr, fp, crashed, st, md, cs, done>>
 
-\* downgrade_learner_from_order: only the runs on the order's lines, only if active.
+\* Order.enrolled_paid_runs: the order's lines and its PaidCourseRun runs, less
+\* runs a different fulfilled order also pays for.
+PaidElsewhere(o, r) == \E p \in Orders : p # o /\ order[p] = "fulfilled" /\ r \in pcr[p]
+Covered(o) == {r \in lines[o] \cup pcr[o] : ~PaidElsewhere(o, r)}
+
+\* downgrade_learner_from_order: only the runs the order covers, only if active.
 DowngradeEffect(o) ==
-    /\ md' = [r \in Runs |-> IF r \in lines[o] /\ st[r] = "active" THEN "audit" ELSE md[r]]
-    /\ cs' = [r \in Runs |-> IF r \in lines[o] /\ st[r] = "active" THEN "refunded" ELSE cs[r]]
+    /\ md' = [r \in Runs |-> IF r \in Covered(o) /\ st[r] = "active" THEN "audit" ELSE md[r]]
+    /\ cs' = [r \in Runs |-> IF r \in Covered(o) /\ st[r] = "active" THEN "refunded" ELSE cs[r]]
 
 Downgrade(o) ==
     /\ queue[o]

@@ -18,7 +18,6 @@ Run `bash run_tlc.sh` with no model to see the model names. TLC prints the count
 | 4 | [Unenrolling leaves `enrollment_mode` as verified, so reactivation is free](04-unenroll-leaves-verified-mode.md) | Confirmed (local record) |
 | 5 | [Free verified program enrollment enables $0 orders for more runs](05-free-program-verified-opens-zero-orders.md) | Depends on program requirement configuration |
 | 6 | [Inactive program enrollment can become verified](06-upgrade-program-enrollment-without-active-check.md) | Confirmed |
-| 7 | [Refunding a deferred order downgrades the original run, not the deferred-to run](07-refund-after-deferral-downgrades-wrong-run.md) | Confirmed |
 | 8 | [Deferral between refund and the async downgrade has the same effect](08-deferral-between-refund-and-downgrade.md) | Confirmed |
 | 9 | [Deferring twice from the same original run gives two verified seats for one payment](09-double-deferral-two-verified-seats.md) | Confirmed (likely a support error) |
 | 10 | [`defer_enrollment` does not check the source mode, so deferring an audit learner grants a free verified seat](10-defer-from-audit-grants-verified.md) | Design question (support action) |
@@ -33,7 +32,6 @@ Run `bash run_tlc.sh` with no model to see the model names. TLC prints the count
 | 19 | [Two members can redeem the same one-time code](19-one-time-code-redeemed-twice.md) | Unconfirmed (timing) |
 | 20 | [Refund never revokes the course certificate, and the refund window ignores certificates](20-refund-does-not-revoke-certificate.md) | Confirmed |
 | 21 | [Program refund leaves the program certificate in force](21-program-refund-keeps-program-certificate.md) | Confirmed |
-| 22 | [Revoking a course certificate does not touch an issued program certificate](22-course-cert-revoke-leaves-program-cert.md) | Confirmed |
 | 23 | [Certificate stays in force without a passing grade](23-certificate-without-passing-grade.md) | Confirmed |
 | 24 | [Program certificates are never re-validated after issue](24-program-certificate-never-revalidated.md) | Possibly intended |
 | 25 | [Each approved save creates another external discount](25-duplicate-external-discounts.md) | Valid in code; not occurring in production (the discount task cannot run) |
@@ -54,10 +52,17 @@ On 2026-11-24 read-only counts were taken from production (counts only, no learn
 |---|---|
 | Occurring in the data | 13, 21 (consistent), 23 (consistent, upper bound) |
 | Exposure exists, no case found | 2, 3, 4, 6, 7, 10, 20 |
-| Not occurring | 11, 12, 15, 22, 25 (discount task cannot run), 27 |
+| Not occurring | 11, 12, 15, 25 (discount task cannot run), 27 |
 | Not testable from the database | 5, 8, 9, 14, 16, 17, 18, 19, 24, 26, 28-33 |
 
 All 100 contracts are free (no price or zero), so contract seats are never paid. A payment for a contract run is a public purchase.
+
+## Fixed
+
+These issues were fixed on `main` and their files were removed. The models were updated to match.
+
+- Refunding a deferred order downgraded the original run, not the deferred-to run (was 7). `Order.enrolled_paid_runs` (#4371) now includes the run the `PaidCourseRun` points at. Issue 8 is the part this does not cover.
+- Revoking a course certificate left an issued program certificate (was 22). `revoke_program_certificates_if_requirements_unmet` (#4368) now re-checks the affected program certificates, and any program that requires them.
 
 ## Retracted
 
@@ -87,7 +92,7 @@ exec(open("docs/tla/issues/repro_helpers.py").read()); mock_edx()
 
 ## Test results
 
-`repro_test.py` runs the repros as pytest tests against `main` (last run 2026-11-24 on `2a8fbe02`: only test 01 passes, the other 23 still reproduce). Each test asserts the correct behavior, so a failing test means the issue reproduces. Run it with:
+`repro_test.py` runs the repros as pytest tests against `main` (last run 2026-11-24 on `2a8fbe02`, when every test but the since-fixed ones reproduced). Each test asserts the correct behavior, so a failing test means the issue reproduces. Run it with:
 
 ```bash
 docker compose build web    # the image must match uv.lock
@@ -99,7 +104,7 @@ Results by issue:
 
 | Result | Issues |
 |---|---|
-| Reproduced | 1, 2, 3, 4, 6, 7, 8, 9, 10, 14, 15, 20, 21, 22, 23, 25, 27, 28, 29, 32 |
+| Reproduced | 2, 3, 4, 6, 8, 9, 10, 14, 15, 20, 21, 23, 25, 27, 28, 29, 32 |
 | Behavior reproduced, bug unclear | 11, 12 |
 | Observed, policy question | 13 |
 | Supported by other tests | 24 |

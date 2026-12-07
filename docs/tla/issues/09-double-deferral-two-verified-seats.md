@@ -53,7 +53,7 @@ Run on `main` at `a6b2430b` in the `web` container on 2026-11-23.
 
 Setup and account types are in the [QA guide](QA_GUIDE.md).
 
-**Preconditions:** Same data as issue 7 plus a third run C of the same course.
+**Preconditions:** Learner L1; a course with runs A and B; a priced product on A, plus a third run C of the same course.
 
 1. As L1, buy run A.
 2. Defer L1 from A to B.

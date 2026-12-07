@@ -7,6 +7,8 @@
 
 ## What happens
 
+The order-line half of this was fixed in #4371: the downgrade now also covers the run the `PaidCourseRun` points at. It does not help here, because deferral only moves a `PaidCourseRun` whose order is fulfilled. After the refund the row stays on the original run.
+
 Refund commits, then a deferral runs before the Celery downgrade task. The task downgrades the original run, so the deferred-to run stays verified.
 
 ## Reproduce
@@ -19,7 +21,7 @@ TLC reports the violated property above and prints the shortest sequence of step
 
 ## Suggested direction
 
-Block deferral for refunded orders, and make the downgrade task resolve the current run.
+Block deferral for refunded orders, and make `change_payment_to_run` (or the downgrade task) follow the learner to the deferred-to run for a refunded order.
 
 ## Reproduce in the app or Django shell
 
@@ -54,7 +56,7 @@ Run on `main` at `a6b2430b` in the `web` container on 2026-11-23.
 
 Setup and account types are in the [QA guide](QA_GUIDE.md).
 
-**Preconditions:** Same data as issue 7. Needs control over timing, so ask an engineer to pause the Celery worker.
+**Preconditions:** Learner L1; a course with runs A and B; a priced product on A. Needs control over timing, so ask an engineer to pause the Celery worker.
 
 1. Pause the Celery worker.
 2. Refund the order for A (admin refund with *Perform unenrolls*).

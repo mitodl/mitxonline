@@ -107,16 +107,6 @@ def test_06_upgrade_inactive_program():
     assert pe.enrollment_mode != "verified", (pe.enrollment_mode, pe.active)
 
 
-def test_07_refund_after_deferral():
-    u = g["UserFactory"].create()
-    course = g["CourseFactory"].create()
-    a, b = g["mk_run"](course=course), g["mk_run"](course=course)
-    o = g["buy_run"](u, a)
-    g["courses_api"].defer_enrollment(u, a.courseware_id, b.courseware_id, keep_failed_enrollments=True)
-    g["refund"](o)
-    assert mode(u, b)[0] != "verified", (mode(u, a), mode(u, b))
-
-
 def test_08_defer_between_refund_and_downgrade():
     u = g["UserFactory"].create()
     course = g["CourseFactory"].create()
@@ -222,19 +212,6 @@ def test_21_program_refund_keeps_program_cert():
     o = g["buy_program"](u, prog)
     ProgramCertificateFactory.create(user=u, program=prog)
     g["refund"](o)
-    assert not ProgramCertificate.objects.filter(user=u, program=prog).exists()
-
-
-def test_22_course_cert_revoke_program_cert():
-    from courses.factories import ProgramCertificateFactory
-    from courses.models import ProgramCertificate
-    u = g["UserFactory"].create()
-    c = g["CourseFactory"].create()
-    run = g["mk_run"](course=c)
-    prog = g["mk_program"](c)
-    g["CourseRunCertificateFactory"].create(user=u, course_run=run)
-    ProgramCertificateFactory.create(user=u, program=prog)
-    g["courses_api"].manage_course_run_certificate_access(u, run.courseware_id, True)
     assert not ProgramCertificate.objects.filter(user=u, program=prog).exists()
 
 

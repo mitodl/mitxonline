@@ -22,7 +22,11 @@
 (*    unrevoked run certificate, or a passing grade in a run with no        *)
 (*    verified mode.                                                        *)
 (*  - Revocation happens only through admin / management commands. Refund,  *)
-(*    downgrade and unenroll code never touches certificates.               *)
+(*    downgrade and unenroll code never touches certificates. Revoking a    *)
+(*    course certificate re-checks the program certificates that require    *)
+(*    the course (revoke_program_certificates_if_requirements_unmet, a      *)
+(*    post_save signal): a program certificate whose requirements are no    *)
+(*    longer met is revoked.                                                *)
 (*  - Refund downgrades the verified r1 enrollment to audit and sets        *)
 (*    change_status "refunded" (program refund: unless paid separately).    *)
 (*  - generate_course_run_certificates only calls                           *)
@@ -166,9 +170,14 @@ Override1(zero, force) ==
 
 (* ----------------------------- certificates ---------------------------- *)
 
+\* The signal then re-runs _has_earned_program_cert: the program certificate is
+\* revoked unless rB's certificate still covers c1.
 Revoke1 ==
     /\ cert = "issued" /\ cert' = "revoked" /\ revOnce' = TRUE
-    /\ UNCHANGED <<st1, md1, cs1, paidRun, edx, L, adm, st2, pass2, pst, pmd, paidP, pcert, prevOnce>>
+    /\ IF pcert = "issued" /\ ~((stB = "active" /\ certB = "issued") /\ C2Done)
+         THEN pcert' = "revoked" /\ prevOnce' = TRUE
+         ELSE UNCHANGED <<pcert, prevOnce>>
+    /\ UNCHANGED <<st1, md1, cs1, paidRun, edx, L, adm, st2, pass2, pst, pmd, paidP>>
 
 Unrevoke1 ==
     /\ cert = "revoked" /\ cert' = "issued" /\ revOnce' = FALSE
@@ -298,9 +307,10 @@ InvProgCertBacked ==
     pcert = "issued" =>
         ((cert = "issued" \/ certB = "issued") /\ (pass2 \/ (Elective /\ pass3)))
 
-\* C4b: revoking a course certificate does not propagate: no issued program
-\* certificate rests on a revoked course certificate.
-InvProgCertNotOnRevokedCourseCert == pcert = "issued" => cert # "revoked"
+\* C4b: no issued program certificate rests only on a revoked course
+\* certificate. Revoking the course certificate cascades; an admin un-revoking
+\* the program certificate afterwards (UnrevokeP) is the one way back.
+InvProgCertNotOnRevokedCourseCert == pcert = "issued" => (cert # "revoked" \/ certB = "issued")
 
 \* C5: an issued program certificate belongs to a verified program enrollment.
 InvProgCertImpliesVerifiedProgram == pcert = "issued" => pmd = "verified"

@@ -7,7 +7,7 @@
 
 ## What happens
 
-Once issued, nothing re-checks whether the underlying requirements still hold.
+Revoking a course certificate now re-checks the program certificate (#4368). Nothing else re-checks whether the underlying requirements still hold once a program certificate is issued, for example unenrolling from a required course.
 
 ## Reproduce
 
@@ -19,7 +19,7 @@ TLC reports the violated property above and prints the shortest sequence of step
 
 ## Suggested direction
 
-Confirm intent. Related to issues 21 and 22.
+Confirm intent. Related to issue 21.
 
 ## Reproduce in the app or Django shell
 
@@ -29,13 +29,13 @@ Load the helpers once per shell (see [README](README.md#shell-setup)):
 exec(open("docs/tla/issues/repro_helpers.py").read()); mock_edx()
 ```
 
-Same setup as issue 22, then change the learner's requirement state (unenroll from a required course) and run `courses_api.generate_missing_program_certificates` or the program certificate cron. **Observed:** nothing re-checks the issued `ProgramCertificate`.
+Issue a program certificate (see issue 21), then change the learner's requirement state (unenroll from a required course) and run `courses_api.generate_missing_program_certificates` or the program certificate cron. **Observed:** nothing re-checks the issued `ProgramCertificate`.
 
 The executable version is in `repro_test.py`.
 
 ## Test result
 
-**Supported by 21 and 22.** No test of its own. Both setups show nothing re-validates an issued program certificate. Whether that is intended is open.
+**Supported by 21.** No test of its own. That setup shows nothing re-validates an issued program certificate on a program refund. Whether that is intended is open.
 
 Run on `main` at `a6b2430b` in the `web` container on 2026-11-23.
 
@@ -45,7 +45,7 @@ Setup and account types are in the [QA guide](QA_GUIDE.md).
 
 **Preconditions:** Learner L1 with a program certificate.
 
-1. Unenroll L1 from a required course, or revoke a course certificate.
+1. Unenroll L1 from a required course. (Revoking a course certificate is now handled.)
 2. Run the program certificate job.
 3. Open the program certificate.
 
