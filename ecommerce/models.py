@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterable  # noqa: TC003
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, List, Tuple  # noqa: UP035
@@ -295,6 +295,35 @@ class Basket(TimestampedModel, UserLocationModel):
     user = models.OneToOneField(
         User, on_delete=models.CASCADE, related_name="basket", null=True, blank=True
     )
+    # What was decided about the user's tax (see recalculate_basket_tax). Kept
+    # here, not just on the items' tax records, so it outlasts the items.
+    tax_determined_on = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When we decided whether, and at what rate, to tax the user.",
+    )
+    tax_rate_version = models.ForeignKey(
+        "reversion.Version",
+        on_delete=models.PROTECT,
+        related_name="+",
+        null=True,
+        blank=True,
+        help_text="The version of the TaxRate decided on; empty if not taxed.",
+    )
+    tax_location_flag_version = models.ForeignKey(
+        "reversion.Version",
+        on_delete=models.PROTECT,
+        related_name="+",
+        null=True,
+        blank=True,
+        help_text="The version of the LocationFlag whose rule decided it.",
+    )
+
+    TAX_DECISION_FIELDS = (
+        "tax_determined_on",
+        "tax_rate_version_id",
+        "tax_location_flag_version_id",
+    )
 
     class Meta:
         constraints = [
@@ -418,7 +447,7 @@ class Basket(TimestampedModel, UserLocationModel):
         """
         Return the tax records on all of the basket's items.
 
-        Loads them in one query, once per basket instance.
+        Loads them once per basket instance (two queries: items, then taxes).
         """
 
         models.prefetch_related_objects([self], "basket_items__taxes")
@@ -1264,7 +1293,7 @@ class Order(TimestampedModel, UserLocationModel):
         """
         Return the tax records on all of the order's lines.
 
-        Loads them in one query, once per order instance.
+        Loads them once per order instance (two queries: lines, then taxes).
         """
 
         models.prefetch_related_objects([self], "lines__taxes")
@@ -1874,8 +1903,11 @@ class Line(TaxedItemMixin, TimestampedModel):
 
         total = Decimal("0.00")
         for record in tax_records:
-            calculated = calculate_tax_from_version(
-                line.discounted_price, record.tax_rate_version
+            calculated = replace(
+                calculate_tax_from_version(
+                    line.discounted_price, record.tax_rate_version
+                ),
+                location_flag_version=record.location_flag_version,
             )
             LineTax.objects.create(line=line, **LineTax.fields_from(calculated))
             total += calculated.tax_amount
@@ -2220,6 +2252,17 @@ class TaxRecord(TimestampedModel):
         related_name="+",
         help_text="The version of the TaxRate applied.",
     )
+    location_flag_version = models.ForeignKey(
+        "reversion.Version",
+        on_delete=models.PROTECT,
+        related_name="+",
+        null=True,
+        blank=True,
+        help_text=(
+            "The version of the LocationFlag whose rule decided the user is "
+            "taxed, to show which rule was applied to them."
+        ),
+    )
     tax_rate_name = models.CharField(
         max_length=100, help_text="The name of the tax (e.g. VAT), as applied."
     )
@@ -2249,6 +2292,7 @@ class TaxRecord(TimestampedModel):
 
         return {
             "tax_rate_version": calculated.tax_rate_version,
+            "location_flag_version": calculated.location_flag_version,
             "tax_rate_name": calculated.tax_rate_name,
             "rate": calculated.rate,
             "taxable_amount": calculated.taxable_amount,
@@ -2267,8 +2311,24 @@ class BasketItemTax(TaxRecord):
         BasketItem, on_delete=models.CASCADE, related_name="taxes"
     )
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["basket_item", "tax_rate_version"],
+                name="unique_basketitemtax_item_version",
+            )
+        ]
+
 
 class LineTax(TaxRecord):
     """A tax charged on an order line."""
 
     line = models.ForeignKey(Line, on_delete=models.CASCADE, related_name="taxes")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["line", "tax_rate_version"],
+                name="unique_linetax_line_version",
+            )
+        ]
