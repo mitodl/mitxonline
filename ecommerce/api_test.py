@@ -6,6 +6,7 @@ import random
 import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
+from unittest.mock import call
 from urllib.parse import parse_qs, urljoin
 from zoneinfo import ZoneInfo
 
@@ -1072,6 +1073,152 @@ def test_downgrade_learner_from_order_downgrades_active_enrollment(mocker, user)
     assert kwargs["runs"] == [enrollment.run]
     assert kwargs["mode"] == EDX_ENROLLMENT_AUDIT_MODE
     assert kwargs["change_status"] == ENROLL_CHANGE_STATUS_REFUNDED
+
+
+def test_downgrade_learner_from_order_unenrolls_when_no_audit_track(mocker, user):
+    """
+    If the run has no audit mode, the refunded learner should be unenrolled
+    rather than downgraded to an audit enrollment.
+    """
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", return_value=enrollment
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    create_run_enrollments_mock.assert_not_called()
+    deactivate_mock.assert_called_once_with(enrollment, ENROLL_CHANGE_STATUS_REFUNDED)
+
+
+def test_downgrade_learner_from_order_unenroll_falls_back_when_edx_fails(mocker, user):
+    """If edX rejects the unenrollment, the local enrollment is still deactivated."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", side_effect=[None, enrollment]
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    assert deactivate_mock.call_args_list == [
+        call(enrollment, ENROLL_CHANGE_STATUS_REFUNDED),
+        call(enrollment, ENROLL_CHANGE_STATUS_REFUNDED, keep_failed_enrollments=True),
+    ]
+
+
+def test_downgrade_learner_from_order_mixed_audit_and_non_audit_runs(mocker, user):
+    """Audit runs are downgraded while runs with no audit track are unenrolled."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    audit_enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    no_audit_enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    # Modes are shared between runs, so unlink rather than delete the audit mode.
+    no_audit_enrollment.run.enrollment_modes.remove(
+        *no_audit_enrollment.run.enrollment_modes.filter(
+            mode_slug=EDX_ENROLLMENT_AUDIT_MODE
+        )
+    )
+    for enrollment in (audit_enrollment, no_audit_enrollment):
+        LineFactory.create(
+            order=order, purchased_object=enrollment.run, product_version=version
+        )
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", return_value=no_audit_enrollment
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    deactivate_mock.assert_called_once_with(
+        no_audit_enrollment, ENROLL_CHANGE_STATUS_REFUNDED
+    )
+    _, kwargs = create_run_enrollments_mock.call_args
+    assert kwargs["runs"] == [audit_enrollment.run]
+
+
+def test_downgrade_learner_from_order_keeps_run_covered_by_other_order(mocker, user):
+    """A refund doesn't unenroll a run another fulfilled order still covers."""
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    orders = [
+        OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+        for _ in range(2)
+    ]
+    for order in orders:
+        LineFactory.create(
+            order=order, purchased_object=enrollment.run, product_version=version
+        )
+
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=orders[0].id)
+
+    deactivate_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("has_audit", [True, False])
+def test_downgrade_learner_from_order_keeps_run_covered_by_program_purchase(
+    mocker, user, has_audit
+):
+    """A refunded course order leaves a run alone while a program purchase covers it."""
+    run = CourseRunFactory.create()
+    if not has_audit:
+        run.enrollment_modes.remove(
+            *run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE)
+        )
+    CourseRunEnrollmentFactory.create(user=user, run=run, active=True)
+    program = ProgramFactory.create()
+    program.add_requirement(run.course)
+    course_order = make_purchase(user, run, Decimal("500.00")).order
+    make_purchase(user, program, Decimal("1000.00"))
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=course_order.id)
+
+    create_run_enrollments_mock.assert_not_called()
+    deactivate_mock.assert_not_called()
+
+
+def test_downgrade_learner_from_order_skips_b2b_enrollment(mocker, user):
+    """B2B-provisioned enrollments are left to their contract."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(
+        user=user, active=True, b2b_contract=ContractPageFactory.create()
+    )
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=order.id)
+
+    deactivate_mock.assert_not_called()
 
 
 def test_downgrade_learner_from_order_skips_unenrolled_learner(mocker, user):
