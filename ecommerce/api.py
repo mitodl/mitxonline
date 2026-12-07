@@ -1965,8 +1965,8 @@ def apply_discount_to_basket(
         allow_finaid (bool): Allow a financial assistance discount through.
     Returns:
         DiscountApplication: APPLIED if the basket now carries the discount,
-        NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3
-        or 4.
+        NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3,
+        CONTRACT_CODE_KEPT if it failed bullet 4.
     """
     if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
         return DiscountApplication.NOT_VALID
@@ -1980,7 +1980,7 @@ def apply_discount_to_basket(
         .exclude(redeemed_discount__b2b_contract=discount.b2b_contract_id)
         .exists()
     ):
-        return DiscountApplication.NOT_BETTER
+        return DiscountApplication.CONTRACT_CODE_KEPT
 
     defaults = {
         "redeemed_discount": discount,
@@ -1992,11 +1992,10 @@ def apply_discount_to_basket(
 
         for item in basket.basket_items.all():
             test_price = discount.discount_product(item.product, basket.user)
-            # discounted_price is the line total, rounded per unit.
+            # test_price is a unit price; discounted_price is the line total.
             if (
                 test_price is not None
-                and item.discounted_price
-                >= test_price.quantize(Decimal("0.01")) * item.quantity
+                and item.discounted_price >= test_price * item.quantity
             ):
                 found_better = True
                 break

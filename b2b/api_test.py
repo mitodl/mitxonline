@@ -3974,6 +3974,10 @@ def test_apply_discount_to_basket_keeps_contract_code(
     """
     A cheaper code replaces the code of a contract an item is tied to only if
     it's for the same contract, so the basket stays valid for checkout.
+
+    Contract codes are free in practice, so nothing undercuts one. This pins
+    concrete behavior in case the scenario ever arises unintentionally; if
+    that flow is ever intended, this behavior is subject to change.
     """
 
     contract = public_contract_run["contract"]
@@ -3993,7 +3997,9 @@ def test_apply_discount_to_basket_keeps_contract_code(
     result = apply_discount_to_basket(basket, cheaper)
 
     assert result == (
-        DiscountApplication.APPLIED if same_contract else DiscountApplication.NOT_BETTER
+        DiscountApplication.APPLIED
+        if same_contract
+        else DiscountApplication.CONTRACT_CODE_KEPT
     )
     assert basket.discounts.get().redeemed_discount == (
         cheaper if same_contract else contract_code

@@ -2340,8 +2340,10 @@ paths:
       description: 'Creates or updates a basket for the current user, adding the discount
         if it''s valid for the basket and prices some item at or below what the basket''s
         current discount charges for it. `discount_result` says which happened: `applied`,
-        or `not_better` when the basket keeps its current discount. A code that doesn''t
-        exist and a code that isn''t valid for the basket both get the same 404.'
+        or `not_better` when the basket keeps its current discount. `contract_code_kept`
+        means a basket item is tied to a B2B contract and the basket keeps that contract''s
+        code, whatever the submitted code would charge. A code that doesn''t exist
+        and a code that isn''t valid for the basket both get the same 404.'
       parameters:
       - in: query
         name: discount_code
@@ -6127,13 +6129,16 @@ components:
       enum:
       - applied
       - not_better
+      - contract_code_kept
       type: string
       description: |-
         * `applied` - applied
         * `not_better` - not_better
+        * `contract_code_kept` - contract_code_kept
       x-enum-descriptions:
       - applied
       - not_better
+      - contract_code_kept
     DiscountSource:
       type: object
       description: The prior purchase a discount credits.

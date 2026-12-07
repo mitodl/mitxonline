@@ -484,7 +484,11 @@ class AddDiscountResponseSerializer(BasketWithProductSerializer):
 
     @extend_schema_field(
         serializers.ChoiceField(
-            choices=[DiscountApplication.APPLIED, DiscountApplication.NOT_BETTER]
+            choices=[
+                DiscountApplication.APPLIED,
+                DiscountApplication.NOT_BETTER,
+                DiscountApplication.CONTRACT_CODE_KEPT,
+            ]
         )
     )
     def get_discount_result(self, _instance) -> str:

@@ -604,6 +604,26 @@ def test_add_discount_to_basket_not_found(
     assert basket.discounts.get().redeemed_discount == existing_discount
 
 
+@pytest.mark.parametrize("code_exists", [True, False])
+def test_add_discount_to_basket_not_found_without_basket(
+    user, user_drf_client, code_exists
+):
+    """
+    For a learner with no basket, an invalid code and an unknown one both leave
+    an empty basket, so the basket doesn't reveal whether the code exists.
+    """
+    code = "NOT-A-REAL-CODE"
+    if code_exists:
+        code = UnlimitedUseDiscountFactory.create(
+            activation_date=now_in_utc() + timedelta(days=30)
+        ).discount_code
+
+    resp = _post_discount_code(user_drf_client, code)
+
+    assert resp.status_code == 404
+    assert not Basket.objects.get(user=user).discounts.exists()
+
+
 @pytest.mark.parametrize("existing_basket", [True, False])
 @pytest.mark.parametrize("add_discount", [True, False])
 @pytest.mark.parametrize("bad_product", [True, False])
