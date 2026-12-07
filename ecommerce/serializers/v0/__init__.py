@@ -28,6 +28,7 @@ from ecommerce.constants import (
     DISCOUNT_TYPES,
     PAYMENT_TYPES,
     TRANSACTION_TYPE_REFUND,
+    DiscountApplication,
 )
 from ecommerce.discount_sources import credited_courseware
 from ecommerce.models import (
@@ -468,6 +469,34 @@ class BasketWithProductSerializer(serializers.ModelSerializer):
             "discounted_price",
             "discounts",
         ]
+
+
+class AddDiscountResponseSerializer(BasketWithProductSerializer):
+    """
+    The basket after a discount code was submitted, plus what happened to the
+    code. A code that isn't valid for the basket gets the same 404 as an
+    unknown code, so "not_valid" never appears here.
+    """
+
+    # The view passes the outcome in the serializer context as
+    # "discount_result" (a DiscountApplication).
+    discount_result = serializers.SerializerMethodField()
+
+    @extend_schema_field(
+        serializers.ChoiceField(
+            choices=[
+                DiscountApplication.APPLIED,
+                DiscountApplication.NOT_BETTER,
+                DiscountApplication.CONTRACT_CODE_KEPT,
+            ]
+        )
+    )
+    def get_discount_result(self, _instance) -> str:
+        """Return the outcome the view put in the serializer context."""
+        return self.context["discount_result"]
+
+    class Meta(BasketWithProductSerializer.Meta):
+        fields = [*BasketWithProductSerializer.Meta.fields, "discount_result"]
 
 
 class LineCourseSerializer(serializers.ModelSerializer):
