@@ -1167,7 +1167,7 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": crontab(minute=30, hour=4),
     },
     "check-discount-redemptions": {
-        "task": "ecommerce.tasks.perofrm_check_for_duplicate_discount_redemptions",
+        "task": "ecommerce.tasks.perform_check_for_duplicate_discount_redemptions",
         "schedule": crontab(
             minute=30,
             hour=CRON_DISCOUNT_CHECK_HOURS,
