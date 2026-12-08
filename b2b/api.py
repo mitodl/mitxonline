@@ -1679,18 +1679,18 @@ def _prepare_basket_for_b2b_enrollment(
     Returns:
         The prepared basket.
     """
-    from ecommerce.api import establish_basket  # noqa: PLC0415
+    from ecommerce.api import add_product_to_basket, establish_basket  # noqa: PLC0415
 
     # Establish and clear the basket. If the user doesn't have an edX username,
     # don't wait to create one.
     basket = establish_basket(request, no_delay=True)
-    basket.basket_items.all().delete()
-    basket.discounts.all().delete()
+    # Clearing the basket and adding the product is one change: if a hook
+    # refuses the product, the basket keeps what it had.
+    with transaction.atomic():
+        basket.basket_items.all().delete()
+        basket.discounts.all().delete()
 
-    item = BasketItem.objects.create(
-        product=product, basket=basket, quantity=1, b2b_contract=contract
-    )
-    item.save()
+        add_product_to_basket(request, basket, product, b2b_contract=contract)
 
     # Sync with HubSpot for CourseRun
     sync_hubspot_cart_add(
