@@ -182,7 +182,7 @@ jobs:
         run: |
           celery -A main worker -B -l INFO &
           sleep 10
-        env: &django-shard-env-vars
+        env:
           DEBUG: False
           NODE_ENV: 'production'
           CELERY_TASK_ALWAYS_EAGER: 'True'
@@ -215,7 +215,6 @@ jobs:
           export MEDIA_ROOT
           cp scripts/test/data/webpack-stats/* webpack-stats/
           ./scripts/test/python_tests.sh -n logical --splits 4 --group ${{ matrix.group }} --splitting-algorithm least_duration
-        env: *django-shard-env-vars
 
       - *merge-ref-note
 
