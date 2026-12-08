@@ -289,10 +289,21 @@ class BasketItemViewSet(
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return BasketItem.objects.filter(basket__user=self.request.user)
+        """Return just basket items owned by the user."""
+
+        basket_id = self.kwargs.get("parent_lookup_basket", "")
+        if not (basket_id.isascii() and basket_id.isdigit()):
+            raise Http404
+
+        return BasketItem.objects.filter(
+            basket__user=self.request.user,
+            basket__id=basket_id,
+        )
 
     def create(self, request, *args, **kwargs):  # noqa: ARG002
-        basket = Basket.objects.get(user=request.user)
+        """Create a basket item, ensuring the item/basket is owned by the current user."""
+
+        basket = api.establish_basket_for_request(request)
         product_id = request.data.get("product")
         serializer = self.get_serializer(
             data={"product": product_id, "basket": basket.id}
