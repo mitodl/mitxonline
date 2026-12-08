@@ -1,11 +1,9 @@
 // @flow
 import React from "react"
 import { assert } from "chai"
-import { Redirect } from "react-router-dom"
 
 import PrivateRoute, { PrivateRoute as InnerPrivateRoute } from "./PrivateRoute"
 import IntegrationTestHelper from "../util/integration_test_helper"
-import { routes } from "../lib/urls"
 import { isIf } from "../lib/test_utils"
 import { makeUser, makeAnonymousUser } from "../factories/user"
 
@@ -54,10 +52,10 @@ describe("PrivateRoute component", () => {
       assert.equal(path, fakeRoutePath)
       const renderResult = render()
       if (isAnonymous) {
-        assert.equal(renderResult.type, Redirect)
+        assert.isNull(renderResult)
         assert.equal(
-          renderResult.props.to,
-          `${routes.login.begin}?next=%2Fprotected%2Froute`
+          window.location.toString(),
+          "http://fake/login/?next=%2Fprotected%2Froute"
         )
       } else {
         assert.equal(renderResult.type, DummyComponent)

@@ -19,9 +19,7 @@ import Header from "../components/Header"
 import DelayedNotificationContainer from "../components/DelayedNotificationContainer"
 import PrivateRoute from "../components/PrivateRoute"
 
-import LoginPages from "./pages/login/LoginPages"
 import LoginSso from "./pages/login/LoginSso"
-import RegisterPages from "./pages/register/RegisterPages"
 import EditProfilePage from "./pages/profile/EditProfilePage"
 import AccountSettingsPage from "./pages/settings/AccountSettingsPage"
 import EmailConfirmPage from "./pages/settings/EmailConfirmPage"
@@ -138,16 +136,8 @@ export class App extends React.Component<Props, void> {
         <div id="main" className="main-page-content">
           <Switch>
             <Route
-              path={urljoin(match.url, String(routes.login))}
-              component={LoginPages}
-            />
-            <Route
               path={urljoin(match.url, String(routes.apiGatewayLogin))}
               component={LoginSso}
-            />
-            <Route
-              path={urljoin(match.url, String(routes.register))}
-              component={RegisterPages}
             />
             <PrivateRoute
               path={urljoin(match.url, String(routes.accountSettings))}

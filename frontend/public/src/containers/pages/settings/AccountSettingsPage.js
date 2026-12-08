@@ -12,7 +12,6 @@ import auth from "../../../lib/queries/auth"
 import { routes } from "../../../lib/urls"
 import { ALERT_TYPE_TEXT } from "../../../constants"
 
-import ChangePasswordForm from "../../../components/forms/ChangePasswordForm"
 import ChangeEmailForm from "../../../components/forms/ChangeEmailForm"
 
 import type { User } from "../../../flow/authTypes"
@@ -21,65 +20,16 @@ import { createStructuredSelector } from "reselect"
 import { currentUserSelector } from "../../../lib/queries/users"
 
 import type { RouterHistory } from "react-router"
-import type { ChangePasswordFormValues } from "../../../components/forms/ChangePasswordForm"
 import type { ChangeEmailFormValues } from "../../../components/forms/ChangeEmailForm"
 
 type Props = {
   history: RouterHistory,
-  changePassword: (
-    currentPassword: string,
-    newPassword: string,
-    confirmPasswordChangePassword: string
-  ) => Promise<any>,
   changeEmail: (newEmail: string, password: string) => Promise<any>,
   addUserNotification: Function,
   currentUser: User
 }
 
 export class AccountSettingsPage extends React.Component<Props> {
-  async onSubmitPasswordForm(
-    {
-      currentPassword,
-      newPassword,
-      confirmPasswordChangePassword
-    }: ChangePasswordFormValues,
-    { setSubmitting, resetForm }: any
-  ) {
-    const { addUserNotification, changePassword, history } = this.props
-
-    try {
-      const response = await changePassword(
-        currentPassword,
-        newPassword,
-        confirmPasswordChangePassword
-      )
-
-      let alertText, color
-      if (response.status === 200 || response.status === 204) {
-        alertText = "Your password has been updated successfully."
-        color = "success"
-      } else {
-        alertText = "Unable to update your password, please try again later."
-        color = "danger"
-      }
-
-      addUserNotification({
-        "password-change": {
-          type:  ALERT_TYPE_TEXT,
-          color: color,
-          props: {
-            text: alertText
-          }
-        }
-      })
-
-      history.push(routes.accountSettings)
-    } finally {
-      resetForm()
-      setSubmitting(false)
-    }
-  }
-
   async onSubmitEmailForm(
     { email, confirmPasswordEmailChange }: ChangeEmailFormValues,
     { setSubmitting, resetForm }: any
@@ -154,22 +104,16 @@ export class AccountSettingsPage extends React.Component<Props> {
                   />
                 )}
                 <hr />
-                {SETTINGS.api_gateway_enabled ? (
-                  <section className="password-section">
-                    <h2>Password</h2>
-                    <a
-                      aria-label="change password"
-                      className="btn btn-primary btn-gradient-red-to-blue"
-                      href={routes.account.action.updatePassword}
-                    >
-                      Change Password
-                    </a>
-                  </section>
-                ) : (
-                  <ChangePasswordForm
-                    onSubmit={this.onSubmitPasswordForm.bind(this)}
-                  />
-                )}
+                <section className="password-section">
+                  <h2>Password</h2>
+                  <a
+                    aria-label="change password"
+                    className="btn btn-primary btn-gradient-red-to-blue"
+                    href={routes.account.action.updatePassword}
+                  >
+                    Change Password
+                  </a>
+                </section>
               </div>
             </div>
           </div>
@@ -179,9 +123,6 @@ export class AccountSettingsPage extends React.Component<Props> {
   }
 }
 
-const changePassword = (oldPassword: string, newPassword: string) =>
-  mutateAsync(auth.changePasswordMutation(oldPassword, newPassword))
-
 const changeEmail = (newEmail: string, password: string) =>
   mutateAsync(auth.changeEmailMutation(newEmail, password))
 
@@ -190,7 +131,6 @@ const mapStateToProps = createStructuredSelector({
 })
 
 const mapDispatchToProps = {
-  changePassword,
   changeEmail,
   addUserNotification
 }
