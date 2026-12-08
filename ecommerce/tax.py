@@ -192,8 +192,10 @@ def get_tax_determination_for_locations(
     if not country_codes:
         return None
 
-    # Each flag comes with the ID of its newest version from the same
-    # statement, as TaxRate does, so the version cited is the rule evaluated.
+    # Each flag comes with the ID of its newest saved version from the same
+    # statement, as TaxRate does. The flag itself is evaluated on its live
+    # rule: if it was changed without a revision (say with .update()), the
+    # version cited is the newest one saved, and may show an older rule.
     flags = (
         LocationFlag.objects.filter(
             flag_type=LOCATION_FLAG_TYPE_TAX, country_code__in=country_codes

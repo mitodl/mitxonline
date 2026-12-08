@@ -126,7 +126,7 @@ export function parseStoredUserMessage(
   case USER_MSG_TYPE_LOCATION_CHANGED:
     alertType = ALERT_TYPE_DANGER
     msgText =
-        "Your location has changed, so the tax on your order has changed. Please review your order before you continue."
+        "The tax on your order has changed, for example because your location has changed. Please review your order before you continue."
     break
   case USER_MSG_TYPE_REQUIRED_ENROLLMENT_CODE_EMPTY:
     alertType = ALERT_TYPE_DANGER
