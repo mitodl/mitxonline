@@ -5131,8 +5131,8 @@ components:
           type: boolean
           readOnly: true
           default: false
-          description: Set if the user's location changed at checkout, so they need
-            to review the cart.
+          description: Set if the tax changed at checkout (e.g. the user was found
+            somewhere else), so they need to review the cart.
         missing_fields:
           type: array
           items:
