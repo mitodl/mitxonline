@@ -5320,6 +5320,60 @@ def test_add_product_to_basket_taxes_item(user, taxed_locale):
     assert item.tax_amount == Decimal("1.80")
 
 
+def test_add_product_to_basket_taxes_a_moved_user_afresh(user, taxed_locale):
+    """
+    With the real hooks, a user found somewhere else has their basket taxed
+    again, not at the decision made where they were before.
+    """
+
+    basket = _located_basket(user, "US")
+    BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("50.00"))
+    )
+    recalculate_basket_tax(basket)
+    assert basket.tax_determined_on is not None
+
+    # taxed_locale puts the user in India, so this add finds them there.
+    item, _ = add_product_to_basket(
+        authed_request(user),
+        basket,
+        ProductFactory.create(price=Decimal("50.00")),
+    )
+
+    assert item.tax_amount == Decimal("9.00")
+    assert basket.basket_items.count() == 2
+    assert all(
+        basket_item.tax_amount == Decimal("9.00")
+        for basket_item in basket.basket_items.all()
+    )
+
+
+def test_generate_checkout_payload_records_the_location_flag_version(
+    mocker, settings, user
+):
+    """The order's tax records cite the version of the rule that taxed the user."""
+
+    settings.LOCATION_FORCE_COUNTRY = "IN"
+    with reversion.create_revision():
+        flag = LocationFlagFactory.create(
+            flag_type=LOCATION_FLAG_TYPE_TAX,
+            determination_rule=LOCATION_FLAG_RULE_MATCH_ANY,
+            country_code="IN",
+        )
+        product = ProductFactory.create(price=Decimal("100.00"))
+    TaxRateFactory.create(country_code="IN", tax_rate=Decimal(18), tax_rate_name="VAT")
+    flag_version = Version.objects.get_for_object(flag).first()
+    basket = BasketFactory.create(user=user)
+    locate_basket(authed_request(user), basket)
+    BasketItemFactory.create(basket=basket, product=product)
+    recalculate_basket_tax(basket)
+
+    _checkout(mocker, user)
+
+    order = PendingOrder.objects.get(purchaser=user)
+    assert order.lines.get().taxes.get().location_flag_version == flag_version
+
+
 @pytest.mark.parametrize("taxed", [True, False])
 def test_generate_checkout_payload_tax(mocker, settings, user, taxed_locale, taxed):
     """Checkout sends each line's tax to the gateway, and the order total includes it."""
