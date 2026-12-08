@@ -4,6 +4,7 @@ MITxOnline ecommerce serializers
 
 from decimal import Decimal
 
+import stripe
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from drf_spectacular.extensions import OpenApiSerializerFieldExtension
@@ -1260,6 +1261,18 @@ class OrderReceiptSerializer(serializers.ModelSerializer):
         model = models.Order
 
 
+class _GatewayPayloadField(serializers.JSONField):
+    """A payment gateway's checkout payload, as JSON."""
+
+    def to_representation(self, value):
+        # Stripe's payload is its Checkout Session. A redirect has no form data
+        # (the client goes to the top-level url), so the session isn't sent,
+        # and clients can't come to depend on Stripe's object shape.
+        if isinstance(value, stripe.StripeObject):
+            return {}
+        return super().to_representation(value)
+
+
 class CheckoutPayloadSerializer(serializers.Serializer):
     """Serializes the payload for the checkout data."""
 
@@ -1281,8 +1294,11 @@ class CheckoutPayloadSerializer(serializers.Serializer):
         default="POST",
         help_text="The method to use for the data - POST for form data, GET for redirect.",
     )
-    payload = serializers.JSONField(
-        read_only=True, required=False, default={}, help_text="The data for the form."
+    payload = _GatewayPayloadField(
+        read_only=True,
+        required=False,
+        default={},
+        help_text="The data for the form. Empty for a redirect.",
     )
     order_id = serializers.IntegerField(
         read_only=True,
@@ -1294,6 +1310,7 @@ class CheckoutPayloadSerializer(serializers.Serializer):
         read_only=True,
         required=False,
         default=None,
+        allow_null=True,
         help_text="Error message for the order, if there is one.",
         choices=(
             USER_MSG_TYPE_ENROLL_BLOCKED,

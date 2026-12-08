@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import freezegun
 import pytest
 import reversion
+import stripe
 from django.db import connection
 from django.forms.models import model_to_dict
 from django.test import Client, override_settings
@@ -18,6 +19,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils.dateparse import parse_datetime
 from mitol.common.utils.datetime import now_in_utc
+from mitol.payment_gateway.constants import MITOL_PAYMENT_GATEWAY_STRIPE
 from rest_framework.exceptions import NotFound
 from reversion.models import Version
 
@@ -1467,7 +1469,7 @@ def test_discount_redemptions_api(
 
     assert resp.status_code == 200
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 200
 
@@ -1896,7 +1898,7 @@ def test_start_checkout(user, user_drf_client, products):
     """
     create_basket(user, products)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     # if there's not a payload in here, something went wrong
     assert "payload" in resp.json()
@@ -1904,6 +1906,43 @@ def test_start_checkout(user, user_drf_client, products):
     order = Order.objects.filter(purchaser=user).get()
 
     assert order.state == OrderStatus.PENDING
+
+
+@pytest.mark.skip_nplusone_check
+def test_start_checkout_stripe(mocker, settings, user, user_drf_client, products):
+    """
+    A Stripe checkout returns the URL to send the learner to, and not the
+    Checkout Session itself.
+    """
+    settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY = MITOL_PAYMENT_GATEWAY_STRIPE
+    session = stripe.checkout.Session.construct_from(
+        {"id": "cs_test_123", "url": "https://checkout.stripe.com/c/pay/cs_test_123"},
+        "sk_test_123",
+    )
+    mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value={"payload": session, "url": session.url, "method": "GET"},
+    )
+    create_basket(user, products)
+
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
+
+    assert resp.status_code == 200
+    assert resp.json()["method"] == "GET"
+    assert resp.json()["url"] == session.url
+    assert resp.json()["payload"] == {}
+    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
+    assert Order.objects.get(purchaser=user).state == OrderStatus.PENDING
+
+
+def test_start_checkout_rejects_get(user, user_drf_client, products):
+    """Checkout creates an order, so it doesn't answer GET."""
+    create_basket(user, products)
+
+    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+
+    assert resp.status_code == 405
+    assert not Order.objects.filter(purchaser=user).exists()
 
 
 @pytest.mark.skip_nplusone_check
@@ -1917,7 +1956,7 @@ def test_start_checkout_with_discounts(user, user_drf_client, products):
     discounts = [DiscountFactory.create(discount_type=DISCOUNT_TYPE_PERCENT_OFF)]
     test_redeem_discount(user, user_drf_client, products, discounts, False, False)  # noqa: FBT003
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     # if there's not a payload in here, something went wrong
     assert "payload" in resp.json()
@@ -1951,7 +1990,7 @@ def test_start_checkout_refused_by_earlier_checkout(
         ),
     )
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 400
     if payment_in_progress:
@@ -1975,12 +2014,12 @@ def test_start_checkout_compliance_declined(
     )
     create_basket(user, products)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 400
     assert resp.json()["error"] == USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED
     assert resp.json()["reason_code"] == "CS_700"
-    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "get")
+    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
     assert not Order.objects.filter(purchaser=user).exists()
 
 
@@ -1991,11 +2030,11 @@ def test_start_checkout_no_basket_matches_spec(mocker, user_drf_client):
         side_effect=Basket.DoesNotExist,
     )
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 400
     assert resp.json() == "No basket"
-    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "get")
+    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
 
 
 def test_start_checkout_with_no_lines(user, user_drf_client):
@@ -2005,7 +2044,7 @@ def test_start_checkout_with_no_lines(user, user_drf_client):
 
     assert basket.basket_items.count() == 0
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert "error" in resp.json()
     assert resp.json()["error"] == USER_MSG_TYPE_BASKET_EMPTY
@@ -2047,7 +2086,7 @@ def test_start_checkout_with_b2b_products(
         user.b2b_contracts.add(contract)
         user.b2b_organizations.add(contract.organization)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     if in_contract:
@@ -2074,7 +2113,7 @@ def test_start_checkout_with_blocked_country(user, user_drf_client):
 
     user.legal_address.country = str(blocked_country.country)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     assert "error" in resp_body
@@ -2100,7 +2139,7 @@ def test_start_checkout_with_incomplete_profile(
     user.legal_address.city = ""
     user.legal_address.save()
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 400
     resp_body = resp.json()
@@ -2120,7 +2159,7 @@ def test_start_checkout_with_upgraded_course(user, user_drf_client):
     basket = BasketFactory.create(user=user)
     BasketItemFactory.create(basket=basket, product=product)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     assert resp.status_code == 200
@@ -2133,7 +2172,7 @@ def test_start_checkout_with_upgraded_course(user, user_drf_client):
     basket = BasketFactory.create(user=user)
     BasketItemFactory.create(basket=basket, product=product)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     assert "error" in resp_body
@@ -2157,7 +2196,7 @@ def test_start_checkout_with_unupgradable_course(user, user_drf_client):
     basket = BasketFactory.create(user=user)
     BasketItemFactory.create(basket=basket, product=product)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     assert "error" in resp_body
@@ -2186,7 +2225,7 @@ def test_start_checkout_with_bad_discount(user, user_drf_client):
         redeemed_basket=basket,
     )
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     assert "error" in resp_body
@@ -2428,7 +2467,7 @@ def test_program_product_purchasing(user, user_drf_client):
     basket = BasketFactory.create(user=user)
     BasketItem.objects.create(basket=basket, product=product)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert "no_checkout" in resp.json()
 

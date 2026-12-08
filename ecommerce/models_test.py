@@ -1008,7 +1008,7 @@ def test_process_transaction_line_hooks(mocker, user, user_drf_client):
         redeemed_discount=discount,
     )
 
-    result = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    result = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert result.status_code == 200
 

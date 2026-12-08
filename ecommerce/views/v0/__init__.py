@@ -567,8 +567,13 @@ def clear_basket(request):
 
 
 @extend_schema(
-    description=("Returns the payload necessary to start the payment process."),
-    methods=["GET"],
+    description=(
+        "Creates a pending order from the user's basket and returns the payload "
+        "necessary to start the payment process. A basket that costs nothing is "
+        "fulfilled instead, and the response sets `no_checkout`."
+    ),
+    methods=["POST"],
+    request=None,
     responses={
         200: CheckoutPayloadSerializer,
         400: {
@@ -579,7 +584,7 @@ def clear_basket(request):
         },
     },
 )
-@api_view(["GET"])
+@api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def checkout_basket(request):
     """

@@ -2373,9 +2373,11 @@ paths:
                 $ref: '#/components/schemas/AddDiscountError'
           description: ''
   /api/v0/baskets/checkout/:
-    get:
-      operationId: baskets_checkout_retrieve
-      description: Returns the payload necessary to start the payment process.
+    post:
+      operationId: baskets_checkout_create
+      description: Creates a pending order from the user's basket and returns the
+        payload necessary to start the payment process. A basket that costs nothing
+        is fulfilled instead, and the response sets `no_checkout`.
       tags:
       - baskets
       responses:
@@ -5066,7 +5068,7 @@ components:
         payload:
           readOnly: true
           default: {}
-          description: The data for the form.
+          description: The data for the form. Empty for a redirect.
         order_id:
           type: integer
           readOnly: true
@@ -5074,9 +5076,8 @@ components:
           description: If the order was automatically completed, the ID of the new
             order.
         error:
-          allOf:
-          - $ref: '#/components/schemas/ErrorEnum'
           readOnly: true
+          nullable: true
           description: |-
             Error message for the order, if there is one.
 
@@ -5091,6 +5092,9 @@ components:
             * `profile-incomplete` - profile-incomplete
             * `payment-pending-processing` - payment-pending-processing
             * `payment-error` - payment-error
+          oneOf:
+          - $ref: '#/components/schemas/ErrorEnum'
+          - $ref: '#/components/schemas/NullEnum'
         missing_fields:
           type: array
           items:
