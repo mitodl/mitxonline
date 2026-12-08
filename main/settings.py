@@ -816,13 +816,6 @@ REACT_GA_DEBUG = get_bool(
     description="Enable debug for react-ga, development only",
 )
 
-RECAPTCHA_SITE_KEY = get_string(
-    name="RECAPTCHA_SITE_KEY", default="", description="The ReCaptcha site key"
-)
-RECAPTCHA_SECRET_KEY = get_string(
-    name="RECAPTCHA_SECRET_KEY", default="", description="The ReCaptcha secret key"
-)
-
 USE_X_FORWARDED_HOST = get_bool(
     name="USE_X_FORWARDED_HOST",
     default=False,

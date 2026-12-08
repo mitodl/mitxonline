@@ -7,12 +7,7 @@ from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
 from mail import api
-from mail.constants import EMAIL_VERIFICATION
 from mail.forms import EmailDebuggerForm
-
-EMAIL_DEBUG_EXTRA_CONTEXT = {
-    EMAIL_VERIFICATION: {"confirmation_url": "http://www.example.com/confirm/url"},
-}
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -41,9 +36,6 @@ class EmailDebuggerView(View):
 
         email_type = form.cleaned_data["email_type"]
         context = api.get_base_context()
-
-        email_extra_context = EMAIL_DEBUG_EXTRA_CONTEXT.get(email_type, {})
-        context.update(email_extra_context)
 
         subject, text_body, html_body = api.render_email_templates(email_type, context)
 
