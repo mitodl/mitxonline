@@ -47,7 +47,6 @@ from ecommerce.models import (
 from ecommerce.serializers import (
     BasketTaxFieldsMixin,
     DiscountShapeMixin,
-    NestedBasketSerializer,
     OrderTaxFieldsMixin,
     TaxRecordSerializer,
     UserLocationFieldsMixin,
@@ -63,9 +62,9 @@ from main.constants import (
     USER_MSG_TYPE_ENROLL_BLOCKED,
     USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
     USER_MSG_TYPE_ENROLL_DUPLICATED,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
-    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PROFILE_INCOMPLETE,
 )
 from main.serializers import DecimalMethodField
@@ -438,17 +437,12 @@ class RedeemedDiscountSerializer(serializers.ModelSerializer):
 
 
 class BasketItemWithProductSerializer(serializers.ModelSerializer):
-    basket = NestedBasketSerializer(read_only=True)
     taxes = TaxRecordSerializer(many=True, read_only=True)
-    product = serializers.SerializerMethodField()
-
-    def get_product(self, instance):
-        return ProductSerializer(instance=instance.product, context=self.context).data
+    product = ProductSerializer(read_only=True)
 
     class Meta:
         model = models.BasketItem
         fields = ["basket", "product", "id", "taxes"]
-        depth = 1
 
 
 class BasketWithProductSerializer(
