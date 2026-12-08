@@ -7,7 +7,6 @@ from users.new_views import (
     CurrentUserRetrieveUpdateViewSet as NewCurrentUserRetrieveUpdateViewSet,
 )
 from users.views import (
-    ChangeEmailRequestViewSet,
     CountriesStatesViewSet,
     CurrentUserRetrieveUpdateViewSet,
     UserInfoViewSet,
@@ -18,9 +17,6 @@ from users.views import (
 router = routers.DefaultRouter()
 router.register(r"users", UserRetrieveViewSet, basename="users_api")
 router.register(r"countries", CountriesStatesViewSet, basename="countries_api")
-router.register(
-    r"change-emails", ChangeEmailRequestViewSet, basename="change_email_api"
-)
 router.register(r"user_search", UsersViewSet, basename="users_search_api")
 
 urlpatterns = [

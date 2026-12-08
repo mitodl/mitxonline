@@ -22,7 +22,6 @@ import PrivateRoute from "../components/PrivateRoute"
 import LoginSso from "./pages/login/LoginSso"
 import EditProfilePage from "./pages/profile/EditProfilePage"
 import AccountSettingsPage from "./pages/settings/AccountSettingsPage"
-import EmailConfirmPage from "./pages/settings/EmailConfirmPage"
 import CartPage from "./pages/checkout/CartPage"
 import OrderHistory from "./pages/checkout/OrderHistory"
 import OrderReceiptPage from "./pages/checkout/OrderReceiptPage"
@@ -154,10 +153,6 @@ export class App extends React.Component<Props, void> {
             <PrivateRoute
               path={urljoin(match.url, String(routes.create_profile_extra))}
               component={RegisterAdditionalDetailsPage}
-            />
-            <Route
-              path={urljoin(match.url, String(routes.account.confirmEmail))}
-              component={EmailConfirmPage}
             />
             <Route
               path={urljoin(match.url, String(routes.cart))}

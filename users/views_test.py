@@ -1,14 +1,11 @@
 """Test for user views"""
 
-from datetime import timedelta
-
 import pytest
 from django.conf import settings
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from factory import fuzzy
-from mitol.common.utils import now_in_utc
 from rest_framework import status
 
 from b2b.factories import ContractPageFactory
@@ -17,7 +14,6 @@ from compliance.api import get_missing_export_compliance_fields
 from main.test_utils import drf_datetime
 from users.api import User
 from users.factories import UserFactory
-from users.models import ChangeEmailRequest
 from variants.serializers import SupportedVariantSerializer
 
 
@@ -393,90 +389,74 @@ def test_countries_states_view(client):
     assert countries.get("TW").get("name") == "Taiwan"
 
 
-def test_create_email_change_request_invalid_password(user_drf_client, user):
-    """Test that invalid password is returned"""
+@pytest.mark.parametrize(
+    "url", ["/api/change-emails/", "/api/v0/change-emails/", "/api/change-emails/abc/"]
+)
+def test_change_email_api_removed(user_drf_client, url):
+    """There is no API for changing a user's email"""
     resp = user_drf_client.post(
-        "/api/change-emails/",
-        data={
-            "new_email": "abc@example.com",
-            "password": user.password,
-            "old_password": "abc",
-        },
+        url, data={"new_email": "abc@example.com", "password": "abc"}
     )
-    assert resp.status_code == status.HTTP_400_BAD_REQUEST
+    assert resp.status_code == status.HTTP_404_NOT_FOUND
 
 
-def test_create_email_change_request_existing_email(user_drf_client, user):
-    """Test that create change email request gives validation error for existing user email"""
-    new_user = UserFactory.create()
-    user_password = user.password
-    user.set_password(user.password)
-    user.save()
-    resp = user_drf_client.post(
-        "/api/change-emails/",
-        data={"new_email": new_user.email, "password": user_password},
-    )
-    assert resp.status_code == status.HTTP_400_BAD_REQUEST
+CURRENT_USER_URL_NAMES = ["users_api-me", "users_api-current_user"]
 
 
-def test_create_email_change_request_same_email(user_drf_client, user):
-    """Test that user same email wouldn't be processed"""
-    resp = user_drf_client.post(
-        "/api/change-emails/",
-        data={
-            "new_email": user.email,
-            "password": user.password,
-            "old_password": user.password,
-        },
-    )
-    assert resp.status_code == status.HTTP_400_BAD_REQUEST
+@pytest.mark.parametrize("url_name", CURRENT_USER_URL_NAMES)
+def test_update_current_user_ignores_email_password_is_active(
+    mocker, user_client, user, valid_address_dict, url_name
+):
+    """PATCH on the current user never writes email, password or is_active"""
+    mocker.patch("openedx.api.update_edx_user_name")
+    mocker.patch("openedx.api.update_edx_user_profile")
+    mocker.patch("users.views.sync_hubspot_user")
+    mocker.patch("users.new_views.sync_hubspot_user")
+    original_email = user.email
+    original_password = user.password
+    payload = {
+        "name": user.name,
+        "email": "someone-else@example.com",
+        "password": "ignored-password-value",
+        "is_active": False,
+        "legal_address": valid_address_dict,
+        "user_profile": None,
+    }
 
-
-def test_create_email_change_request_valid_email(user_drf_client, user, mocker):
-    """Test that change request is created"""
-    user_password = user.password
-    user.set_password(user.password)
-    user.save()
-
-    mocker.patch("openedx.tasks.change_edx_user_email_async", return_value=None)
-    mocker.patch("openedx.tasks.api.update_edx_user_email")
-    mock_email = mocker.patch("mail.verification_api.send_verify_email_change_email")
-    resp = user_drf_client.post(
-        "/api/change-emails/",
-        data={"new_email": "abc@example.com", "password": user_password},
+    resp = user_client.patch(
+        reverse(url_name), content_type="application/json", data=payload
     )
 
-    assert resp.status_code == status.HTTP_201_CREATED
-
-    code = mock_email.call_args[0][1].code
-    assert code
-
-    resp = user_drf_client.patch(
-        f"/api/change-emails/{code}/", data={"confirmed": True}
-    )
     assert resp.status_code == status.HTTP_200_OK
+    assert resp.data["email"] == original_email
     user.refresh_from_db()
-    assert user.email == "abc@example.com"
+    assert user.email == original_email
+    assert user.password == original_password
+    assert user.check_password("ignored-password-value") is False
+    assert user.is_active is True
 
 
-def test_create_email_change_request_expired_code(user_drf_client, user):
-    """Check for expired code for Email Change Request"""
-    change_request = ChangeEmailRequest.objects.create(
-        user=user,
-        new_email="abc@example.com",
-        expires_on=now_in_utc() - timedelta(seconds=5),
+@pytest.mark.django_db
+@pytest.mark.parametrize("url_name", CURRENT_USER_URL_NAMES)
+def test_update_current_user_anonymous(client, valid_address_dict, url_name):
+    """An anonymous PATCH on the current user is refused"""
+    resp = client.patch(
+        reverse(url_name),
+        content_type="application/json",
+        data={"name": "Name", "legal_address": valid_address_dict},
     )
 
-    resp = user_drf_client.patch(
-        f"/api/change-emails/{change_request.code}/", data={"confirmed": True}
-    )
-    assert resp.status_code == status.HTTP_404_NOT_FOUND
+    assert resp.status_code == status.HTTP_403_FORBIDDEN
 
 
-def test_update_email_change_request_invalid_token(user_drf_client):
-    """Test that invalid token doesn't work"""
-    resp = user_drf_client.patch("/api/change-emails/abc/", data={"confirmed": True})
-    assert resp.status_code == status.HTTP_404_NOT_FOUND
+@pytest.mark.django_db
+@pytest.mark.parametrize("url_name", CURRENT_USER_URL_NAMES)
+def test_get_current_user_anonymous(client, url_name):
+    """An anonymous GET on the current user still succeeds"""
+    resp = client.get(reverse(url_name))
+
+    assert resp.status_code == status.HTTP_200_OK
+    assert resp.data["is_anonymous"] is True
 
 
 def test_update_user_name_change(mocker, user_client, user, valid_address_dict):

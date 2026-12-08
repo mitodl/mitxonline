@@ -401,32 +401,16 @@ class User(
         ]
 
 
+# Referenced by migration 0012_changeemailrequest
 def generate_change_email_code():
     """Generates a new change email code"""
     return uuid.uuid4().hex
 
 
+# Referenced by migration 0012_changeemailrequest
 def generate_change_email_expires():
     """Generates the expiry datetime for a change email request"""
     return now_in_utc() + timedelta(minutes=settings.AUTH_CHANGE_EMAIL_TTL_IN_MINUTES)
-
-
-class ChangeEmailRequest(TimestampedModel):
-    """Model for tracking an attempt to change the user's email"""
-
-    user = models.ForeignKey(
-        User, on_delete=models.CASCADE, related_name="change_email_attempts"
-    )
-    new_email = models.EmailField(blank=False)
-
-    code = models.CharField(
-        unique=True, blank=False, default=generate_change_email_code, max_length=32
-    )
-    confirmed = models.BooleanField(default=False)
-    expires_on = models.DateTimeField(default=generate_change_email_expires)
-
-    class Meta:
-        indexes = [models.Index(fields=("expires_on", "confirmed", "code"))]
 
 
 def validate_iso_3166_1_code(value):

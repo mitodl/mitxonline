@@ -69,7 +69,6 @@ urlpatterns = [
     path("create-account/", create_account_redirect, name="signup"),
     path("create-profile/", index, name="profile-details"),
     path("create-profile-extra/", index, name="profile-details-extra"),
-    path("account/confirm-email/", index, name="account-confirm-email-change"),
     path("profile/", index, name="view-profile"),
     path("profile/edit/", index, name="edit-profile"),
     re_path(r"^account-settings/", index, name="account-settings"),

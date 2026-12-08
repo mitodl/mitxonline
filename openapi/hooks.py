@@ -90,7 +90,6 @@ def exclude_paths_hook(endpoints, **kwargs):  # noqa: ARG001
         "/.well-known/openid-configuration",
         "/api/countries/",
         "/api/users/",
-        "/api/change-emails/",
         "/api/user_search/",
         "/api/partnerschools/",
         "/api/v1/partnerschools/",

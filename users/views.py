@@ -5,7 +5,6 @@ import logging
 import pycountry
 from django.conf import settings
 from django.db import transaction
-from mitol.common.utils import now_in_utc
 from oauth2_provider.contrib.rest_framework import IsAuthenticatedOrTokenHasScope
 from rest_framework import mixins, status, viewsets
 from rest_framework.authentication import SessionAuthentication
@@ -20,10 +19,8 @@ from main.permissions import UserIsOwnerPermission
 from main.versioning import V0Versioning
 from main.views import RefinePagination
 from openedx import tasks
-from users.models import ChangeEmailRequest, User
+from users.models import User
 from users.serializers import (
-    ChangeEmailRequestCreateSerializer,
-    ChangeEmailRequestUpdateSerializer,
     CountrySerializer,
     PublicUserSerializer,
     StaffDashboardUserSerializer,
@@ -51,7 +48,12 @@ class CurrentUserRetrieveUpdateViewSet(
     versioning_class = V0Versioning
     # NOTE: this is a separate viewset from UserRetrieveViewSet because of the differences in permission requirements
     serializer_class = UserSerializer
-    permission_classes = []
+
+    def get_permissions(self):
+        """Anyone may read the current user; only an authenticated user may update it"""
+        if self.action in ("update", "partial_update"):
+            return [IsAuthenticated()]
+        return []
 
     def get_object(self):
         """Returns the current request user"""
@@ -111,39 +113,6 @@ class UserInfoViewSet(CurrentUserRetrieveUpdateViewSet):
         return Response(
             {"error": "User has no edx_username."}, status=status.HTTP_409_CONFLICT
         )
-
-
-class ChangeEmailRequestViewSet(
-    mixins.CreateModelMixin, mixins.UpdateModelMixin, viewsets.GenericViewSet
-):
-    """Viewset for creating and updating email change requests"""
-
-    versioning_class = V0Versioning
-    lookup_field = "code"
-
-    def get_permissions(self):
-        permission_classes = []
-        if self.action == "create":
-            permission_classes = [IsAuthenticated]
-
-        return [permission() for permission in permission_classes]
-
-    def get_queryset(self):
-        """Return a queryset of valid pending requests"""
-        return ChangeEmailRequest.objects.filter(
-            expires_on__gt=now_in_utc(), confirmed=False
-        )
-
-    def get_serializer_class(self):
-        """
-        Return the appropriate serializer class based on the action
-        """
-        if self.action == "create":
-            return ChangeEmailRequestCreateSerializer
-        elif self.action in ["update", "partial_update"]:
-            return ChangeEmailRequestUpdateSerializer
-        # Default case
-        return ChangeEmailRequestCreateSerializer
 
 
 class CountriesStatesViewSet(viewsets.GenericViewSet, GenericAPIView):
