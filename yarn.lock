@@ -13929,7 +13929,6 @@ __metadata:
     react-document-title: "npm:2.0.3"
     react-dom: "npm:16.14.0"
     react-ga: "npm:2.7.0"
-    react-google-recaptcha: "npm:1.1.0"
     react-hot-loader: "npm:4.13.1"
     react-redux: "npm:^7.1.0"
     react-router: "npm:4.3.1"
@@ -16266,7 +16265,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"prop-types@npm:15.8.1, prop-types@npm:^15.5.0, prop-types@npm:^15.5.4, prop-types@npm:^15.5.6, prop-types@npm:^15.5.8, prop-types@npm:^15.6.1, prop-types@npm:^15.6.2, prop-types@npm:^15.7.2, prop-types@npm:^15.8.1":
+"prop-types@npm:15.8.1, prop-types@npm:^15.5.4, prop-types@npm:^15.5.6, prop-types@npm:^15.5.8, prop-types@npm:^15.6.1, prop-types@npm:^15.6.2, prop-types@npm:^15.7.2, prop-types@npm:^15.8.1":
   version: 15.8.1
   resolution: "prop-types@npm:15.8.1"
   dependencies:
@@ -17090,18 +17089,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"react-async-script@npm:^1.0.0":
-  version: 1.2.0
-  resolution: "react-async-script@npm:1.2.0"
-  dependencies:
-    hoist-non-react-statics: "npm:^3.3.0"
-    prop-types: "npm:^15.5.0"
-  peerDependencies:
-    react: ">=16.4.1"
-  checksum: 10/40d46772aa2a6291ca3736379122434442a1d65f6529776ec58a9343a5fd42b7867c55adc99503b804d4eb83a34a7f9443e3d77f56612fd978ba4e2dd2647c55
-  languageName: node
-  linkType: hard
-
 "react-content-loader@npm:^6.2.1":
   version: 6.2.1
   resolution: "react-content-loader@npm:6.2.1"
@@ -17208,18 +17195,6 @@ __metadata:
     prop-types: ^15.6.0
     react: ^15.6.2 || ^16.0
   checksum: 10/5001c26ba7adec05f03a5af871960c5740bfd329964b9f2fee1fc854b6eb5c4f981417d0ae85007ca6b5efa4f57553e96e055eb3cdbeaa2d52332b95b002ad65
-  languageName: node
-  linkType: hard
-
-"react-google-recaptcha@npm:1.1.0":
-  version: 1.1.0
-  resolution: "react-google-recaptcha@npm:1.1.0"
-  dependencies:
-    prop-types: "npm:^15.5.0"
-    react-async-script: "npm:^1.0.0"
-  peerDependencies:
-    react: ">=16.4.1"
-  checksum: 10/6c68950b72c216af74a55a02aaf71d7f7a0ee58bd23b256f09a76e0477c26393a9427aacb752348d0c106aded6e58735e9f146cc72890287133e0716c83e3cf2
   languageName: node
   linkType: hard
 
