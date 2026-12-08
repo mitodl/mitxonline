@@ -106,6 +106,7 @@ from main.constants import (
 from main.settings import TIME_ZONE
 from main.test_utils import assert_drf_json_equal, assert_matches_openapi_response
 from openedx.constants import EDX_ENROLLMENT_VERIFIED_MODE
+from users.factories import UserFactory
 
 pytestmark = pytest.mark.django_db
 
@@ -499,6 +500,56 @@ def test_add_basket_item(user_drf_client, user):
 
     assert resp.status_code == 201
     assert BasketItem.objects.filter(basket__user=user).count() == 2
+
+
+def test_add_basket_item_wrong_user(user_drf_client, user):
+    """Test adding a new item to a basket only works on the authed user's baskets"""
+    new_product = ProductFactory.create()
+    other_user = UserFactory.create()
+    basket = BasketFactory.create(user=other_user)
+    BasketItemFactory.create(basket=basket)
+    assert BasketItem.objects.filter(basket__user=other_user).count() == 1
+
+    resp = user_drf_client.post(
+        reverse("v0:baskets_api-items-list", args=[basket.id]),
+        data={
+            "user": user.id,
+            "product": new_product.id,
+            "basket": basket.id,
+        },
+        follow=True,
+    )
+
+    assert resp.status_code == 201
+    assert BasketItem.objects.filter(basket__user=user).count() == 1
+    assert BasketItem.objects.filter(basket__user=other_user).count() == 1
+
+
+def test_update_basket_item_wrong_user(user_drf_client, user):
+    """Test updating an item in a basket only works on the authed user's baskets"""
+    new_product = ProductFactory.create()
+    other_user = UserFactory.create()
+    basket = BasketFactory.create(user=other_user)
+    basket_item = BasketItemFactory.create(basket=basket)
+    assert BasketItem.objects.filter(basket__user=other_user).count() == 1
+
+    resp = user_drf_client.patch(
+        reverse(
+            "v0:baskets_api-items-detail",
+            args=[
+                basket.id,
+                basket_item.id,
+            ],
+        ),
+        data={
+            "user": user.id,
+            "product": new_product.id,
+            "basket": basket.id,
+        },
+        follow=True,
+    )
+
+    assert resp.status_code == 404
 
 
 @pytest.fixture

@@ -12,6 +12,7 @@ from drf_spectacular.utils import (
     extend_schema_serializer,
 )
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from cms.serializers import CoursePageSerializer, ProgramPageSerializer
 from courses.constants import (
@@ -37,7 +38,6 @@ from ecommerce.models import (
     Order,
     OrderRefundStatus,
     OrderStatus,
-    Product,
     RefundReasonChoices,
     RefundRequest,
     RefundRequestStatus,
@@ -318,12 +318,34 @@ class ProductSerializer(BaseProductSerializer):
 class BasketItemSerializer(serializers.ModelSerializer):
     """BasketItem model serializer"""
 
-    def perform_create(self, validated_data):
-        basket = Basket.objects.get(user=validated_data["user"])
-        # Product queryset returns active Products by default
-        product = Product.objects.get(id=validated_data["product"])
-        item, _ = BasketItem.objects.get_or_create(basket=basket, product=product)
-        return item
+    def create(self, validated_data):
+        """Create the item, ensure the basket belongs to the user."""
+
+        request = self.context.get("request")
+        if not (request and hasattr(request, "user")):
+            raise ValidationError({"user": "No user"})
+
+        basket, _ = Basket.objects.get_or_create(user=request.user)
+
+        return BasketItem.objects.create(
+            basket=basket,
+            product=validated_data.get("product"),
+        )
+
+    def update(self, instance, validated_data):
+        """Create the item, ensure the basket belongs to the user."""
+
+        request = self.context.get("request")
+        if not (request and hasattr(request, "user")):
+            raise ValidationError({"user": "No user"})
+
+        if not instance.basket.user == request.user:
+            raise PermissionDenied
+
+        instance.product = validated_data.get("product")
+        instance.save()
+
+        return instance
 
     class Meta:
         model = models.BasketItem
@@ -331,6 +353,9 @@ class BasketItemSerializer(serializers.ModelSerializer):
             "basket",
             "product",
             "id",
+        ]
+        read_only_fields = [
+            "basket",
         ]
 
 
