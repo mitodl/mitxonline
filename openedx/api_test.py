@@ -38,7 +38,6 @@ from openedx.api import (
     OPENEDX_AUTH_DEFAULT_TTL_IN_SECONDS,
     OPENEDX_NOTIFICATION_PREFERENCES_PATH,
     OPENEDX_OAUTH2_ACCESS_TOKEN_PATH,
-    OPENEDX_REGISTRATION_VALIDATION_PATH,
     _is_permanent_enrollment_failure,
     bulk_retire_edx_users,
     create_edx_auth_token,
@@ -70,7 +69,6 @@ from openedx.api import (
     update_edx_user_name,
     update_edx_user_profile,
     update_notification_preference,
-    validate_username_email_with_edx,
 )
 from openedx.constants import (
     EDX_DEFAULT_ENROLLMENT_MODE,
@@ -88,7 +86,6 @@ from openedx.exceptions import (
     EdxApiEmailSettingsErrorException,
     EdxApiEnrollErrorException,
     EdxApiNotificationPreferencesError,
-    EdxApiRegistrationValidationException,
     EdxApiUserUpdateError,
     EdxEnrollmentsJwtError,
     NoEdxApiAuthError,
@@ -200,30 +197,6 @@ def test_create_user_ignore_edx_failures_flag_disabled_raises(user, mocker, sett
 
     with pytest.raises(Exception, match="edX user creation failed"):
         create_user(user)
-
-
-def edx_username_validation_response_mock(username_exists, settings):
-    """
-    Adds a mocked response from the EdX username validation API.
-
-    Args:
-       username_exists (boolean): Determines whether the mocked response will indicate a matched EdX username (True), or not (False).
-       settings (pytest.fixture): Application settings.
-       user (str): The username being passed to the EdX username validation API.  This is required if username_exists is True.
-
-    """
-    if username_exists:
-        validation_decisions = {"username": ""}
-    else:
-        validation_decisions = {
-            "username": "It looks like this username is already taken"
-        }
-    responses.add(
-        responses.POST,
-        settings.OPENEDX_API_BASE_URL + OPENEDX_REGISTRATION_VALIDATION_PATH,
-        json={"validation_decisions": validation_decisions},
-        status=status.HTTP_200_OK,
-    )
 
 
 @responses.activate
@@ -512,7 +485,6 @@ def test_create_edx_user_conflict(  # noqa: PLR0913
         json=dict(success=True),  # noqa: C408
         status=status.HTTP_200_OK,
     )
-    edx_username_validation_response_mock(False, settings)  # noqa: FBT003
     cached_username = user.edx_username
 
     create_edx_user(user)
@@ -570,7 +542,6 @@ def test_create_edx_user_conflict_suggested_username_taken_locally(settings):
         json=dict(success=True),  # noqa: C408
         status=status.HTTP_200_OK,
     )
-    edx_username_validation_response_mock(False, settings)  # noqa: FBT003
 
     create_edx_user(user)
 
@@ -634,31 +605,6 @@ def test_create_edx_user_for_user_not_synced_with_edx(
     assert user_created_in_edx is not (
         open_edx_user_record_exists and open_edx_user_record_has_been_synced
     )
-
-
-@responses.activate
-def test_validate_edx_username_conflict(settings, user):
-    """Test that validate_username_email_with_edx handles a username validation conflict"""
-    edx_username_validation_response_mock(True, settings)  # noqa: FBT003
-
-    assert validate_username_email_with_edx(user.edx_username, "example@mit.edu")
-
-
-@responses.activate
-def test_validate_edx_username_conflict(settings, user):  # noqa: F811
-    """Test that validate_username_email_with_edx raises an exception for non-200 response"""
-    responses.add(
-        responses.POST,
-        settings.OPENEDX_API_BASE_URL + OPENEDX_REGISTRATION_VALIDATION_PATH,
-        json={
-            "validation_decisions": {
-                "username": "It looks like this username is already taken"
-            }
-        },
-        status=status.HTTP_400_BAD_REQUEST,
-    )
-    with pytest.raises(EdxApiRegistrationValidationException):
-        validate_username_email_with_edx(user.edx_username, "example@mit.edu")
 
 
 @responses.activate
@@ -727,12 +673,6 @@ def test_update_edx_user_email(settings):
         responses.POST,
         f"{settings.OPENEDX_API_BASE_URL}/user_api/v1/account/registration/",
         json=dict(success=True),  # noqa: C408
-        status=status.HTTP_200_OK,
-    )
-    responses.add(
-        responses.POST,
-        settings.OPENEDX_API_BASE_URL + OPENEDX_REGISTRATION_VALIDATION_PATH,
-        json={"validation_decisions": {"username": ""}},
         status=status.HTTP_200_OK,
     )
 
