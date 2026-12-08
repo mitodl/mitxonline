@@ -352,15 +352,22 @@ class BasketItemSerializer(serializers.ModelSerializer):
             raise PermissionDenied
 
         product = validated_data.get("product")
-        if (
-            product is not None
-            and BasketItem.objects.filter(basket=instance.basket, product=product)
-            .exclude(pk=instance.pk)
-            .exists()
-        ):
-            raise ValidationError({"product": "Product is already in the basket."})
 
-        return super().update(instance, validated_data)
+        # Hold the same basket row lock as create() so concurrent PATCHes can't
+        # both pass the duplicate check and leave duplicate products in the basket.
+        with transaction.atomic():
+            models.Basket.objects.select_for_update().get(pk=instance.basket_id)
+            if (
+                product is not None
+                and BasketItem.objects.filter(
+                    basket_id=instance.basket_id, product=product
+                )
+                .exclude(pk=instance.pk)
+                .exists()
+            ):
+                raise ValidationError({"product": "Product is already in the basket."})
+
+            return super().update(instance, validated_data)
 
     class Meta:
         model = models.BasketItem
