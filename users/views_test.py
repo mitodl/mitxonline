@@ -400,12 +400,17 @@ def test_change_email_api_removed(user_drf_client, url):
     assert resp.status_code == status.HTTP_404_NOT_FOUND
 
 
-CURRENT_USER_URL_NAMES = ["users_api-me", "users_api-current_user"]
+# Literal paths, because /api/users/me and /api/v0/users/me share a URL name
+CURRENT_USER_URLS = [
+    "/api/users/me",
+    "/api/v0/users/me",
+    "/api/v0/users/current_user/",
+]
 
 
-@pytest.mark.parametrize("url_name", CURRENT_USER_URL_NAMES)
+@pytest.mark.parametrize("url", CURRENT_USER_URLS)
 def test_update_current_user_ignores_email_password_is_active(
-    mocker, user_client, user, valid_address_dict, url_name
+    mocker, user_client, user, valid_address_dict, url
 ):
     """PATCH on the current user never writes email, password or is_active"""
     mocker.patch("openedx.api.update_edx_user_name")
@@ -423,9 +428,7 @@ def test_update_current_user_ignores_email_password_is_active(
         "user_profile": None,
     }
 
-    resp = user_client.patch(
-        reverse(url_name), content_type="application/json", data=payload
-    )
+    resp = user_client.patch(url, content_type="application/json", data=payload)
 
     assert resp.status_code == status.HTTP_200_OK
     assert resp.data["email"] == original_email
@@ -437,11 +440,11 @@ def test_update_current_user_ignores_email_password_is_active(
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("url_name", CURRENT_USER_URL_NAMES)
-def test_update_current_user_anonymous(client, valid_address_dict, url_name):
+@pytest.mark.parametrize("url", CURRENT_USER_URLS)
+def test_update_current_user_anonymous(client, valid_address_dict, url):
     """An anonymous PATCH on the current user is refused"""
     resp = client.patch(
-        reverse(url_name),
+        url,
         content_type="application/json",
         data={"name": "Name", "legal_address": valid_address_dict},
     )
@@ -450,10 +453,10 @@ def test_update_current_user_anonymous(client, valid_address_dict, url_name):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("url_name", CURRENT_USER_URL_NAMES)
-def test_get_current_user_anonymous(client, url_name):
+@pytest.mark.parametrize("url", CURRENT_USER_URLS)
+def test_get_current_user_anonymous(client, url):
     """An anonymous GET on the current user still succeeds"""
-    resp = client.get(reverse(url_name))
+    resp = client.get(url)
 
     assert resp.status_code == status.HTTP_200_OK
     assert resp.data["is_anonymous"] is True
