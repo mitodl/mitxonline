@@ -216,10 +216,11 @@ def test_delete_basket_item(user_drf_client, user):
     basket_item = BasketItemFactory.create(basket__user=user)
     basket = basket_item.basket
     assert basket.basket_items.count() == 1
-    user_drf_client.delete(
-        f"/api/baskets/{user.edx_username}/items/{basket_item.id}/",
+    resp = user_drf_client.delete(
+        f"/api/baskets/{basket.id}/items/{basket_item.id}/",
         content_type="application/json",
     )
+    assert resp.status_code == 204
     assert BasketItem.objects.filter(basket=basket).count() == 0
 
 
