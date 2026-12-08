@@ -12,12 +12,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+from typing import TYPE_CHECKING
 
 from django.db.models import CharField, OuterRef, Q, Subquery
 from django.db.models.functions import Cast
 from reversion.models import Version
 
 from ecommerce.models import Product, TaxRate
+from location.constants import LOCATION_FLAG_TYPE_TAX
+from location.models import LocationFlag
+
+if TYPE_CHECKING:
+    from location.dataclasses import UserCalculatedLocation
 
 CENTS = Decimal("0.01")
 
@@ -49,33 +55,34 @@ class CalculatedTax:
     The result of a tax calculation.
 
     Attributes:
-    - tax_rate (TaxRate|None): the rate applied, or None if the locale isn't taxed
+    - tax_rate (TaxRate|None): the rate applied, if known (None if no tax is
+      owed, or if the tax was worked out from a version alone)
     - tax_rate_version (Version|None): the version of the rate applied, for
       records to point at; None if the locale isn't taxed or the rate is unsaved
     - rate (Decimal): the percentage applied (0 if the locale isn't taxed)
+    - tax_rate_name (str): the name of the tax applied ("" if none)
     - taxable_amount (Decimal): the amount the tax was calculated on
     - tax_amount (Decimal): the tax owed, rounded to the cent
     - total (Decimal): taxable_amount plus tax_amount
+    - location_flag_version (Version|None): the version of the LocationFlag
+      whose rule decided the user is taxed, if known. Kept for audit: it shows
+      which rule was applied to the user.
     """
 
     tax_rate: TaxRate | None
     tax_rate_version: Version | None
     rate: Decimal
+    tax_rate_name: str
     taxable_amount: Decimal
     tax_amount: Decimal
     total: Decimal
-
-    @property
-    def tax_rate_name(self) -> str:
-        """Return the name of the tax applied, or an empty string."""
-
-        return self.tax_rate.tax_rate_name if self.tax_rate else ""
+    location_flag_version: Version | None = None
 
     @property
     def is_taxed(self) -> bool:
         """Return True if a tax rate applied, even if the tax came to zero."""
 
-        return self.tax_rate is not None
+        return self.tax_rate is not None or self.tax_rate_version is not None
 
 
 def _with_version_id(rates):
@@ -128,6 +135,163 @@ def get_tax_rate_for_locale(
     )
 
 
+@dataclass(frozen=True)
+class TaxDetermination:
+    """
+    Why a user is taxed: the rate, and the flag whose rule matched them.
+
+    Attributes:
+    - tax_rate (TaxRate): the rate to charge. It carries latest_version_id.
+    - location_flag (LocationFlag): the "tax" flag the user matched
+    - location_flag_version (Version|None): the newest version of that flag,
+      read in the same query as the flag, so it is the rule that was
+      evaluated (None if the flag has never been saved in a revision)
+    """
+
+    tax_rate: TaxRate
+    location_flag: LocationFlag
+    location_flag_version: Version | None
+
+
+def get_tax_rate_for_locations(
+    locations: list[UserCalculatedLocation],
+) -> TaxRate | None:
+    """
+    Return the tax rate to charge a user found at the given locations.
+
+    See get_tax_determination_for_locations.
+    """
+
+    determination = get_tax_determination_for_locations(locations)
+    return determination.tax_rate if determination else None
+
+
+def get_tax_determination_for_locations(
+    locations: list[UserCalculatedLocation],
+) -> TaxDetermination | None:
+    """
+    Work out whether a user found at the given locations is taxed, and why.
+
+    A user is taxed for a country only if a "tax" LocationFlag for that country
+    is set for them (the flag's rule decides which of their locations count),
+    and the country has an active TaxRate.
+
+    Args:
+    - locations (list[UserCalculatedLocation]): where the user was found,
+      e.g. Basket.user_locations
+
+    Returns:
+    - TaxDetermination|None: the rate and the flag that matched, or None if
+      the user isn't taxed
+    """
+
+    country_codes = {
+        location.country_code for location in locations if location.country_code
+    }
+
+    if not country_codes:
+        return None
+
+    # Each flag comes with the ID of its newest saved version from the same
+    # statement, as TaxRate does. The flag itself is evaluated on its live
+    # rule: if it was changed without a revision (say with .update()), the
+    # version cited is the newest one saved, and may show an older rule.
+    flags = (
+        LocationFlag.objects.filter(
+            flag_type=LOCATION_FLAG_TYPE_TAX, country_code__in=country_codes
+        )
+        .annotate(
+            latest_version_id=Subquery(
+                Version.objects.get_for_model(LocationFlag)
+                .filter(object_id=Cast(OuterRef("pk"), output_field=CharField()))
+                .order_by("-pk")
+                .values("pk")[:1]
+            )
+        )
+        .order_by("country_code", "id")
+    )
+
+    for flag in flags:
+        if flag.evaluate(locations) and (
+            tax_rate := get_tax_rate_for_locale(str(flag.country_code))
+        ):
+            # Versions are never changed once written, so loading this one
+            # separately can't disagree with the ID read with the flag.
+            flag_version = (
+                Version.objects.get(pk=flag.latest_version_id)
+                if flag.latest_version_id is not None
+                else None
+            )
+            return TaxDetermination(
+                tax_rate=tax_rate,
+                location_flag=flag,
+                location_flag_version=flag_version,
+            )
+
+    return None
+
+
+def _tax_on(amount: Decimal, rate: Decimal) -> Decimal:
+    """Return the tax on an amount at a percentage rate, rounded to the cent."""
+
+    # A free item in a taxed locale still records the rate, so a record can
+    # tell "taxed at 0" apart from "not taxed".
+    return max(
+        (amount * rate / Decimal(100)).quantize(CENTS, rounding=ROUND_HALF_UP),
+        Decimal("0.00"),
+    )
+
+
+def calculate_tax_from_version(
+    amount: Decimal,
+    tax_rate_version: Version | None,
+    *,
+    tax_rate: TaxRate | None = None,
+) -> CalculatedTax:
+    """
+    Calculate the tax owed on an amount at the rate a TaxRate version records.
+
+    Working from the version, rather than the live row, means the rate charged
+    is always the one the version says, even if the rate has since changed.
+
+    Args:
+    - amount (Decimal): the amount to tax
+    - tax_rate_version (Version|None): the version of the rate to apply; None
+      means no tax
+    - tax_rate (TaxRate|None): the rate the version belongs to, if loaded
+
+    Returns:
+    - CalculatedTax: the rate applied, the tax, and the total
+    """
+
+    # str() first so a float doesn't carry its binary error into the result.
+    amount = Decimal(str(amount))
+
+    if tax_rate_version is None:
+        return CalculatedTax(
+            tax_rate=None,
+            tax_rate_version=None,
+            rate=Decimal(0),
+            tax_rate_name="",
+            taxable_amount=amount,
+            tax_amount=Decimal("0.00"),
+            total=amount,
+        )
+
+    rate = Decimal(str(tax_rate_version.field_dict["tax_rate"]))
+    tax_amount = _tax_on(amount, rate)
+
+    return CalculatedTax(
+        tax_rate=tax_rate,
+        tax_rate_version=tax_rate_version,
+        rate=rate,
+        tax_rate_name=tax_rate_version.field_dict["tax_rate_name"],
+        taxable_amount=amount,
+        tax_amount=tax_amount,
+        total=amount + tax_amount,
+    )
+
+
 def calculate_tax(amount: Decimal, tax_rate: TaxRate | None) -> CalculatedTax:
     """
     Calculate the tax owed on an amount at the given rate.
@@ -160,53 +324,55 @@ def _calculate_tax(amount: Decimal, tax_rate: TaxRate | None) -> CalculatedTax:
     latest_version_id is trusted to be its newest version as of that read.
     """
 
-    # str() first so a float doesn't carry its binary error into the result.
-    amount = Decimal(str(amount))
-
     if tax_rate is None:
+        return calculate_tax_from_version(amount, None)
+
+    if tax_rate.pk is None:
+        # An unsaved rate has no version, so it's applied as it stands.
+        amount = Decimal(str(amount))
+        tax_amount = _tax_on(amount, tax_rate.tax_rate)
         return CalculatedTax(
-            tax_rate=None,
+            tax_rate=tax_rate,
             tax_rate_version=None,
-            rate=Decimal(0),
+            rate=tax_rate.tax_rate,
+            tax_rate_name=tax_rate.tax_rate_name,
             taxable_amount=amount,
-            tax_amount=Decimal("0.00"),
-            total=amount,
+            tax_amount=tax_amount,
+            total=amount + tax_amount,
         )
 
+    tax_rate_version = current_version_for_rate(tax_rate)
+
+    return calculate_tax_from_version(amount, tax_rate_version, tax_rate=tax_rate)
+
+
+def current_version_for_rate(tax_rate: TaxRate) -> Version:
+    """
+    Return the saved version that matches a saved rate read with _with_version_id.
+
+    Raises:
+    - TaxRateVersionError: the rate has no version, or its fields differ from
+      its latest version's (it was changed without a revision, say with
+      .update())
+    """
+
+    # Versions are never changed once written, so loading this one in a
+    # separate statement can't disagree with the row read with its ID.
     tax_rate_version = None
-    if tax_rate.pk is not None:
-        # Versions are never changed once written, so loading this one in a
-        # separate statement can't disagree with the row read with its ID.
-        if tax_rate.latest_version_id is not None:
-            tax_rate_version = Version.objects.get(pk=tax_rate.latest_version_id)
+    if tax_rate.latest_version_id is not None:
+        tax_rate_version = Version.objects.get(pk=tax_rate.latest_version_id)
 
-        if tax_rate_version is None or any(
-            tax_rate_version.field_dict.get(field) != getattr(tax_rate, field)
-            for field in VERSIONED_FIELDS
-        ):
-            msg = (
-                f"Tax rate {tax_rate.pk} has no saved version matching it; "
-                "calculate tax after the revision that saves it closes."
-            )
-            raise TaxRateVersionError(msg)
+    if tax_rate_version is None or any(
+        tax_rate_version.field_dict.get(field) != getattr(tax_rate, field)
+        for field in VERSIONED_FIELDS
+    ):
+        msg = (
+            f"Tax rate {tax_rate.pk} has no saved version matching it; "
+            "calculate tax after the revision that saves it closes."
+        )
+        raise TaxRateVersionError(msg)
 
-    # A free item in a taxed locale still records the rate, so a record can
-    # tell "taxed at 0" apart from "not taxed".
-    tax_amount = max(
-        (amount * tax_rate.tax_rate / Decimal(100)).quantize(
-            CENTS, rounding=ROUND_HALF_UP
-        ),
-        Decimal("0.00"),
-    )
-
-    return CalculatedTax(
-        tax_rate=tax_rate,
-        tax_rate_version=tax_rate_version,
-        rate=tax_rate.tax_rate,
-        taxable_amount=amount,
-        tax_amount=tax_amount,
-        total=amount + tax_amount,
-    )
+    return tax_rate_version
 
 
 def calculate_tax_for_locale(
@@ -298,3 +464,29 @@ def calculate_tax_for_product(
     """
 
     return get_product(product_id).calculate_tax_for_locale(country_code, price=price)
+
+
+def summarize_taxes(tax_records) -> list[dict]:
+    """
+    Total up tax records by tax, for display.
+
+    Records for the same tax (name and rate) are added together, so a basket or
+    order with several items shows one line per tax.
+
+    Args:
+    - tax_records (Iterable[TaxRecord]): the records to total
+
+    Returns:
+    - list[dict]: one dict per tax, with tax_rate_name, rate and tax_amount
+    """
+
+    totals = {}
+
+    for record in tax_records:
+        key = (record.tax_rate_name, record.rate)
+        totals[key] = totals.get(key, Decimal("0.00")) + record.tax_amount
+
+    return [
+        {"tax_rate_name": name, "rate": rate, "tax_amount": amount}
+        for (name, rate), amount in totals.items()
+    ]

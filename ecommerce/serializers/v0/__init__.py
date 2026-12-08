@@ -40,8 +40,10 @@ from ecommerce.models import (
     RefundRequestStatus,
 )
 from ecommerce.serializers import (
+    BasketTaxFieldsMixin,
     DiscountShapeMixin,
-    NestedBasketSerializer,
+    OrderTaxFieldsMixin,
+    TaxRecordSerializer,
     UserLocationFieldsMixin,
     discount_is_price_neutral,
 )
@@ -55,6 +57,7 @@ from main.constants import (
     USER_MSG_TYPE_ENROLL_BLOCKED,
     USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
     USER_MSG_TYPE_ENROLL_DUPLICATED,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
     USER_MSG_TYPE_PROFILE_INCOMPLETE,
@@ -102,6 +105,7 @@ class TransactionLineSerializer(serializers.Serializer):
     end_date = serializers.DateTimeField()
     # These pricing fields get cast to str in to_representation.
     total_paid = serializers.CharField()
+    tax_paid = serializers.CharField()
     discount = serializers.CharField()
     price = serializers.CharField()
     has_free_audit = serializers.BooleanField()
@@ -132,6 +136,7 @@ class TransactionLineSerializer(serializers.Serializer):
         line = dict(  # noqa: C408
             quantity=instance.quantity,
             total_paid=str(total_paid),
+            tax_paid=str(instance.tax_amount),
             discount=str(discount),
             CEUs=None,
             content_title=content_title,
@@ -377,18 +382,17 @@ class RedeemedDiscountSerializer(serializers.ModelSerializer):
 
 
 class BasketItemWithProductSerializer(serializers.ModelSerializer):
-    basket = NestedBasketSerializer(read_only=True)
-    product = serializers.SerializerMethodField()
-
-    def get_product(self, instance):
-        return ProductSerializer(instance=instance.product, context=self.context).data
+    taxes = TaxRecordSerializer(many=True, read_only=True)
+    product = ProductSerializer(read_only=True)
 
     class Meta:
         model = models.BasketItem
-        fields = ["basket", "product", "id"]
+        fields = ["basket", "product", "id", "taxes"]
 
 
-class BasketWithProductSerializer(UserLocationFieldsMixin, serializers.ModelSerializer):
+class BasketWithProductSerializer(
+    BasketTaxFieldsMixin, UserLocationFieldsMixin, serializers.ModelSerializer
+):
     """Serializer for Basket model with product details"""
 
     basket_items = serializers.SerializerMethodField()
@@ -419,7 +423,9 @@ class BasketWithProductSerializer(UserLocationFieldsMixin, serializers.ModelSeri
         """
         return [
             BasketItemWithProductSerializer(instance=basket, context=self.context).data
-            for basket in instance.basket_items.select_related("product")
+            for basket in instance.basket_items.select_related(
+                "product"
+            ).prefetch_related("taxes")
         ]
 
     def get_total_price(self, instance) -> Decimal:
@@ -472,6 +478,9 @@ class BasketWithProductSerializer(UserLocationFieldsMixin, serializers.ModelSeri
             "discounts",
             "location_country_code",
             "location_source",
+            "tax_amount",
+            "grand_total",
+            "taxes",
         ]
 
 
@@ -575,6 +584,8 @@ class LineSerializer(serializers.ModelSerializer):
     total_price = serializers.DecimalField(max_digits=9, decimal_places=2)
     id = serializers.IntegerField()
 
+    taxes = TaxRecordSerializer(many=True, read_only=True)
+
     class Meta:
         fields = [
             "quantity",
@@ -583,11 +594,14 @@ class LineSerializer(serializers.ModelSerializer):
             "total_price",
             "id",
             "product",
+            "taxes",
         ]
         model = models.Line
 
 
-class OrderSerializer(UserLocationFieldsMixin, serializers.ModelSerializer):
+class OrderSerializer(
+    OrderTaxFieldsMixin, UserLocationFieldsMixin, serializers.ModelSerializer
+):
     lines = serializers.SerializerMethodField()
     discounts = serializers.SerializerMethodField()
     refunds = serializers.SerializerMethodField()
@@ -778,6 +792,9 @@ class OrderSerializer(UserLocationFieldsMixin, serializers.ModelSerializer):
             "refund_reviewed_on",
             "location_country_code",
             "location_source",
+            "subtotal",
+            "tax_amount",
+            "taxes",
         ]
         model = models.Order
 
@@ -1180,7 +1197,7 @@ class TransactionOrderSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
-class OrderReceiptSerializer(serializers.ModelSerializer):
+class OrderReceiptSerializer(OrderTaxFieldsMixin, serializers.ModelSerializer):
     """
     Serializer for extracting receipt info from an Order object
     This hews pretty closely to the data format in xPro but modified a bit
@@ -1218,7 +1235,16 @@ class OrderReceiptSerializer(serializers.ModelSerializer):
         return TransactionPurchaserSerializer(instance).data
 
     class Meta:
-        fields = ["purchaser", "lines", "coupon", "order", "receipt"]
+        fields = [
+            "purchaser",
+            "lines",
+            "coupon",
+            "order",
+            "receipt",
+            "subtotal",
+            "tax_amount",
+            "taxes",
+        ]
         model = models.Order
 
 
@@ -1269,7 +1295,14 @@ class CheckoutPayloadSerializer(serializers.Serializer):
             USER_MSG_TYPE_PROFILE_INCOMPLETE,
             USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
             USER_MSG_TYPE_PAYMENT_ERROR,
+            USER_MSG_TYPE_LOCATION_CHANGED,
         ),
+    )
+    location_changed = serializers.BooleanField(
+        read_only=True,
+        required=False,
+        default=False,
+        help_text="Set if the tax changed at checkout (e.g. the user was found somewhere else), so they need to review the cart.",
     )
     missing_fields = serializers.ListField(
         child=serializers.CharField(),
@@ -1294,6 +1327,7 @@ class CheckoutPayloadSerializer(serializers.Serializer):
             "payload",
             "order_id",
             "error",
+            "location_changed",
             "missing_fields",
             "reason_code",
         ]

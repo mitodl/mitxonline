@@ -1679,14 +1679,20 @@ def _prepare_basket_for_b2b_enrollment(
     Returns:
         The prepared basket.
     """
-    from ecommerce.api import add_product_to_basket, establish_basket  # noqa: PLC0415
+    from ecommerce.api import (  # noqa: PLC0415
+        add_product_to_basket,
+        establish_basket,
+        lock_basket,
+    )
 
     # Establish and clear the basket. If the user doesn't have an edX username,
     # don't wait to create one.
     basket = establish_basket(request, no_delay=True)
     # Clearing the basket and adding the product is one change: if a hook
-    # refuses the product, the basket keeps what it had.
+    # refuses the product, the basket keeps what it had. Do it under the
+    # basket's lock, so a concurrent change to the basket can't land in between.
     with transaction.atomic():
+        lock_basket(basket)
         basket.basket_items.all().delete()
         basket.discounts.all().delete()
 
@@ -1785,15 +1791,20 @@ def _apply_available_discount(
 ) -> None:
     """Apply available discount to the basket if one exists."""
 
+    from ecommerce.api import lock_basket  # noqa: PLC0415
+
     discount = _get_or_create_contract_discount(product, contract)
 
-    basket_discount = BasketDiscount.objects.create(
-        redemption_date=now_in_utc(),
-        redeemed_by=request.user,
-        redeemed_discount=discount,
-        redeemed_basket=basket,
-    )
-    basket_discount.save()
+    # Lock the basket before adding the discount, the same order fulfillment and
+    # the discount's tax signal take the locks in.
+    with transaction.atomic():
+        lock_basket(basket)
+        BasketDiscount.objects.create(
+            redemption_date=now_in_utc(),
+            redeemed_by=request.user,
+            redeemed_discount=discount,
+            redeemed_basket=basket,
+        )
 
 
 def apply_contract_discounts_to_basket(basket: Basket) -> list[BasketItem]:

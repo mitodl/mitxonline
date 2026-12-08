@@ -60,6 +60,7 @@ from ecommerce.factories import (
     ProgramProductFactory,
     TransactionFactory,
     UnlimitedUseDiscountFactory,
+    locate_test_basket,
     make_paid_amount_off_offer,
     make_purchase,
 )
@@ -132,6 +133,7 @@ def create_basket(user, products):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(
         product=products[random.randrange(0, len(products))],  # noqa: S311
@@ -149,6 +151,7 @@ def create_basket_with_product(user, product):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(product=product, basket=basket, quantity=1)
     basket_item.save()
@@ -549,7 +552,8 @@ def test_add_discount_to_basket(
 
     resp = _post_discount_code(user_drf_client, new_discount.discount_code)
 
-    select_for_update_spy.assert_called_once()
+    # Re-taxing the basket takes the lock again (a no-op inside the transaction).
+    select_for_update_spy.assert_called()
     assert resp.status_code == 200
     assert resp.json()["discount_result"] == expected
     assert_drf_json_equal(
@@ -2113,8 +2117,9 @@ def test_order_history_retrieve(user, user_drf_client):
 # serializer reads the run and its course, both of which that prefetch loads.
 QUERIES_PER_ADDITIONAL_ORDER = 0
 
-# What one request costs before any order is serialized.
-FIXED_QUERIES_PER_PAGE = 6
+# What one request costs before any order is serialized. (One of these is the
+# prefetch of the lines' tax records.)
+FIXED_QUERIES_PER_PAGE = 7
 
 
 def _create_order_with_line(user, product_factory=ProductFactory):
@@ -2858,7 +2863,7 @@ def test_basket_add_records_location(settings, user, user_client, multiple):
 def test_add_basket_item_to_another_users_basket(user_drf_client, user):
     """A user can't add an item to someone else's basket."""
 
-    other_basket = BasketFactory.create()
+    other_basket = BasketFactory.create(located=False)
     BasketFactory.create(user=user)
 
     resp = user_drf_client.post(
@@ -2930,3 +2935,26 @@ def test_update_basket_item_unchanged(user_drf_client, user):
     )
 
     assert resp.status_code == 200
+
+
+def test_basket_response_includes_tax(user, user_client, taxed_locale):
+    """The basket API returns the tax on each item and in total."""
+
+    product = ProductFactory.create(price=Decimal("100.00"))
+
+    resp = user_client.post(
+        reverse("v0:baskets_api-create_from_product", kwargs={"product_id": product.id})
+    )
+
+    data = resp.json()
+    assert Decimal(data["discounted_price"]) == Decimal("100.00")
+    # Decimal strings, as the schema says, not JSON numbers.
+    assert data["tax_amount"] == "18.00"
+    assert data["grand_total"] == "118.00"
+    assert len(data["taxes"]) == 1
+    assert data["taxes"][0]["tax_rate_name"] == "VAT"
+    assert Decimal(data["taxes"][0]["rate"]) == Decimal(18)
+    assert Decimal(data["taxes"][0]["tax_amount"]) == Decimal("18.00")
+    [item] = data["basket_items"]
+    assert Decimal(item["taxes"][0]["tax_amount"]) == Decimal("18.00")
+    assert item["taxes"][0]["tax_rate_name"] == "VAT"

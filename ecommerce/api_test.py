@@ -48,6 +48,7 @@ from courses.factories import (
     ProgramFactory,
 )
 from courses.models import PaidCourseRun
+from ecommerce import api as api_module
 from ecommerce.api import (
     ANONYMOUS_BASKET_SESSION_KEY,
     _cancel_if_no_stripe_session,
@@ -56,7 +57,6 @@ from ecommerce.api import (
     apply_discount_to_basket,
     apply_user_discounts,
     auto_refund_request,
-    basket_location_is_stale,
     check_and_process_pending_orders_for_resolution,
     check_basket_discounts_for_validity,
     check_for_double_spent_sources,
@@ -83,6 +83,7 @@ from ecommerce.api import (
     get_checkout_success_url,
     is_checkout_cancel_signed,
     locate_basket,
+    lock_basket,
     log_stripe_event,
     process_cybersource_payment_response,
     process_stripe_checkout_async_payment_failed,
@@ -90,6 +91,7 @@ from ecommerce.api import (
     process_stripe_checkout_expired,
     process_stripe_refund_updated,
     quote_user_price,
+    recalculate_basket_tax,
     refund_order,
     sign_checkout_cancel,
     supersede_open_stripe_checkouts,
@@ -99,6 +101,7 @@ from ecommerce.constants import (
     ADMIN_FULFILLED_PAYMENT_DATA,
     BASKET_UPDATE_ADD_ITEM,
     BASKET_UPDATE_CLAIM,
+    DISCOUNT_TYPE_DOLLARS_OFF,
     DISCOUNT_TYPE_FIXED_PRICE,
     DISCOUNT_TYPE_PERCENT_OFF,
     PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
@@ -148,8 +151,10 @@ from ecommerce.factories import (
     OrderFactory,
     PaidAmountOffDiscountFactory,
     ProductFactory,
+    TaxRateFactory,
     TransactionFactory,
     UnlimitedUseDiscountFactory,
+    locate_test_basket,
     make_purchase,
 )
 from ecommerce.fixtures import (
@@ -162,6 +167,7 @@ from ecommerce.models import (
     Basket,
     BasketDiscount,
     BasketItem,
+    BasketItemTax,
     DiscountProduct,
     DiscountRedemption,
     FulfilledOrder,
@@ -173,10 +179,12 @@ from ecommerce.models import (
     RefundRequest,
     RefundRequestStatus,
     StripeEventLog,
+    TaxRate,
     Transaction,
     UserDiscount,
 )
 from ecommerce.tasks import process_refund_request
+from ecommerce.tax import TaxRateVersionError, get_tax_determination_for_locations
 from flexiblepricing.constants import FlexiblePriceStatus
 from flexiblepricing.factories import (
     FlexiblePriceFactory,
@@ -184,8 +192,16 @@ from flexiblepricing.factories import (
     approve_flexible_price,
 )
 from location import api as location_api
-from location.constants import GEOLOCATION_TYPE_GEOIP, GEOLOCATION_TYPE_NONE
+from location.constants import (
+    GEOLOCATION_TYPE_GEOIP,
+    GEOLOCATION_TYPE_NONE,
+    LOCATION_FLAG_RULE_MATCH_ANY,
+    LOCATION_FLAG_TYPE_TAX,
+)
+from location.dataclasses import UserCalculatedLocation
+from location.factories import LocationFlagFactory
 from main.constants import (
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
     USER_MSG_TYPE_PROFILE_INCOMPLETE,
@@ -330,6 +346,7 @@ def create_basket(user, products):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(
         product=products[random.randrange(0, len(products))],  # noqa: S311
@@ -2128,6 +2145,80 @@ def test_apply_discount_to_basket_compares_line_totals(user):
 
     assert apply_discount_to_basket(basket, weaker) == DiscountApplication.NOT_BETTER
     assert basket.discounts.get().redeemed_discount == existing_discount
+
+
+def _assert_basket_locked_before_discount_writes(queries):
+    """
+    Assert the basket row was locked before any BasketDiscount query.
+
+    Fulfillment locks the basket and then deletes its discounts, so a discount
+    writer that locks a discount row first and the basket second (via the tax
+    signal) could deadlock with it.
+    """
+    sqls = [query["sql"] for query in queries]
+    lock_index = next(
+        (
+            index
+            for index, sql in enumerate(sqls)
+            if 'FROM "ecommerce_basket"' in sql and "FOR UPDATE" in sql
+        ),
+        None,
+    )
+    discount_index = next(
+        index for index, sql in enumerate(sqls) if '"ecommerce_basketdiscount"' in sql
+    )
+
+    assert lock_index is not None
+    assert lock_index < discount_index
+
+
+@pytest.mark.parametrize("has_existing_discount", [True, False])
+def test_apply_discount_to_basket_locks_the_basket_first(user, has_existing_discount):
+    """The basket is locked before its discount row is read or written."""
+    basket, _ = Basket.objects.get_or_create(user=user)
+    BasketItem.objects.create(
+        basket=basket,
+        product=ProductFactory.create(purchasable_object=CourseRunFactory.create()),
+        quantity=1,
+    )
+    if has_existing_discount:
+        BasketDiscount.objects.create(
+            redeemed_by=user,
+            redemption_date=now_in_utc(),
+            redeemed_discount=UnlimitedUseDiscountFactory.create(
+                amount=10, discount_type="percent-off"
+            ),
+            redeemed_basket=basket,
+        )
+    discount = UnlimitedUseDiscountFactory.create(
+        amount=50, discount_type="percent-off"
+    )
+
+    with CaptureQueriesContext(connection) as context:
+        apply_discount_to_basket(basket, discount)
+
+    assert basket.discounts.get().redeemed_discount == discount
+    _assert_basket_locked_before_discount_writes(context.captured_queries)
+
+
+def test_apply_user_discounts_locks_the_basket_first(user):
+    """The basket is locked before its discounts are cleared and replaced."""
+    basket, _ = Basket.objects.get_or_create(user=user)
+    BasketItem.objects.create(
+        basket=basket,
+        product=ProductFactory.create(purchasable_object=CourseRunFactory.create()),
+        quantity=1,
+    )
+    discount = UnlimitedUseDiscountFactory.create(
+        amount=50, discount_type="percent-off"
+    )
+    UserDiscount.objects.create(user=user, discount=discount)
+
+    with CaptureQueriesContext(connection) as context:
+        apply_user_discounts(basket)
+
+    assert basket.discounts.get().redeemed_discount == discount
+    _assert_basket_locked_before_discount_writes(context.captured_queries)
 
 
 def test_apply_discount_to_basket_prefers_a_full_credit_discount(user):
@@ -4666,6 +4757,293 @@ def test_generate_checkout_payload_cybersource_skips_supersede(mocker, user, pro
     mock_supersede.assert_not_called()
 
 
+def _checkout(mocker, user):
+    """Check out the user's basket with a mocked gateway; return the payload."""
+
+    mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value={"payload": mocker.MagicMock()},
+    )
+    return generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_CYBERSOURCE
+    )
+
+
+def test_generate_checkout_payload_same_location(mocker, settings, user, taxed_locale):
+    """Checkout goes ahead when the user is where the basket was taxed."""
+
+    settings.LOCATION_FORCE_COUNTRY = "IN"
+    basket = BasketFactory.create(user=user)
+    locate_basket(authed_request(user), basket)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    # The IP isn't part of the location: a new one in the same country is fine.
+    basket.location_data = [
+        {**location, "ip": "5.6.7.8"} for location in basket.location_data
+    ]
+    basket.save()
+    recalculate_basket_tax(basket)
+
+    payload = _checkout(mocker, user)
+
+    assert "location_changed" not in payload
+    order = PendingOrder.objects.get(purchaser=user)
+    assert order.location_country_code == "IN"
+    assert order.lines.get().tax_amount == Decimal("18.00")
+
+
+@pytest.mark.parametrize("lookup_fails", [False, True])
+def test_generate_checkout_payload_location_changed(
+    mocker, settings, user, taxed_locale, lookup_fails
+):
+    """
+    A user who has moved since the basket was taxed, or can't be located any
+    more, goes back to the cart with the basket re-taxed, and no order is made.
+    """
+
+    basket = _located_basket(user, country_code="IN")
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+    assert item.tax_amount == Decimal("18.00")
+    if lookup_fails:
+        mocker.patch(
+            "location.api.determine_user_location", side_effect=RuntimeError("boom")
+        )
+    else:
+        settings.LOCATION_FORCE_COUNTRY = "US"
+
+    payload = _checkout(mocker, user)
+
+    assert payload == {
+        "location_changed": True,
+        "error": USER_MSG_TYPE_LOCATION_CHANGED,
+    }
+    assert not PendingOrder.objects.filter(purchaser=user).exists()
+    basket.refresh_from_db()
+    assert basket.location_country_code == ("" if lookup_fails else "US")
+    assert item.tax_amount == Decimal("0.00")
+
+
+def test_generate_checkout_payload_moved_between_untaxed_countries(
+    mocker, settings, user, taxed_locale
+):
+    """A move that leaves the user untaxed doesn't send them back to the cart."""
+
+    settings.LOCATION_FORCE_COUNTRY = "GB"
+    basket = _located_basket(user, country_code="US")
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    recalculate_basket_tax(basket)
+
+    payload = _checkout(mocker, user)
+
+    assert "location_changed" not in payload
+    order = PendingOrder.objects.get(purchaser=user)
+    assert order.location_country_code == "GB"
+    assert order.lines.get().tax_amount == Decimal("0.00")
+
+
+def test_generate_checkout_payload_moved_to_a_different_zero_tax(
+    mocker, settings, user
+):
+    """
+    A move to a country with a different tax goes back to the cart, even when
+    both come to nothing, so the user sees which tax they're charged.
+    """
+
+    for country in ("DE", "FR"):
+        LocationFlagFactory.create(
+            flag_type=LOCATION_FLAG_TYPE_TAX,
+            determination_rule=LOCATION_FLAG_RULE_MATCH_ANY,
+            country_code=country,
+        )
+        TaxRateFactory.create(
+            country_code=country, tax_rate=Decimal(0), tax_rate_name=f"VAT {country}"
+        )
+    settings.LOCATION_FORCE_COUNTRY = "FR"
+    basket = _located_basket(user, country_code="DE")
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    item = BasketItemFactory.create(basket=basket, product=product)
+    recalculate_basket_tax(basket)
+    assert item.taxes.get().tax_rate_name == "VAT DE"
+
+    payload = _checkout(mocker, user)
+
+    assert payload == {
+        "location_changed": True,
+        "error": USER_MSG_TYPE_LOCATION_CHANGED,
+    }
+    assert not PendingOrder.objects.filter(purchaser=user).exists()
+    assert item.taxes.get().tax_rate_name == "VAT FR"
+
+    # They've now seen the FR tax, so checkout goes ahead.
+    payload = _checkout(mocker, user)
+
+    assert "location_changed" not in payload
+    assert (
+        PendingOrder.objects.get(purchaser=user).lines.get().taxes.get().tax_rate_name
+        == "VAT FR"
+    )
+
+
+def test_generate_checkout_payload_basket_never_taxed(mocker, user, taxed_locale):
+    """
+    A basket that was never taxed (one from before tax decisions, say) is taxed
+    at checkout and goes back to the cart, so the user sees the tax first.
+    """
+
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    basket = BasketFactory.create(user=user)
+    item = BasketItem.objects.create(basket=basket, product=product)
+    assert basket.tax_determined_on is None
+
+    payload = _checkout(mocker, user)
+
+    assert payload == {
+        "location_changed": True,
+        "error": USER_MSG_TYPE_LOCATION_CHANGED,
+    }
+    assert item.taxes.get().tax_amount == Decimal("18.00")
+    assert not PendingOrder.objects.filter(purchaser=user).exists()
+
+
+def test_add_product_to_basket_uses_the_saved_location(mocker, settings, user):
+    """
+    An add on a basket instance loaded before another request moved the basket
+    sees the saved location, so the move isn't overwritten without a re-tax.
+    """
+
+    settings.LOCATION_FORCE_COUNTRY = "US"
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    stale = _located_basket(user, "US")
+    moved = Basket.objects.get(pk=stale.pk)
+    moved.set_location(
+        [UserCalculatedLocation("IN", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
+    )
+    moved.save()
+    spy = mocker.spy(api_module, "locate_basket")
+
+    add_product_to_basket(authed_request(user), stale, product)
+
+    # locate_basket saw the saved IN location, found US, and reported a move.
+    assert spy.spy_return is True
+
+
+def test_tax_determination_cites_the_flag_version_it_evaluated(user):
+    """The flag's version comes from the same read as the flag."""
+
+    with reversion.create_revision():
+        flag = LocationFlagFactory.create(
+            flag_type=LOCATION_FLAG_TYPE_TAX,
+            determination_rule=LOCATION_FLAG_RULE_MATCH_ANY,
+            country_code="IN",
+        )
+    TaxRateFactory.create(country_code="IN", tax_rate=Decimal(18), tax_rate_name="VAT")
+    expected = Version.objects.get_for_object(flag).first()
+    basket = _located_basket(user, "IN")
+
+    determination = get_tax_determination_for_locations(basket.user_locations)
+
+    assert determination.location_flag == flag
+    assert determination.location_flag_version == expected
+
+
+def test_generate_checkout_payload_location_changed_preflight_error(
+    mocker, settings, user, taxed_locale
+):
+    """
+    When a pre-flight check fails too, the basket is still re-taxed for the
+    new location, so the cart the user goes back to shows the right tax.
+    """
+
+    basket = _located_basket(user, country_code="IN")
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+    settings.LOCATION_FORCE_COUNTRY = "US"
+    preflight_error = {"error": "preflight"}
+    mocker.patch("ecommerce.api._run_checkout_preflight", return_value=preflight_error)
+
+    payload = _checkout(mocker, user)
+
+    assert payload == preflight_error
+    assert item.tax_amount == Decimal("0.00")
+
+
+def test_generate_checkout_payload_location_changed_free(
+    mocker, settings, user, taxed_locale
+):
+    """A basket that costs nothing checks out even if the location changed."""
+
+    settings.LOCATION_FORCE_COUNTRY = "US"
+    basket = _located_basket(user, country_code="IN")
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("0.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+
+    payload = _checkout(mocker, user)
+
+    assert payload["no_checkout"] is True
+    assert payload["order"].location_country_code == "US"
+
+
+def test_generate_checkout_payload_location_changed_while_waiting(
+    mocker, settings, user, taxed_locale
+):
+    """
+    If another request re-locates the basket while checkout waits for the
+    basket lock, the user goes back to the cart.
+    """
+
+    settings.LOCATION_FORCE_COUNTRY = "IN"
+    basket = _located_basket(user, country_code="IN")
+    BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+    real_lock_basket = lock_basket
+
+    def relocate_then_lock(locked, **kwargs):
+        if kwargs.get("refresh_location"):
+            other = Basket.objects.get(pk=locked.pk)
+            other.set_location(
+                [UserCalculatedLocation("US", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
+            )
+            other.save()
+        return real_lock_basket(locked, **kwargs)
+
+    mocker.patch("ecommerce.api.lock_basket", side_effect=relocate_then_lock)
+
+    payload = _checkout(mocker, user)
+
+    assert payload["location_changed"] is True
+    assert not PendingOrder.objects.filter(purchaser=user).exists()
+
+
+def test_locate_basket_lookup_error(mocker, user, caplog):
+    """A failed lookup records no location instead of raising."""
+
+    mocker.patch(
+        "location.api.determine_user_location", side_effect=RuntimeError("boom")
+    )
+    basket = BasketFactory.create(user=user, located=False)
+
+    locate_basket(authed_request(user), basket)
+
+    basket.refresh_from_db()
+    assert basket.location_source == GEOLOCATION_TYPE_NONE
+    assert basket.location_determined_on is not None
+    assert f"Couldn't determine the location for basket {basket.id}" in caplog.text
+
+
 @pytest.fixture
 def basket_hooks(mocker):
     """Spy on the basket update hooks, recording the order they run in."""
@@ -4849,7 +5227,7 @@ def test_add_product_to_basket_locates_once_per_request(settings, user, mocker):
 
     settings.LOCATION_FORCE_COUNTRY = "IN"
     locate = mocker.spy(location_api, "determine_user_location")
-    basket = BasketFactory.create(user=user)
+    basket = BasketFactory.create(user=user, located=False)
     request = RequestFactory().get("/")
     request.user = user
 
@@ -4860,3 +5238,488 @@ def test_add_product_to_basket_locates_once_per_request(settings, user, mocker):
     assert basket.basket_items.count() == 3
     basket.refresh_from_db()
     assert basket.location_country_code == "IN"
+
+
+def _located_basket(user, country_code="IN"):
+    """Return a basket for the user, located in the given country."""
+
+    basket = BasketFactory.create(user=user)
+    basket.set_location(
+        [UserCalculatedLocation(country_code, GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
+    )
+    basket.save()
+    return basket
+
+
+def test_recalculate_basket_tax(user, taxed_locale):
+    """Each item is taxed on its price, at the located country's rate version."""
+
+    basket = _located_basket(user)
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+
+    recalculate_basket_tax(basket)
+
+    tax = item.taxes.get()
+    assert tax.tax_amount == Decimal("18.00")
+    assert tax.rate == Decimal(18)
+    assert tax.tax_rate_name == "VAT"
+    assert tax.taxable_amount == Decimal("100.00")
+    assert tax.tax_rate_version == taxed_locale.current_version
+    assert tax.calculated_on is not None
+
+
+def test_recalculate_basket_tax_untaxed(user, taxed_locale):
+    """A basket outside a taxed country has its old tax records removed."""
+
+    basket = _located_basket(user)
+    item = BasketItemFactory.create(basket=basket)
+    recalculate_basket_tax(basket)
+    assert item.taxes.count() == 1
+
+    basket.set_location(
+        [UserCalculatedLocation("US", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
+    )
+    basket.save()
+    recalculate_basket_tax(basket, redetermine=True)
+
+    assert item.taxes.count() == 0
+
+
+def test_apply_discount_recalculates_tax(user, taxed_locale):
+    """Applying a discount taxes the item on its discounted price."""
+
+    basket = _located_basket(user)
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+    discount = UnlimitedUseDiscountFactory.create(
+        discount_type=DISCOUNT_TYPE_DOLLARS_OFF, amount=Decimal(50)
+    )
+
+    apply_discount_to_basket(basket, discount)
+
+    tax = item.taxes.get()
+    assert tax.taxable_amount == Decimal("50.00")
+    assert tax.tax_amount == Decimal("9.00")
+
+
+def test_add_product_to_basket_taxes_item(user, taxed_locale):
+    """With the real hooks, adding an item locates the user and taxes the item."""
+
+    basket = BasketFactory.create(user=user)
+
+    item, _ = add_product_to_basket(
+        authed_request(user),
+        basket,
+        ProductFactory.create(price=Decimal("10.00")),
+    )
+
+    assert item.tax_amount == Decimal("1.80")
+
+
+def test_add_product_to_basket_taxes_a_moved_user_afresh(user, taxed_locale):
+    """
+    With the real hooks, a user found somewhere else has their basket taxed
+    again, not at the decision made where they were before.
+    """
+
+    basket = _located_basket(user, "US")
+    BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("50.00"))
+    )
+    recalculate_basket_tax(basket)
+    assert basket.tax_determined_on is not None
+
+    # taxed_locale puts the user in India, so this add finds them there.
+    item, _ = add_product_to_basket(
+        authed_request(user),
+        basket,
+        ProductFactory.create(price=Decimal("50.00")),
+    )
+
+    assert item.tax_amount == Decimal("9.00")
+    assert basket.basket_items.count() == 2
+    assert all(
+        basket_item.tax_amount == Decimal("9.00")
+        for basket_item in basket.basket_items.all()
+    )
+
+
+def test_generate_checkout_payload_records_the_location_flag_version(
+    mocker, settings, user
+):
+    """The order's tax records cite the version of the rule that taxed the user."""
+
+    settings.LOCATION_FORCE_COUNTRY = "IN"
+    with reversion.create_revision():
+        flag = LocationFlagFactory.create(
+            flag_type=LOCATION_FLAG_TYPE_TAX,
+            determination_rule=LOCATION_FLAG_RULE_MATCH_ANY,
+            country_code="IN",
+        )
+        product = ProductFactory.create(price=Decimal("100.00"))
+    TaxRateFactory.create(country_code="IN", tax_rate=Decimal(18), tax_rate_name="VAT")
+    flag_version = Version.objects.get_for_object(flag).first()
+    basket = BasketFactory.create(user=user)
+    locate_basket(authed_request(user), basket)
+    BasketItemFactory.create(basket=basket, product=product)
+    recalculate_basket_tax(basket)
+
+    _checkout(mocker, user)
+
+    order = PendingOrder.objects.get(purchaser=user)
+    assert order.lines.get().taxes.get().location_flag_version == flag_version
+
+
+@pytest.mark.parametrize("taxed", [True, False])
+def test_generate_checkout_payload_tax(mocker, settings, user, taxed_locale, taxed):
+    """Checkout sends each line's tax to the gateway, and the order total includes it."""
+
+    if not taxed:
+        settings.LOCATION_FORCE_COUNTRY = "US"
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    basket = BasketFactory.create(user=user)
+    BasketItem.objects.create(basket=basket, product=product)
+    recalculate_basket_tax(basket)
+    mock_start_payment = mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value={"payload": mocker.MagicMock()},
+    )
+
+    generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_CYBERSOURCE
+    )
+
+    expected_tax = Decimal("18.00") if taxed else Decimal("0.00")
+    gateway_order = mock_start_payment.call_args.args[1]
+    assert [item.taxable for item in gateway_order.items] == [expected_tax]
+    assert [item.unitprice for item in gateway_order.items] == [Decimal("100.00")]
+
+    order = PendingOrder.objects.get(purchaser=user)
+    assert order.total_price_paid == Decimal("100.00") + expected_tax
+    assert order.lines.get().tax_amount == expected_tax
+    # Checkout re-locates the user, and the order records it.
+    assert order.location_country_code == ("IN" if taxed else "US")
+
+
+def test_generate_checkout_payload_tax_on_discounted_price(mocker, user, taxed_locale):
+    """Checkout taxes the discounted price, not the product's full price."""
+
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    basket = BasketFactory.create(user=user)
+    BasketItem.objects.create(basket=basket, product=product)
+    discount = UnlimitedUseDiscountFactory.create(
+        discount_type=DISCOUNT_TYPE_DOLLARS_OFF, amount=Decimal(50)
+    )
+    BasketDiscount.objects.create(
+        redeemed_basket=basket,
+        redeemed_discount=discount,
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+    )
+    mock_start_payment = mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value={"payload": mocker.MagicMock()},
+    )
+
+    generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_CYBERSOURCE
+    )
+
+    gateway_order = mock_start_payment.call_args.args[1]
+    assert [item.taxable for item in gateway_order.items] == [Decimal("9.00")]
+    order = PendingOrder.objects.get(purchaser=user)
+    assert order.lines.get().tax_amount == Decimal("9.00")
+    assert order.total_price_paid == Decimal("59.00")
+
+
+def _save_new_rate(tax_rate, percent):
+    """Change a saved TaxRate, as staff would, so it gets a new version."""
+
+    tax_rate.tax_rate = Decimal(percent)
+    tax_rate.save()
+
+
+def test_basket_tax_keeps_rate_version_when_rate_changes(user, taxed_locale):
+    """A rate change after the cart was taxed doesn't change the cart's tax."""
+
+    basket = _located_basket(user)
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+    first_version = item.taxes.get().tax_rate_version
+
+    _save_new_rate(taxed_locale, 20)
+    recalculate_basket_tax(basket)
+
+    tax = item.taxes.get()
+    assert tax.tax_amount == Decimal("18.00")
+    assert tax.tax_rate_version == first_version
+    assert basket.tax_rate_version == first_version
+
+
+def test_basket_tax_redetermined_when_location_changes(user, taxed_locale):
+    """A basket found somewhere else is taxed at the current rate version."""
+
+    basket = _located_basket(user)
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+    _save_new_rate(taxed_locale, 20)
+
+    recalculate_basket_tax(basket, redetermine=True)
+
+    assert item.taxes.get().tax_amount == Decimal("20.00")
+
+
+def test_basket_tax_stays_untaxed_when_a_rate_is_added_later(user):
+    """A basket decided as untaxed isn't taxed by a rate added afterwards."""
+
+    basket = _located_basket(user, "IN")
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+    assert not item.taxes.exists()
+    assert basket.tax_determined_on is not None
+
+    LocationFlagFactory.create(
+        flag_type=LOCATION_FLAG_TYPE_TAX,
+        determination_rule=LOCATION_FLAG_RULE_MATCH_ANY,
+        country_code="IN",
+    )
+    TaxRateFactory.create(country_code="IN", tax_rate=Decimal(18), tax_rate_name="VAT")
+    recalculate_basket_tax(basket)
+
+    assert not item.taxes.exists()
+
+
+def test_basket_tax_decision_outlasts_its_items(user, taxed_locale):
+    """Emptying the basket doesn't lose the version the tax was decided at."""
+
+    basket = _located_basket(user)
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+    first_version = item.taxes.get().tax_rate_version
+    item.delete()
+    _save_new_rate(taxed_locale, 20)
+
+    new_item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+
+    assert new_item.taxes.get().tax_rate_version == first_version
+    assert new_item.taxes.get().tax_amount == Decimal("18.00")
+
+
+def test_generate_checkout_payload_charges_the_rate_the_cart_showed(
+    mocker, user, taxed_locale
+):
+    """A rate change between the cart and checkout isn't charged to the user."""
+
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    basket = BasketFactory.create(user=user)
+    BasketItem.objects.create(basket=basket, product=product)
+    recalculate_basket_tax(basket)
+    _save_new_rate(taxed_locale, 20)
+
+    payload = _checkout(mocker, user)
+
+    assert "location_changed" not in payload
+    order = PendingOrder.objects.get(purchaser=user)
+    assert order.lines.get().tax_amount == Decimal("18.00")
+    assert order.total_price_paid == Decimal("118.00")
+
+
+def test_tax_records_keep_the_location_flag_version(user):
+    """Basket and order tax records show the rule that decided the user is taxed."""
+
+    with reversion.create_revision():
+        flag = LocationFlagFactory.create(
+            flag_type=LOCATION_FLAG_TYPE_TAX,
+            determination_rule=LOCATION_FLAG_RULE_MATCH_ANY,
+            country_code="IN",
+        )
+    TaxRateFactory.create(country_code="IN", tax_rate=Decimal(18), tax_rate_name="VAT")
+    flag_version = Version.objects.get_for_object(flag).first()
+    basket = _located_basket(user, "IN")
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+
+    recalculate_basket_tax(basket)
+
+    assert item.taxes.get().location_flag_version == flag_version
+    assert basket.tax_location_flag_version == flag_version
+
+
+def test_recalculate_basket_tax_rejects_unversioned_rate(user, taxed_locale):
+    """A rate changed without a revision raises, as calculate_tax does."""
+
+    basket = _located_basket(user)
+    BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    TaxRate.objects.filter(pk=taxed_locale.pk).update(tax_rate=Decimal("20"))
+
+    with pytest.raises(TaxRateVersionError):
+        recalculate_basket_tax(basket)
+
+
+def test_basket_discount_changes_recalculate_tax(
+    user, taxed_locale, django_capture_on_commit_callbacks
+):
+    """Adding a BasketDiscount re-taxes the basket; removing one does once it commits."""
+
+    basket = _located_basket(user)
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    recalculate_basket_tax(basket)
+    assert item.taxes.get().tax_amount == Decimal("18.00")
+
+    discount = UnlimitedUseDiscountFactory.create(
+        discount_type=DISCOUNT_TYPE_DOLLARS_OFF, amount=Decimal(50)
+    )
+    basket_discount = BasketDiscount.objects.create(
+        redeemed_basket=basket,
+        redeemed_discount=discount,
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+    )
+    assert item.taxes.get().tax_amount == Decimal("9.00")
+
+    with django_capture_on_commit_callbacks(execute=True):
+        basket_discount.delete()
+    assert item.taxes.get().tax_amount == Decimal("18.00")
+
+
+@pytest.mark.parametrize("delete_via", ["basket", "basket_queryset", "user"])
+def test_deleting_basket_with_discount(mocker, user, taxed_locale, delete_via):
+    """A cascade delete of a basket's discounts doesn't re-tax the basket."""
+
+    basket = _located_basket(user)
+    item = BasketItemFactory.create(basket=basket)
+    BasketDiscount.objects.create(
+        redeemed_basket=basket,
+        redeemed_discount=UnlimitedUseDiscountFactory.create(),
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+    )
+    mock_recalc = mocker.patch("ecommerce.api.recalculate_basket_tax")
+
+    if delete_via == "basket":
+        basket.delete()
+    elif delete_via == "basket_queryset":
+        Basket.objects.filter(pk=basket.pk).delete()
+    else:
+        user.delete()
+
+    mock_recalc.assert_not_called()
+    assert not Basket.objects.filter(pk=basket.pk).exists()
+    assert not BasketItemTax.objects.filter(basket_item_id=item.id).exists()
+
+
+def test_recalculate_basket_tax_uses_saved_location(user, taxed_locale):
+    """Tax uses the location saved on the basket, not a stale copy of it."""
+
+    stale = _located_basket(user, country_code="US")
+    item = BasketItemFactory.create(
+        basket=stale, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    # Another request re-locates the basket after this one loaded it.
+    _located = Basket.objects.get(pk=stale.pk)
+    _located.set_location(
+        [UserCalculatedLocation("IN", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
+    )
+    _located.save()
+
+    recalculate_basket_tax(stale)
+
+    assert item.taxes.get().tax_amount == Decimal("18.00")
+
+
+def test_deleting_discount_retaxes_baskets(
+    user, taxed_locale, django_capture_on_commit_callbacks
+):
+    """
+    Deleting a Discount re-taxes the baskets its redemptions were on, once the
+    delete commits (so the basket lock isn't taken while the delete holds the
+    BasketDiscount rows).
+    """
+
+    basket = _located_basket(user)
+    item = BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    discount = UnlimitedUseDiscountFactory.create(
+        discount_type=DISCOUNT_TYPE_DOLLARS_OFF, amount=Decimal(50)
+    )
+    BasketDiscount.objects.create(
+        redeemed_basket=basket,
+        redeemed_discount=discount,
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+    )
+    assert item.taxes.get().tax_amount == Decimal("9.00")
+
+    with django_capture_on_commit_callbacks(execute=False) as callbacks:
+        discount.delete()
+
+    # Nothing is re-taxed inside the delete's transaction...
+    assert item.taxes.get().tax_amount == Decimal("9.00")
+    assert len(callbacks) == 1
+
+    # ...but the callback re-taxes the basket after the commit.
+    callbacks[0]()
+    assert Basket.objects.filter(pk=basket.pk).exists()
+    assert item.taxes.get().tax_amount == Decimal("18.00")
+
+
+def test_deleting_basket_discounts_retaxes(
+    mocker, user, django_capture_on_commit_callbacks
+):
+    """
+    Deleting a BasketDiscount, singly or in bulk, re-taxes the basket once the
+    delete commits (the same deferral as deleting the Discount).
+    """
+
+    basket = BasketFactory.create(user=user)
+
+    def _add_discount():
+        return BasketDiscount.objects.create(
+            redeemed_basket=basket,
+            redeemed_discount=UnlimitedUseDiscountFactory.create(),
+            redeemed_by=user,
+            redemption_date=now_in_utc(),
+        )
+
+    _add_discount()
+    mock_recalc = mocker.patch("ecommerce.api.recalculate_basket_tax")
+
+    with django_capture_on_commit_callbacks(execute=False) as callbacks:
+        basket.discounts.get().delete()
+    assert mock_recalc.call_count == 0
+    assert len(callbacks) == 1
+    callbacks[0]()
+    assert mock_recalc.call_count == 1
+
+    _add_discount()
+    mock_recalc.reset_mock()
+    with django_capture_on_commit_callbacks(execute=False) as callbacks:
+        BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+    assert mock_recalc.call_count == 0
+    assert len(callbacks) == 1
+    callbacks[0]()
+    assert mock_recalc.call_count == 1

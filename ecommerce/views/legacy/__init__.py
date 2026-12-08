@@ -108,6 +108,7 @@ from main.constants import (
     USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
     USER_MSG_TYPE_ENROLL_DUPLICATED,
     USER_MSG_TYPE_ENROLL_FAILED,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_CANCELLED,
     USER_MSG_TYPE_PAYMENT_DECLINED,
     USER_MSG_TYPE_PAYMENT_ERROR,
@@ -623,29 +624,36 @@ class CheckoutApiViewSet(ViewSet):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # If you try to redeem a second code, clear out the discounts that
-        # have been redeemed.
-        BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+        # Swap the discount under the basket lock: the delete and the save
+        # would otherwise lock the discount rows before the basket (see
+        # api.apply_discount_to_basket), and the swap is one change.
+        with transaction.atomic():
+            api.lock_basket(basket)
+            # If you try to redeem a second code, clear out the discounts that
+            # have been redeemed.
+            BasketDiscount.objects.filter(redeemed_basket=basket).delete()
 
-        product = BasketItem.objects.get(basket=basket).product
-        flexible_price_discount = determine_courseware_flexible_price_discount(
-            product, request.user
-        )
-        if flexible_price_discount:
-            flexible_price = DiscountType.get_discounted_price(
-                [flexible_price_discount], product
+            product = BasketItem.objects.get(basket=basket).product
+            flexible_price_discount = determine_courseware_flexible_price_discount(
+                product, request.user
             )
-            discounted_price = DiscountType.get_discounted_price([discount], product)
-            if flexible_price < discounted_price:
-                discount = flexible_price_discount
+            if flexible_price_discount:
+                flexible_price = DiscountType.get_discounted_price(
+                    [flexible_price_discount], product
+                )
+                discounted_price = DiscountType.get_discounted_price(
+                    [discount], product
+                )
+                if flexible_price < discounted_price:
+                    discount = flexible_price_discount
 
-        basket_discount = BasketDiscount(
-            redemption_date=now_in_utc(),
-            redeemed_by=request.user,
-            redeemed_discount=discount,
-            redeemed_basket=basket,
-        )
-        basket_discount.save()
+            basket_discount = BasketDiscount(
+                redemption_date=now_in_utc(),
+                redeemed_by=request.user,
+                redeemed_discount=discount,
+                redeemed_basket=basket,
+            )
+            basket_discount.save()
 
         return Response(
             {
@@ -1301,6 +1309,13 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_DISCOUNT_INVALID},
             )
+        if "location_changed" in checkout_payload:
+            # The basket was re-taxed for where the user is now; show them the
+            # new total before they pay it.
+            return redirect_with_user_message(
+                reverse("cart"),
+                {"type": USER_MSG_TYPE_LOCATION_CHANGED},
+            )
         if "basket_empty" in checkout_payload:
             return redirect_with_user_message(
                 reverse("cart"),
@@ -1373,6 +1388,8 @@ class OrderHistoryViewSet(ReadOnlyModelViewSet):
         return (
             Order.objects.filter(purchaser=self.request.user)
             .filter(state__in=[OrderStatus.FULFILLED, OrderStatus.REFUNDED])
+            # Read by LineSerializer's tax fields.
+            .prefetch_related("lines__taxes")
             .order_by("-created_on")
             .all()
         )

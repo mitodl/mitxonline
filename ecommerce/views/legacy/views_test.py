@@ -3,6 +3,7 @@ import operator as op
 import random
 import uuid
 from datetime import datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -59,6 +60,7 @@ from ecommerce.factories import (
     PaidAmountOffDiscountFactory,
     ProductFactory,
     UnlimitedUseDiscountFactory,
+    locate_test_basket,
 )
 from ecommerce.models import (
     Basket,
@@ -88,6 +90,7 @@ from main.constants import (
     USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
     USER_MSG_TYPE_ENROLL_DUPLICATED,
     USER_MSG_TYPE_ENROLL_FAILED,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_CANCELLED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
@@ -246,6 +249,7 @@ def create_basket(user, products):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(
         product=products[random.randrange(0, len(products))],  # noqa: S311
@@ -263,6 +267,7 @@ def create_basket_with_product(user, product):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(product=product, basket=basket, quantity=1)
     basket_item.save()
@@ -1805,6 +1810,29 @@ def test_checkout_interstitial_compliance_declined(
     assert not PendingOrder.objects.filter(purchaser=user).exists()
 
 
+@pytest.mark.skip_nplusone_check
+def test_checkout_interstitial_location_changed(
+    settings, user, user_client, products, taxed_locale
+):
+    """
+    A learner whose location changed since the cart was taxed, so that they're
+    taxed differently, goes back to the cart to see it, and no order is made.
+    """
+    basket = create_basket_with_product(user, products[0])
+    api.recalculate_basket_tax(basket)
+    assert basket.tax_rate_version_id is not None
+    settings.LOCATION_FORCE_COUNTRY = "US"
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    assert resp.status_code == 302
+    assert resp.url == reverse("cart")
+    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
+        {"type": USER_MSG_TYPE_LOCATION_CHANGED}
+    )
+    assert not PendingOrder.objects.filter(purchaser=user).exists()
+
+
 @pytest.mark.parametrize(
     ("missing_fields", "expected_url", "expected_message"),
     [
@@ -2430,6 +2458,29 @@ def test_checkout_result_cancel_redirects_to_cart(  # noqa: PLR0913
     assert (
         f"CheckoutResultCancelView: order={order.reference_number} user={user.id}"
     ) in caplog.text
+
+
+def test_redeem_discount_retaxes_cart(user, user_drf_client, taxed_locale):
+    """Redeeming a coupon on the cart page re-taxes the cart on the discounted price."""
+
+    product = ProductFactory.create(price=Decimal("100.00"))
+    resp = user_drf_client.post(
+        reverse("checkout_api-add_to_cart"), data={"product_id": product.id}
+    )
+    assert resp.status_code == status.HTTP_200_OK
+    discount = UnlimitedUseDiscountFactory.create(
+        discount_type=DISCOUNT_TYPE_PERCENT_OFF, amount=Decimal(50)
+    )
+
+    resp = user_drf_client.post(
+        reverse("checkout_api-redeem_discount"), {"discount": discount.discount_code}
+    )
+    assert resp.json()["message"] == "Discount applied"
+
+    cart = user_drf_client.get(reverse("checkout_api-cart")).json()
+    assert Decimal(cart["discounted_price"]) == Decimal("50.00")
+    assert Decimal(cart["tax_amount"]) == Decimal("9.00")
+    assert Decimal(cart["grand_total"]) == Decimal("59.00")
 
 
 def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):
