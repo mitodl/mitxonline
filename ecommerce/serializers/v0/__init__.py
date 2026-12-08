@@ -23,6 +23,7 @@ from courses.constants import (
 )
 from courses.models import Course, CourseRun, Program, ProgramRun
 from ecommerce import models
+from ecommerce.api import establish_basket_for_request
 from ecommerce.constants import (
     CYBERSOURCE_CARD_TYPES,
     DISCOUNT_SOURCE_TYPES,
@@ -33,7 +34,6 @@ from ecommerce.constants import (
 )
 from ecommerce.discount_sources import credited_courseware
 from ecommerce.models import (
-    Basket,
     BasketItem,
     Order,
     OrderRefundStatus,
@@ -325,15 +325,17 @@ class BasketItemSerializer(serializers.ModelSerializer):
         if not (request and hasattr(request, "user")):
             raise ValidationError({"user": "No user"})
 
-        basket, _ = Basket.objects.get_or_create(user=request.user)
+        basket = establish_basket_for_request(request)
 
-        return BasketItem.objects.create(
+        item, _ = BasketItem.objects.get_or_create(
             basket=basket,
             product=validated_data.get("product"),
         )
 
+        return item
+
     def update(self, instance, validated_data):
-        """Create the item, ensure the basket belongs to the user."""
+        """Update the item, ensure the basket belongs to the user."""
 
         request = self.context.get("request")
         if not (request and hasattr(request, "user")):
@@ -342,10 +344,7 @@ class BasketItemSerializer(serializers.ModelSerializer):
         if not instance.basket.user == request.user:
             raise PermissionDenied
 
-        instance.product = validated_data.get("product")
-        instance.save()
-
-        return instance
+        return super().update(instance, validated_data)
 
     class Meta:
         model = models.BasketItem
