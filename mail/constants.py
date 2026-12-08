@@ -7,8 +7,6 @@ EMAIL_SITE_NAME = "MIT Learn"
 
 EMAIL_PRODUCT_ORDER_RECEIPT = "product_order_receipt"
 
-EMAIL_TYPE_DESCRIPTIONS = {}
-
 MAILGUN_API_DOMAIN = "api.mailgun.net"
 
 MAILGUN_DELIVERED = "delivered"

@@ -49,7 +49,6 @@ urlpatterns = [
     path("", include("main.urls_healthcheck")),
     path("", include("authentication.urls")),
     path("", include("openedx.urls")),
-    path("", include("mail.urls")),
     path("", include("users.urls")),
     path("", include("courses.urls")),
     path("", include("ecommerce.urls")),
