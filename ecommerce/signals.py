@@ -6,7 +6,7 @@ from django.db.models.signals import post_delete, post_save
 from django.db.transaction import on_commit
 from django.dispatch import receiver
 
-from ecommerce.models import Basket, BasketDiscount, Discount, Product
+from ecommerce.models import Basket, BasketDiscount, Product
 from hubspot_sync.task_helpers import sync_hubspot_product
 
 
@@ -32,20 +32,22 @@ def recalculate_tax_for_discount_change(sender, instance, **kwargs):  # noqa: AR
     """
     # A delete that cascades from the basket or its user takes the basket's
     # items with it, so there's nothing to re-tax - and re-taxing would write
-    # tax rows for items about to be deleted. Other cascades (deleting the
-    # Discount itself, say) leave the basket in place, so it is re-taxed.
+    # tax rows for items about to be deleted. Other deletes (the Discount
+    # itself, or a BasketDiscount on its own) leave the basket in place, so it
+    # is re-taxed.
     origin = kwargs.get("origin")
     origin_model = origin.model if isinstance(origin, QuerySet) else type(origin)
     if origin is not None and issubclass(origin_model, (Basket, get_user_model())):
         return
 
-    # Deleting a Discount cascades to its BasketDiscounts, and Django deletes
-    # those rows before this receiver runs. Taking the basket lock now would
-    # reverse the order apply_discount_to_basket uses (basket, then the
-    # BasketDiscount row) and could deadlock, so wait for the delete to
-    # commit and release its row locks.
+    # Django has deleted the BasketDiscount row by the time this receiver runs,
+    # and the delete's transaction holds its lock. Taking the basket lock now
+    # would reverse the order apply_discount_to_basket uses (basket, then the
+    # BasketDiscount row) and could deadlock, so wait for the delete to commit
+    # and release its row locks. This holds for any delete, whether it came
+    # from deleting the Discount or the BasketDiscount (the admin does either).
     basket_id = instance.redeemed_basket_id
-    if origin is not None and issubclass(origin_model, Discount):
+    if kwargs.get("signal") is post_delete:
         on_commit(lambda: _recalculate_tax_for_basket_id(basket_id))
     else:
         _recalculate_tax_for_basket_id(basket_id)
