@@ -4879,11 +4879,10 @@ components:
       type: object
       properties:
         basket:
-          allOf:
-          - $ref: '#/components/schemas/NestedBasket'
-          readOnly: true
+          type: integer
         product:
-          type: string
+          allOf:
+          - $ref: '#/components/schemas/Product'
           readOnly: true
         id:
           type: integer
@@ -7451,36 +7450,6 @@ components:
       - discount_type
       - id
       - redemption_type
-      - updated_on
-    NestedBasket:
-      type: object
-      description: |-
-        A basket nested in a basket item.
-
-        Lists its fields, rather than nesting with depth, so fields added to Basket
-        (such as the user's location and IP) aren't exposed here by accident.
-      properties:
-        id:
-          type: integer
-          readOnly: true
-        created_on:
-          type: string
-          format: date-time
-          readOnly: true
-        updated_on:
-          type: string
-          format: date-time
-          readOnly: true
-        anonymous_id:
-          type: string
-          format: uuid
-          nullable: true
-        user:
-          type: integer
-          nullable: true
-      required:
-      - created_on
-      - id
       - updated_on
     NotificationChannelEnum:
       enum:

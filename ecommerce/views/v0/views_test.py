@@ -721,7 +721,8 @@ def test_add_discount_to_basket(
 
     resp = _post_discount_code(user_drf_client, new_discount.discount_code)
 
-    select_for_update_spy.assert_called_once()
+    # Re-taxing the basket takes the lock again (a no-op inside the transaction).
+    select_for_update_spy.assert_called()
     assert resp.status_code == 200
     assert resp.json()["discount_result"] == expected
     assert_drf_json_equal(

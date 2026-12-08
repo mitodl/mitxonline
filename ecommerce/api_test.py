@@ -201,9 +201,9 @@ from location.constants import (
 from location.dataclasses import UserCalculatedLocation
 from location.factories import LocationFlagFactory
 from main.constants import (
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
-    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PROFILE_INCOMPLETE,
 )
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
