@@ -1362,7 +1362,7 @@ class CheckoutPayloadSerializer(serializers.Serializer):
         read_only=True,
         required=False,
         default=False,
-        help_text="Set if the user's location changed at checkout, so they need to review the cart.",
+        help_text="Set if the tax changed at checkout (e.g. the user was found somewhere else), so they need to review the cart.",
     )
     missing_fields = serializers.ListField(
         child=serializers.CharField(),

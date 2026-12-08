@@ -350,7 +350,7 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
 
     # Look the user up again, so the pre-flight checks (blocked countries) use
     # where they are now.
-    shown_tax, checked_location = _relocate_basket_for_checkout(request, basket)
+    shown_tax = _relocate_basket_for_checkout(request, basket)
 
     preflight_error = _run_checkout_preflight(
         request,
@@ -376,9 +376,7 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     # request can't re-tax the basket while its tax is copied into the order.
     checkout_update = BasketUpdate(operation=BASKET_UPDATE_CHECKOUT)
     with transaction.atomic():
-        if tax_error := _checkout_tax_error_under_lock(
-            basket, checked_location, checked_tax
-        ):
+        if tax_error := _checkout_tax_error_under_lock(basket, checked_tax):
             return tax_error
         run_basket_pre_update_hooks(request, basket, checkout_update)
         run_basket_post_update_hooks(request, basket, checkout_update)
@@ -863,7 +861,7 @@ def basket_charges_user(basket: Basket) -> bool:
     return any(item.discounted_price > 0 for item in items)
 
 
-def _relocate_basket_for_checkout(request, basket: Basket) -> tuple[int | None, tuple]:
+def _relocate_basket_for_checkout(request, basket: Basket) -> int | None:
     """
     Look the user up again at checkout, and re-tax the basket if they moved.
 
@@ -871,8 +869,10 @@ def _relocate_basket_for_checkout(request, basket: Basket) -> tuple[int | None, 
     whichever checkout check sends the user back to it.
 
     Returns:
-    - tuple: the ID of the TaxRate version the cart was taxed at (None if it
-      wasn't taxed), and the location found now (see basket_location_key)
+    - int|None: the ID of the TaxRate version the basket was taxed at before
+      this (None if it wasn't taxed). This is what the database held, which
+      is the cart the user last loaded unless another tab changed the basket
+      since; the check against it can't tell the difference.
     """
 
     # Hold the basket lock while the location and tax are saved, so a
@@ -884,34 +884,34 @@ def _relocate_basket_for_checkout(request, basket: Basket) -> tuple[int | None, 
         shown_tax = basket.tax_rate_version_id
         shown_location = basket_location_key(basket)
         locate_basket(request, basket)
-        checked_location = basket_location_key(basket)
-        if checked_location != shown_location or basket.tax_determined_on is None:
+        if (
+            basket_location_key(basket) != shown_location
+            or basket.tax_determined_on is None
+        ):
             # They've moved, or the basket was never taxed (it predates tax
-            # decisions), so the rate and rule are looked up now. For a basket
-            # never taxed that is the first the user sees of its tax, so
-            # shown_tax (none) differs from the result and they go back to the
-            # cart.
+            # decisions), so the rate and rule are looked up now. A basket
+            # that was never taxed has shown_tax of none, so if it turns out
+            # to be taxed, the user goes back to the cart to see that tax.
             recalculate_basket_tax(basket, redetermine=True)
-    return shown_tax, checked_location
+    return shown_tax
 
 
 def _checkout_tax_error_under_lock(
-    basket: Basket, checked_location: tuple, checked_tax: int | None
+    basket: Basket, checked_tax: int | None
 ) -> dict | None:
     """
     Take the basket lock, and check the tax is still the one checkout checked.
 
-    Another request may have re-located the basket while this one waited for
-    the lock: use the location it saved, and tax the basket for it if that
-    hasn't happened yet.
+    Another request may have moved the basket while this one waited for the
+    lock. Every move saves the location and its new tax together under the
+    lock, so the basket read after taking it already has that tax, and the
+    comparison sends the user back to the cart if it changed.
 
     Returns:
     - dict|None: the error payload, or None if checkout can go on
     """
 
     lock_basket(basket, refresh_location=True)
-    if basket_location_key(basket) != checked_location:
-        recalculate_basket_tax(basket, redetermine=True)
     return _checkout_tax_error(basket, checked_tax)
 
 
@@ -1060,15 +1060,17 @@ def recalculate_basket_tax(basket: Basket, *, redetermine: bool = False):
     says that the decision was made, even if it was "not taxed". Later calls
     reuse that decision, so a rate or rule that staff change while the user is
     shopping or checking out doesn't change what the cart showed, and the
-    order can be explained later. The decision is made again only when the
-    user is found somewhere else.
+    order can be explained later. The decision is made the first time a basket
+    is taxed (when tax_determined_on is None), and again only when the user is
+    found somewhere else.
 
     Args:
     - basket (Basket): the basket to tax
 
     Kwargs:
-    - redetermine (bool): the basket's location changed, so decide again from
-      the current rates and rules
+    - redetermine (bool): decide again from the current rates and rules, even
+      though a decision was made before: the basket's location changed. (A
+      basket that was never taxed is decided either way.)
     """
 
     with transaction.atomic():

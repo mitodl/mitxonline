@@ -5577,8 +5577,10 @@ def test_recalculate_basket_tax_rejects_unversioned_rate(user, taxed_locale):
         recalculate_basket_tax(basket)
 
 
-def test_basket_discount_changes_recalculate_tax(user, taxed_locale):
-    """Adding or removing a BasketDiscount directly re-taxes the basket."""
+def test_basket_discount_changes_recalculate_tax(
+    user, taxed_locale, django_capture_on_commit_callbacks
+):
+    """Adding a BasketDiscount re-taxes the basket; removing one does once it commits."""
 
     basket = _located_basket(user)
     item = BasketItemFactory.create(
@@ -5598,7 +5600,8 @@ def test_basket_discount_changes_recalculate_tax(user, taxed_locale):
     )
     assert item.taxes.get().tax_amount == Decimal("9.00")
 
-    basket_discount.delete()
+    with django_capture_on_commit_callbacks(execute=True):
+        basket_discount.delete()
     assert item.taxes.get().tax_amount == Decimal("18.00")
 
 
@@ -5684,8 +5687,13 @@ def test_deleting_discount_retaxes_baskets(
     assert item.taxes.get().tax_amount == Decimal("18.00")
 
 
-def test_deleting_basket_discounts_retaxes(mocker, user):
-    """Deleting the discount itself, singly or in bulk, re-taxes the basket."""
+def test_deleting_basket_discounts_retaxes(
+    mocker, user, django_capture_on_commit_callbacks
+):
+    """
+    Deleting a BasketDiscount, singly or in bulk, re-taxes the basket once the
+    delete commits (the same deferral as deleting the Discount).
+    """
 
     basket = BasketFactory.create(user=user)
 
@@ -5700,10 +5708,18 @@ def test_deleting_basket_discounts_retaxes(mocker, user):
     _add_discount()
     mock_recalc = mocker.patch("ecommerce.api.recalculate_basket_tax")
 
-    basket.discounts.get().delete()
+    with django_capture_on_commit_callbacks(execute=False) as callbacks:
+        basket.discounts.get().delete()
+    assert mock_recalc.call_count == 0
+    assert len(callbacks) == 1
+    callbacks[0]()
     assert mock_recalc.call_count == 1
 
     _add_discount()
-    assert mock_recalc.call_count == 2
-    BasketDiscount.objects.filter(redeemed_basket=basket).delete()
-    assert mock_recalc.call_count == 3
+    mock_recalc.reset_mock()
+    with django_capture_on_commit_callbacks(execute=False) as callbacks:
+        BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+    assert mock_recalc.call_count == 0
+    assert len(callbacks) == 1
+    callbacks[0]()
+    assert mock_recalc.call_count == 1
