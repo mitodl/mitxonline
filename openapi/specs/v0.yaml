@@ -4446,6 +4446,28 @@ components:
           items:
             $ref: '#/components/schemas/BasketDiscountDetail'
           readOnly: true
+        location_country_code:
+          type: string
+          readOnly: true
+        location_source:
+          allOf:
+          - $ref: '#/components/schemas/LocationSourceEnum'
+          readOnly: true
+        tax_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+        grand_total:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+        taxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaxLine'
+          readOnly: true
         discount_result:
           allOf:
           - $ref: '#/components/schemas/DiscountResultEnum'
@@ -4455,7 +4477,12 @@ components:
       - discount_result
       - discounted_price
       - discounts
+      - grand_total
       - id
+      - location_country_code
+      - location_source
+      - tax_amount
+      - taxes
       - total_price
     AssignRevokeCodeRequestRequest:
       type: object
@@ -4851,18 +4878,25 @@ components:
       type: object
       properties:
         basket:
-          type: integer
-        product:
           allOf:
-          - $ref: '#/components/schemas/Product'
+          - $ref: '#/components/schemas/NestedBasket'
+          readOnly: true
+        product:
+          type: string
           readOnly: true
         id:
           type: integer
+          readOnly: true
+        taxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaxRecord'
           readOnly: true
       required:
       - basket
       - id
       - product
+      - taxes
     BasketWithProduct:
       type: object
       description: Serializer for Basket model with product details
@@ -7416,6 +7450,36 @@ components:
       - discount_type
       - id
       - redemption_type
+      - updated_on
+    NestedBasket:
+      type: object
+      description: |-
+        A basket nested in a basket item.
+
+        Lists its fields, rather than nesting with depth, so fields added to Basket
+        (such as the user's location and IP) aren't exposed here by accident.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        created_on:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_on:
+          type: string
+          format: date-time
+          readOnly: true
+        anonymous_id:
+          type: string
+          format: uuid
+          nullable: true
+        user:
+          type: integer
+          nullable: true
+      required:
+      - created_on
+      - id
       - updated_on
     NotificationChannelEnum:
       enum:

@@ -133,9 +133,9 @@ from main import features
 from main.constants import (
     USER_MSG_TYPE_B2B_ERROR_MISSING_ENROLLMENT_CODE,
     USER_MSG_TYPE_B2B_INVALID_BASKET,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
-    USER_MSG_TYPE_LOCATION_CHANGED,
 )
 from main.plugin_manager import get_plugin_manager
 from main.utils import parse_supplied_date
@@ -299,7 +299,7 @@ def _run_checkout_preflight(
     return pm.hook.checkout_finalize_basket(request=request, basket=basket)
 
 
-def generate_checkout_payload(  # noqa: C901, PLR0913
+def generate_checkout_payload(  # noqa: C901, PLR0911, PLR0913
     request,
     *,
     basket=None,
@@ -347,6 +347,9 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
             gateway_type = MITOL_PAYMENT_GATEWAY_STRIPE
         else:
             gateway_type = settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
+
+    # Anything fulfilled from here on got past the preflight duplicate checks.
+    checkout_started_on = now_in_utc()
 
     # Look the user up again, so the pre-flight checks (blocked countries) use
     # where they are now.
