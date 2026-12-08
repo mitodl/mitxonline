@@ -5,6 +5,7 @@ MITxOnline ecommerce serializers
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from drf_spectacular.extensions import OpenApiSerializerFieldExtension
 from drf_spectacular.utils import (
     PolymorphicProxySerializer,
@@ -327,10 +328,16 @@ class BasketItemSerializer(serializers.ModelSerializer):
 
         basket = establish_basket_for_request(request)
 
-        item, _ = BasketItem.objects.get_or_create(
-            basket=basket,
-            product=validated_data.get("product"),
-        )
+        # Lock the basket row so concurrent identical POSTs can't both insert.
+        with transaction.atomic():
+            models.Basket.objects.select_for_update().get(pk=basket.pk)
+            item = BasketItem.objects.filter(
+                basket=basket, product=validated_data.get("product")
+            ).first()
+            if item is None:
+                item = BasketItem.objects.create(
+                    basket=basket, product=validated_data.get("product")
+                )
 
         return item
 
@@ -343,6 +350,15 @@ class BasketItemSerializer(serializers.ModelSerializer):
 
         if not instance.basket.user == request.user:
             raise PermissionDenied
+
+        product = validated_data.get("product")
+        if (
+            product is not None
+            and BasketItem.objects.filter(basket=instance.basket, product=product)
+            .exclude(pk=instance.pk)
+            .exists()
+        ):
+            raise ValidationError({"product": "Product is already in the basket."})
 
         return super().update(instance, validated_data)
 
@@ -667,13 +683,13 @@ class OrderSerializer(serializers.ModelSerializer):
     )
     def get_refunds(self, instance):
         refunds = []
-        for transaction in (
+        for refund_txn in (
             models.Transaction.objects.filter(order=instance)
             .filter(transaction_type=TRANSACTION_TYPE_REFUND)
             .all()
         ):
             refunds.append(  # noqa: PERF401
-                {"amount": transaction.amount, "date": transaction.created_on}
+                {"amount": refund_txn.amount, "date": refund_txn.created_on}
             )
 
         return refunds

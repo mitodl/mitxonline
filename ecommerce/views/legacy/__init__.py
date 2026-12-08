@@ -57,7 +57,10 @@ from courses.models import (
 )
 from courses.utils import is_uai_course_run, is_uai_program, is_xpro_course_run
 from ecommerce import api
-from ecommerce.constants import PAYMENT_TYPE_FINANCIAL_ASSISTANCE
+from ecommerce.constants import (
+    BIGINT_MAX_DIGITS,
+    PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
+)
 from ecommerce.discounts import DiscountType
 from ecommerce.exceptions import (
     VerifiedProgramCourseNotInProgramError,
@@ -292,7 +295,11 @@ class BasketItemViewSet(
         """Return just basket items owned by the user."""
 
         basket_id = self.kwargs.get("parent_lookup_basket", "")
-        if not (basket_id.isascii() and basket_id.isdigit()):
+        if not (
+            basket_id.isascii()
+            and basket_id.isdigit()
+            and len(basket_id) <= BIGINT_MAX_DIGITS
+        ):
             raise Http404
 
         return BasketItem.objects.filter(

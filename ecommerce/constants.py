@@ -35,6 +35,9 @@ ALL_DISCOUNT_TYPES = [
 ]
 DISCOUNT_TYPES = list(zip(ALL_DISCOUNT_TYPES, ALL_DISCOUNT_TYPES))
 
+# A Postgres bigint tops out at 9223372036854775807, which is 19 digits.
+BIGINT_MAX_DIGITS = 19
+
 
 class DiscountApplication(StrEnum):
     """What apply_discount_to_basket did with the discount it was given."""

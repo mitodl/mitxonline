@@ -60,7 +60,7 @@ from ecommerce.api import (
     get_auto_apply_discounts_for_basket,
     quote_user_price,
 )
-from ecommerce.constants import DiscountApplication
+from ecommerce.constants import BIGINT_MAX_DIGITS, DiscountApplication
 from ecommerce.discount_sources import funds_fulfilled_redemption_exists
 from ecommerce.exceptions import ProductBlockedError
 from ecommerce.models import (
@@ -140,7 +140,11 @@ class BasketItemViewSet(ModelViewSet):
             return BasketItem.objects.none()
 
         basket_id = self.kwargs.get("parent_lookup_basket", "")
-        if not (basket_id.isascii() and basket_id.isdigit()):
+        if not (
+            basket_id.isascii()
+            and basket_id.isdigit()
+            and len(basket_id) <= BIGINT_MAX_DIGITS
+        ):
             raise Http404
 
         # BasketItem has no Meta.ordering, so without this the row order is
