@@ -91,3 +91,10 @@ POST /api/v0/baskets/create_with_products/ the `discounted_price` response's pro
 POST /api/v0/baskets/create_with_products/ the `total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
 GET /api/v0/baskets/{id}/ the `discounted_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
 GET /api/v0/baskets/{id}/ the `total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+
+# The v0 checkout is POST-only (PR #4400), since it creates an order. Nothing
+# calls the GET: MITx Online's cart goes through /checkout/to_payment, and MIT
+# Learn's only reference is a query that never runs.
+#
+# Delete this block once the change has shipped to `release`.
+GET /api/v0/baskets/checkout/ API removed without deprecation

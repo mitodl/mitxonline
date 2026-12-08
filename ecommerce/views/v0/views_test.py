@@ -11,7 +11,6 @@ from zoneinfo import ZoneInfo
 import freezegun
 import pytest
 import reversion
-import stripe
 from django.db import connection
 from django.forms.models import model_to_dict
 from django.test import Client, override_settings
@@ -65,6 +64,7 @@ from ecommerce.factories import (
     make_paid_amount_off_offer,
     make_purchase,
 )
+from ecommerce.fixtures import stripe_checkout_session
 from ecommerce.models import (
     Basket,
     BasketDiscount,
@@ -1915,10 +1915,7 @@ def test_start_checkout_stripe(mocker, settings, user, user_drf_client, products
     Checkout Session itself.
     """
     settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY = MITOL_PAYMENT_GATEWAY_STRIPE
-    session = stripe.checkout.Session.construct_from(
-        {"id": "cs_test_123", "url": "https://checkout.stripe.com/c/pay/cs_test_123"},
-        "sk_test_123",
-    )
+    session = stripe_checkout_session()
     mocker.patch(
         "ecommerce.api.PaymentGateway.start_payment",
         return_value={"payload": session, "url": session.url, "method": "GET"},
