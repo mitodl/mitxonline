@@ -3,9 +3,7 @@
 import pytest
 import responses
 from pytest_lazy_fixtures import lf
-from rest_framework import status
 
-from openedx.api import OPENEDX_REGISTRATION_VALIDATION_PATH
 from users.models import HIGHEST_EDUCATION_CHOICES, LegalAddress
 from users.serializers import (
     LegalAddressSerializer,
@@ -105,78 +103,20 @@ def test_update_user_serializer_ignores_email_password_is_active(
 
 
 @responses.activate
-@pytest.mark.django_db
-@pytest.mark.parametrize(
-    "new_username, expect_valid, expect_username",  # noqa: PT006
-    [
-        [f"{USERNAME}-1", True, f"{USERNAME}-1"],  # noqa: PT007
-        [" My-Üsérname 1 ", True, "My-Üsérname 1"],  # noqa: PT007
-        ["my@username", False, None],  # noqa: PT007
-        ["my>username>1", False, None],  # noqa: PT007
-    ],
-)
-def test_username_validation(  # noqa: PLR0913
-    user, valid_address_dict, new_username, expect_valid, expect_username, settings
-):
-    """
-    UserSerializer should raise a validation error if the given username has invalid characters.
-    The validated username should have whitespace trimmed.
-    """
-    responses.add(
-        responses.POST,
-        settings.OPENEDX_API_BASE_URL + OPENEDX_REGISTRATION_VALIDATION_PATH,
-        json={"validation_decisions": {"username": "", "email": ""}},
-        status=status.HTTP_200_OK,
-    )
+def test_update_user_serializer_ignores_username(user, valid_address_dict):
+    """UserSerializer never writes the Open edX username, and never calls Open edX to validate one"""
+    original_username = user.edx_username
     serializer = UserSerializer(
         instance=user,
-        data={"username": new_username, "legal_address": valid_address_dict},
+        data={"username": f"{USERNAME}-new", "legal_address": valid_address_dict},
         partial=True,
     )
-    is_valid = serializer.is_valid()
-    assert is_valid is expect_valid
-    if expect_valid:
-        assert serializer.validated_data["edx_username"] == expect_username
+    assert serializer.is_valid(), serializer.errors
+    serializer.save()
 
-
-@responses.activate
-def test_username_validation_connection_error(user, valid_address_dict):
-    """
-    UserSerializer should raise a validation error if the connection to Open edX fails.
-    """
-    # no responses registered triggers a connection error
-    serializer = UserSerializer(
-        instance=user,
-        data={"username": "unique-username", "legal_address": valid_address_dict},
-        partial=True,
-    )
-    assert serializer.is_valid() is False
-    assert serializer.errors == {
-        "non_field_errors": ["Unable to register at this time, please try again later"]
-    }
-
-
-@responses.activate
-def test_username_validation_server_error(user, settings, valid_address_dict):
-    """
-    UserSerializer should raise a validation error if Open edX returns a server error.
-    """
-    responses.add(
-        responses.POST,
-        settings.OPENEDX_API_BASE_URL + OPENEDX_REGISTRATION_VALIDATION_PATH,
-        json={},
-        status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-    )
-
-    serializer = UserSerializer(
-        instance=user,
-        data={"username": "unique-username", "legal_address": valid_address_dict},
-        partial=True,
-    )
-    assert serializer.is_valid() is False
-    assert serializer.errors == {
-        "non_field_errors": ["Unable to register at this time, please try again later"]
-    }
+    user.refresh_from_db()
+    assert user.edx_username == original_username
+    assert len(responses.calls) == 0
 
 
 @pytest.mark.parametrize("invalid_profile", [True, False])

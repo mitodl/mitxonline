@@ -141,9 +141,9 @@
   "hubspot_sync/serializers.py:258:17:ORM004",
   "hubspot_sync/serializers.py:270:19:ORM004",
   "hubspot_sync/serializers.py:98:21:ORM004",
-  "users/serializers.py:156:15:ORM006",
-  "users/serializers.py:167:15:ORM005",
-  "users/serializers.py:202:15:ORM005",
-  "users/serializers.py:233:12:ORM004",
-  "users/serializers.py:333:12:ORM005"
+  "users/serializers.py:137:15:ORM006",
+  "users/serializers.py:148:15:ORM005",
+  "users/serializers.py:183:15:ORM005",
+  "users/serializers.py:208:12:ORM004",
+  "users/serializers.py:274:12:ORM005"
 ]

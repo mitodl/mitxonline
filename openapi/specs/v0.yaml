@@ -8484,11 +8484,6 @@ components:
       type: object
       description: Serializer for users
       properties:
-        username:
-          type: string
-          nullable: true
-          minLength: 1
-          maxLength: 30
         name:
           type: string
           maxLength: 255
@@ -9546,6 +9541,7 @@ components:
           readOnly: true
         username:
           type: string
+          readOnly: true
           nullable: true
           maxLength: 30
         name:
@@ -9632,6 +9628,7 @@ components:
       - is_superuser
       - legal_address
       - updated_on
+      - username
     UserContractPage:
       type: object
       description: |-
@@ -10018,11 +10015,6 @@ components:
       type: object
       description: Serializer for users
       properties:
-        username:
-          type: string
-          nullable: true
-          minLength: 1
-          maxLength: 30
         name:
           type: string
           maxLength: 255
