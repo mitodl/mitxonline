@@ -39,7 +39,7 @@ from main.env import get_float
 from main.sentry import init_sentry
 from openapi.settings_spectacular import open_spectacular_settings
 
-VERSION = "2026.12.2.1"
+VERSION = "2026.12.3.1"
 
 log = logging.getLogger()
 
@@ -348,6 +348,9 @@ if ZEAL_ENABLE or ENVIRONMENT == "pytest":
 
 ZEAL_RAISE = False
 ZEAL_ALLOWLIST = []
+
+# django-object-actions 5.1 warns that its default changes to POST; pin today's behaviour
+DJANGO_OBJECT_ACTIONS_DEFAULT_HTTP_METHOD = "GET"
 
 # use a fast, insecure password hasher under pytest - tests don't need real hashing strength
 if ENVIRONMENT == "pytest":

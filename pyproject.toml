@@ -1,6 +1,6 @@
 [project]
 name = "mitxonline"
-version = "2026.12.2.1"
+version = "2026.12.3.1"
 description = "MITx Online"
 authors = [{ name = "MIT ODL" }]
 requires-python = "~=3.11.0"
@@ -42,7 +42,7 @@ dependencies = [
     "mitol-django-hubspot-api==2026.10.30",
     "mitol-django-mail==2026.10.30",
     "mitol-django-openedx==2026.4.29",
-    "mitol-django-scim==2026.11.13",
+    "mitol-django-scim==2026.12.2",
     "mitol-django-payment-gateway==2026.11.23",
     "mitol-django-observability>=2026.8.19",
     "opentelemetry-instrumentation-celery>=0.52b0",
@@ -89,7 +89,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-prek = ["prek==0.5.11"]
+prek = ["prek==0.5.12"]
 dev = [
     { include-group = "prek" },
     "anys>=0.3.1,<0.4",
@@ -398,7 +398,7 @@ markers = [
 pythonpath = ["."]
 
 [tool.bumpversion]
-current_version = "2026.12.2.1"
+current_version = "2026.12.3.1"
 commit = false
 tag = false
 parse = "(?P<release>(?:[1-9][0-9]{3})\\.(?:1[0-2]|[1-9])\\.(?:3[0-1]|[12][0-9]|[1-9]))\\.(?P<build>\\d+)"

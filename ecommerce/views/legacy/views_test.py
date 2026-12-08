@@ -782,6 +782,41 @@ def test_checkout_result_redirects_to_learn_without_global_id(
     )
 
 
+@pytest.mark.skip_nplusone_check
+def test_checkout_result_anonymous_invalid_payload(
+    caplog, client, mocker, user, products
+):
+    """
+    An anonymous post to the callback that fails processor validation is
+    refused with a 403, logged as anonymous, and leaves the order untouched.
+    """
+    mocker.patch(
+        "mitol.payment_gateway.api.PaymentGateway.validate_processor_response",
+        return_value=False,
+    )
+    create_basket(user, products)
+    checkout_payload = create_pending_order(user)
+    order = Order.objects.get(state=OrderStatus.PENDING, purchaser=user)
+
+    payload = {
+        **{f"req_{key}": value for key, value in checkout_payload["payload"].items()},
+        "decision": "ACCEPT",
+        "message": "payment processor message",
+        "transaction_id": "12345",
+    }
+
+    with caplog.at_level(logging.ERROR):
+        resp = client.post(reverse("checkout-result-callback"), payload)
+
+    assert resp.status_code == status.HTTP_403_FORBIDDEN
+    assert (
+        "CheckoutCallbackView: unable to validate the processor payload for user anonymous"
+        in caplog.text
+    )
+    order.refresh_from_db()
+    assert order.state == OrderStatus.PENDING
+
+
 @pytest.mark.parametrize(
     ("order_state", "to_learn_with_order"),
     [

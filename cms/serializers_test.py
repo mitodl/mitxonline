@@ -430,7 +430,7 @@ def test_serialize_program_page(
             "length": program_page.length,
             "effort": program_page.effort,
             "price": None,
-            "list_price": 99.99,
+            "list_price": "99.99",
             "include_in_learn_catalog": False,
         },
     )
@@ -605,6 +605,19 @@ def test_serialize_program_page__with_related_program_no_financial_form(
             "include_in_learn_catalog": False,
         },
     )
+
+
+def test_course_page_current_price_is_a_decimal_string(fully_configured_wagtail):
+    """`current_price` is sent as a product's `price` is: a decimal string."""
+    course_page = CoursePageFactory()
+    product = ProductFactory(
+        purchasable_object=CourseRunFactory(course=course_page.product)
+    )
+    course_page.product.active_products = [product]
+
+    data = CoursePageSerializer(instance=course_page).data
+
+    assert data["current_price"] == str(product.price)
 
 
 def test_get_current_price_no_active_products(mocker, fully_configured_wagtail):

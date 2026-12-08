@@ -2337,8 +2337,14 @@ paths:
   /api/v0/baskets/add_discount/:
     post:
       operationId: baskets_add_discount_create
-      description: Creates or updates a basket for the current user, adding the discount
-        if valid.
+      description: 'Creates or updates a basket for the current user, adding the discount
+        if it''s valid for the basket and prices some item at or below what the basket''s
+        current discount charges for it. `discount_result` says which happened: `applied`,
+        or `not_better` when the basket keeps its current discount. `contract_code_kept`
+        means a basket item is tied to a B2B contract and the basket keeps that contract''s
+        code, whatever the submitted code would charge. A code that doesn''t exist
+        and a code that isn''t valid for the basket both get the same 404; a request
+        without `discount_code` gets a 400.'
       parameters:
       - in: query
         name: discount_code
@@ -2352,7 +2358,19 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/BasketWithProduct'
+                $ref: '#/components/schemas/AddDiscountResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddDiscountError'
+          description: ''
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddDiscountError'
           description: ''
   /api/v0/baskets/checkout/:
     get:
@@ -4384,6 +4402,61 @@ components:
       - Identity provider deleted
       - Contract variant set added
       - Contract variant set changed
+    AddDiscountError:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+      - error
+    AddDiscountResponse:
+      type: object
+      description: |-
+        The basket after a discount code was submitted, plus what happened to the
+        code. A code that isn't valid for the basket gets the same 404 as an
+        unknown code, so "not_valid" never appears here.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        user:
+          type: integer
+          nullable: true
+        anonymous_id:
+          type: string
+          format: uuid
+          nullable: true
+        basket_items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BasketItemWithProduct'
+          readOnly: true
+        total_price:
+          type: string
+          format: decimal
+          readOnly: true
+          description: Get total price of all items in basket before discounts
+        discounted_price:
+          type: string
+          format: decimal
+          readOnly: true
+          description: Get total price after any discounts are applied
+        discounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/BasketDiscountDetail'
+          readOnly: true
+        discount_result:
+          allOf:
+          - $ref: '#/components/schemas/DiscountResultEnum'
+          readOnly: true
+      required:
+      - basket_items
+      - discount_result
+      - discounted_price
+      - discounts
+      - id
+      - total_price
     AssignRevokeCodeRequestRequest:
       type: object
       description: Serializer for the assign_code request body.
@@ -4765,6 +4838,22 @@ components:
       - basket
       - id
       - product
+    BasketItemWithProduct:
+      type: object
+      properties:
+        basket:
+          type: integer
+        product:
+          allOf:
+          - $ref: '#/components/schemas/Product'
+          readOnly: true
+        id:
+          type: integer
+          readOnly: true
+      required:
+      - basket
+      - id
+      - product
     BasketWithProduct:
       type: object
       description: Serializer for Basket model with product details
@@ -4782,36 +4871,18 @@ components:
         basket_items:
           type: array
           items:
-            type: object
-            properties:
-              basket:
-                type: integer
-              product:
-                type: object
-                properties:
-                  id:
-                    type: integer
-                  price:
-                    type: number
-                  description:
-                    type: string
-                  is_active:
-                    type: boolean
-                  purchasable_object:
-                    type: object
-              id:
-                type: integer
+            $ref: '#/components/schemas/BasketItemWithProduct'
           readOnly: true
         total_price:
-          type: number
-          format: double
+          type: string
+          format: decimal
+          readOnly: true
           description: Get total price of all items in basket before discounts
-          readOnly: true
         discounted_price:
-          type: number
-          format: double
-          description: Get total price after any discounts are applied
+          type: string
+          format: decimal
           readOnly: true
+          description: Get total price after any discounts are applied
         discounts:
           type: array
           items:
@@ -5435,6 +5506,79 @@ components:
       - code
       - name
       - states
+    CoursePage:
+      type: object
+      description: Course page model serializer
+      properties:
+        feature_image_src:
+          type: string
+          nullable: true
+          readOnly: true
+        page_url:
+          type: string
+          format: uri
+          readOnly: true
+        description:
+          type: string
+          description: Get cleaned description text.
+          readOnly: true
+        live:
+          type: boolean
+          readOnly: true
+        length:
+          type: string
+          nullable: true
+          description: Get cleaned length text.
+          readOnly: true
+        effort:
+          type: string
+          nullable: true
+          description: Get cleaned effort text.
+          readOnly: true
+        financial_assistance_form_url:
+          type: string
+          format: uri
+          readOnly: true
+        current_price:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,5}(?:\.\d{0,2})?$
+          readOnly: true
+          nullable: true
+          description: Get the current price of the course product.
+        instructors:
+          type: array
+          items: {}
+          description: Get instructor information
+          readOnly: true
+      required:
+      - current_price
+      - description
+      - effort
+      - feature_image_src
+      - financial_assistance_form_url
+      - instructors
+      - length
+      - live
+      - page_url
+    CourseProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        page:
+          allOf:
+          - $ref: '#/components/schemas/CoursePage'
+          readOnly: true
+          nullable: true
+      required:
+      - id
+      - page
+      - title
     CourseRunCloneStatusEnum:
       enum:
       - pending
@@ -5452,6 +5596,74 @@ components:
       - Cloning
       - Cloned
       - Failed
+    CourseRunProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/CourseRunPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          description: The title of the course. This value is synced automatically
+            with edX studio.
+          maxLength: 255
+        run_tag:
+          type: string
+          description: 'A string that identifies the set of runs that this run belongs
+            to (example: ''R2'')'
+          maxLength: 100
+        start_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The day the course begins. This value is synced automatically
+            with edX studio.
+        end_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day the course is active. This value is synced automatically
+            with edX studio.
+        course:
+          allOf:
+          - $ref: '#/components/schemas/CourseProductPurchasableObject'
+          readOnly: true
+        readable_id:
+          type: string
+        enrollment_start:
+          type: string
+          format: date-time
+          nullable: true
+          description: The first day students can enroll. This value is synced automatically
+            with edX studio.
+        enrollment_end:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day students can enroll. This value is synced automatically
+            with edX studio.
+        course_number:
+          type: string
+          description: |-
+            Returns:
+                str: Course number (last part of readable_id, after the final +)
+          readOnly: true
+      required:
+      - course
+      - course_number
+      - id
+      - readable_id
+      - run_tag
+      - title
+      - type
+    CourseRunPurchasableObjectTypeEnum:
+      type: string
+      enum:
+      - courserun
     CoursewareAddition:
       type: object
       description: What adding courseware to a contract did.
@@ -5914,6 +6126,20 @@ components:
       - redeemed_by
       - redeemed_discount
       - redeemed_order
+    DiscountResultEnum:
+      enum:
+      - applied
+      - not_better
+      - contract_code_kept
+      type: string
+      description: |-
+        * `applied` - applied
+        * `not_better` - not_better
+        * `contract_code_kept` - contract_code_kept
+      x-enum-descriptions:
+      - applied
+      - not_better
+      - contract_code_kept
     DiscountSource:
       type: object
       description: The prior purchase a discount credits.
@@ -6639,6 +6865,93 @@ components:
       - quantity
       - total_price
       - unit_price
+    LineCourse:
+      type: object
+      description: |-
+        The course of a purchased run, without its CMS page. `readable_id` matches
+        what a program line carries, and is what a client needs to build the
+        course's product page URL.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        readable_id:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 255
+      required:
+      - id
+      - readable_id
+      - title
+    LineCourseRun:
+      type: object
+      description: A purchased course run, with its course but not the course's CMS
+        page.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/CourseRunPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          description: The title of the course. This value is synced automatically
+            with edX studio.
+          maxLength: 255
+        run_tag:
+          type: string
+          description: 'A string that identifies the set of runs that this run belongs
+            to (example: ''R2'')'
+          maxLength: 100
+        start_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The day the course begins. This value is synced automatically
+            with edX studio.
+        end_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day the course is active. This value is synced automatically
+            with edX studio.
+        course:
+          allOf:
+          - $ref: '#/components/schemas/LineCourse'
+          readOnly: true
+        readable_id:
+          type: string
+        enrollment_start:
+          type: string
+          format: date-time
+          nullable: true
+          description: The first day students can enroll. This value is synced automatically
+            with edX studio.
+        enrollment_end:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day students can enroll. This value is synced automatically
+            with edX studio.
+        course_number:
+          type: string
+          description: |-
+            Returns:
+                str: Course number (last part of readable_id, after the final +)
+          readOnly: true
+      required:
+      - course
+      - course_number
+      - id
+      - readable_id
+      - run_tag
+      - title
+      - type
     LineProduct:
       type: object
       description: A line's product and the courseware it bought, without the CMS
@@ -6657,66 +6970,49 @@ components:
           type: boolean
           description: Controls visibility of the product in the app.
         purchasable_object:
-          oneOf:
-          - type: object
-            properties:
-              id:
-                type: integer
-              run_tag:
-                type: string
-              start_date:
-                type: string
-                format: date-time
-              end_date:
-                type: string
-                format: date-time
-          - type: object
-            properties:
-              id:
-                type: integer
-              title:
-                type: string
-              run_tag:
-                type: string
-              start_date:
-                type: string
-                format: date-time
-              end_date:
-                type: string
-                format: date-time
-              course:
-                type: object
-                properties:
-                  id:
-                    type: integer
-                  title:
-                    type: string
-                  readable_id:
-                    type: string
-              readable_id:
-                type: string
-              enrollment_start:
-                type: string
-                format: date-time
-              enrollment_end:
-                type: string
-                format: date-time
-              course_number:
-                type: string
-          - type: object
-            properties:
-              id:
-                type: integer
-              title:
-                type: string
-              readable_id:
-                type: string
+          allOf:
+          - $ref: '#/components/schemas/LineProductPurchasableObject'
           readOnly: true
+          nullable: true
       required:
       - description
       - id
       - price
       - purchasable_object
+    LineProductPurchasableObject:
+      oneOf:
+      - $ref: '#/components/schemas/ProgramRunProductPurchasableObject'
+      - $ref: '#/components/schemas/LineCourseRun'
+      - $ref: '#/components/schemas/LineProgram'
+      discriminator:
+        propertyName: type
+        mapping:
+          programrun: '#/components/schemas/ProgramRunProductPurchasableObject'
+          courserun: '#/components/schemas/LineCourseRun'
+          program: '#/components/schemas/LineProgram'
+    LineProgram:
+      type: object
+      description: A purchased program, without its CMS page.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/ProgramPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        readable_id:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 255
+      required:
+      - id
+      - readable_id
+      - title
+      - type
     ManagerContractDetail:
       type: object
       description: Serializer for detailed contract view with statistics.
@@ -8435,63 +8731,10 @@ components:
           type: boolean
           description: Controls visibility of the product in the app.
         purchasable_object:
-          oneOf:
-          - type: object
-            properties:
-              id:
-                type: integer
-              run_tag:
-                type: string
-              start_date:
-                type: string
-                format: date-time
-              end_date:
-                type: string
-                format: date-time
-          - type: object
-            properties:
-              id:
-                type: integer
-              title:
-                type: string
-              run_tag:
-                type: string
-              start_date:
-                type: string
-                format: date-time
-              end_date:
-                type: string
-                format: date-time
-              course:
-                type: object
-                properties:
-                  id:
-                    type: integer
-                  title:
-                    type: string
-                  page:
-                    type: object
-              readable_id:
-                type: string
-              enrollment_start:
-                type: string
-                format: date-time
-              enrollment_end:
-                type: string
-                format: date-time
-              course_number:
-                type: string
-          - type: object
-            properties:
-              id:
-                type: integer
-              title:
-                type: string
-              readable_id:
-                type: string
-              page:
-                type: object
+          allOf:
+          - $ref: '#/components/schemas/ProductPurchasableObject'
           readOnly: true
+          nullable: true
       required:
       - description
       - id
@@ -8523,6 +8766,17 @@ components:
       - id
       - price
       - product_flexible_price
+    ProductPurchasableObject:
+      oneOf:
+      - $ref: '#/components/schemas/ProgramRunProductPurchasableObject'
+      - $ref: '#/components/schemas/CourseRunProductPurchasableObject'
+      - $ref: '#/components/schemas/ProgramProductPurchasableObject'
+      discriminator:
+        propertyName: type
+        mapping:
+          programrun: '#/components/schemas/ProgramRunProductPurchasableObject'
+          courserun: '#/components/schemas/CourseRunProductPurchasableObject'
+          program: '#/components/schemas/ProgramProductPurchasableObject'
     ProductRequest:
       type: object
       description: Serializes a product, including the purchasable object.
@@ -8540,6 +8794,125 @@ components:
       required:
       - description
       - price
+    ProgramPage:
+      type: object
+      description: Program page model serializer
+      properties:
+        feature_image_src:
+          type: string
+          nullable: true
+          readOnly: true
+        page_url:
+          type: string
+          format: uri
+          readOnly: true
+        financial_assistance_form_url:
+          type: string
+          format: uri
+          readOnly: true
+        description:
+          type: string
+          description: The description shown on the product page.
+          readOnly: true
+        live:
+          type: boolean
+          readOnly: true
+        include_in_learn_catalog:
+          type: boolean
+          nullable: true
+          description: If true, Learn should include this in its catalog.
+        length:
+          type: string
+          description: A short description indicating how long it takes to complete
+            (e.g. '4 weeks').
+          maxLength: 50
+        effort:
+          type: string
+          nullable: true
+          description: A short description indicating how much effort is required
+            (e.g. 1-3 hours per week).
+          maxLength: 100
+        price:
+          type: string
+          nullable: true
+          description: Get the price text from the program page.
+          readOnly: true
+        list_price:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          readOnly: true
+          nullable: true
+      required:
+      - description
+      - feature_image_src
+      - financial_assistance_form_url
+      - list_price
+      - live
+      - page_url
+      - price
+    ProgramProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/ProgramPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        readable_id:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 255
+        page:
+          allOf:
+          - $ref: '#/components/schemas/ProgramPage'
+          readOnly: true
+          nullable: true
+      required:
+      - id
+      - page
+      - readable_id
+      - title
+      - type
+    ProgramPurchasableObjectTypeEnum:
+      type: string
+      enum:
+      - program
+    ProgramRunProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/ProgramRunPurchasableObjectTypeEnum'
+          readOnly: true
+        run_tag:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 10
+        start_date:
+          type: string
+          format: date-time
+          nullable: true
+        end_date:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+      - id
+      - run_tag
+      - type
+    ProgramRunPurchasableObjectTypeEnum:
+      type: string
+      enum:
+      - programrun
     ProvisionedContract:
       type: object
       description: A contract as the staff contract API sees it.

@@ -6,6 +6,7 @@ import random
 import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
+from unittest.mock import call
 from urllib.parse import parse_qs, urljoin
 from zoneinfo import ZoneInfo
 
@@ -124,6 +125,7 @@ from ecommerce.constants import (
     TRANSACTION_TYPE_PAYMENT,
     TRANSACTION_TYPE_REFUND,
     ZERO_PAYMENT_DATA,
+    DiscountApplication,
 )
 from ecommerce.exceptions import (
     VerifiedProgramCourseNotInProgramError,
@@ -1074,6 +1076,152 @@ def test_downgrade_learner_from_order_downgrades_active_enrollment(mocker, user)
     assert kwargs["change_status"] == ENROLL_CHANGE_STATUS_REFUNDED
 
 
+def test_downgrade_learner_from_order_unenrolls_when_no_audit_track(mocker, user):
+    """
+    If the run has no audit mode, the refunded learner should be unenrolled
+    rather than downgraded to an audit enrollment.
+    """
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", return_value=enrollment
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    create_run_enrollments_mock.assert_not_called()
+    deactivate_mock.assert_called_once_with(enrollment, ENROLL_CHANGE_STATUS_REFUNDED)
+
+
+def test_downgrade_learner_from_order_unenroll_falls_back_when_edx_fails(mocker, user):
+    """If edX rejects the unenrollment, the local enrollment is still deactivated."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", side_effect=[None, enrollment]
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    assert deactivate_mock.call_args_list == [
+        call(enrollment, ENROLL_CHANGE_STATUS_REFUNDED),
+        call(enrollment, ENROLL_CHANGE_STATUS_REFUNDED, keep_failed_enrollments=True),
+    ]
+
+
+def test_downgrade_learner_from_order_mixed_audit_and_non_audit_runs(mocker, user):
+    """Audit runs are downgraded while runs with no audit track are unenrolled."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    audit_enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    no_audit_enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    # Modes are shared between runs, so unlink rather than delete the audit mode.
+    no_audit_enrollment.run.enrollment_modes.remove(
+        *no_audit_enrollment.run.enrollment_modes.filter(
+            mode_slug=EDX_ENROLLMENT_AUDIT_MODE
+        )
+    )
+    for enrollment in (audit_enrollment, no_audit_enrollment):
+        LineFactory.create(
+            order=order, purchased_object=enrollment.run, product_version=version
+        )
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", return_value=no_audit_enrollment
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    deactivate_mock.assert_called_once_with(
+        no_audit_enrollment, ENROLL_CHANGE_STATUS_REFUNDED
+    )
+    _, kwargs = create_run_enrollments_mock.call_args
+    assert kwargs["runs"] == [audit_enrollment.run]
+
+
+def test_downgrade_learner_from_order_keeps_run_covered_by_other_order(mocker, user):
+    """A refund doesn't unenroll a run another fulfilled order still covers."""
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    orders = [
+        OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+        for _ in range(2)
+    ]
+    for order in orders:
+        LineFactory.create(
+            order=order, purchased_object=enrollment.run, product_version=version
+        )
+
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=orders[0].id)
+
+    deactivate_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("has_audit", [True, False])
+def test_downgrade_learner_from_order_keeps_run_covered_by_program_purchase(
+    mocker, user, has_audit
+):
+    """A refunded course order leaves a run alone while a program purchase covers it."""
+    run = CourseRunFactory.create()
+    if not has_audit:
+        run.enrollment_modes.remove(
+            *run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE)
+        )
+    CourseRunEnrollmentFactory.create(user=user, run=run, active=True)
+    program = ProgramFactory.create()
+    program.add_requirement(run.course)
+    course_order = make_purchase(user, run, Decimal("500.00")).order
+    make_purchase(user, program, Decimal("1000.00"))
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=course_order.id)
+
+    create_run_enrollments_mock.assert_not_called()
+    deactivate_mock.assert_not_called()
+
+
+def test_downgrade_learner_from_order_skips_b2b_enrollment(mocker, user):
+    """B2B-provisioned enrollments are left to their contract."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(
+        user=user, active=True, b2b_contract=ContractPageFactory.create()
+    )
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=order.id)
+
+    deactivate_mock.assert_not_called()
+
+
 def test_downgrade_learner_from_order_skips_unenrolled_learner(mocker, user):
     """
     If the learner has unenrolled entirely (inactive enrollment) before the
@@ -1901,27 +2049,23 @@ def test_create_vpcro_bad_basket(
 
 
 @pytest.mark.parametrize(
-    "better_discount",
+    ("new_amount", "is_valid", "expected"),
     [
-        True,
-        False,
+        (60, True, DiscountApplication.APPLIED),
+        # A tie replaces the applied discount.
+        (50, True, DiscountApplication.APPLIED),
+        (10, True, DiscountApplication.NOT_BETTER),
+        (60, False, DiscountApplication.NOT_VALID),
     ],
 )
-@pytest.mark.parametrize(
-    "is_valid",
-    [
-        True,
-        False,
-    ],
-)
-@pytest.mark.parametrize("_count", range(100))
-def test_apply_discount_to_basket(user, better_discount, is_valid, _count):
+def test_apply_discount_to_basket(user, new_amount, is_valid, expected):
     """
     Test that applying a discount to a basket works as expected.
 
     A new discount should only apply if it's valid (not expired, not finaid unless
-    the flag is set, applies to the user/product in the basket) and it provides
-    a better discount than anything else that's applied already.
+    the flag is set, applies to the user/product in the basket) and it prices the
+    item at or below what the discount that's applied already charges. The return
+    value says which of those happened.
     """
 
     run = CourseRunFactory.create()
@@ -1941,19 +2085,40 @@ def test_apply_discount_to_basket(user, better_discount, is_valid, _count):
     )
 
     new_discount = UnlimitedUseDiscountFactory.create(
-        amount=(60 if better_discount else 10), discount_type="percent-off"
+        amount=new_amount, discount_type="percent-off"
     )
 
     if not is_valid:
         new_discount.activation_date = now_in_utc() + timedelta(days=30)
         new_discount.save()
 
-    apply_discount_to_basket(basket, new_discount)
+    assert apply_discount_to_basket(basket, new_discount) == expected
 
-    if better_discount and is_valid:
-        assert basket.discounts.filter(redeemed_discount=new_discount).exists()
-    else:
-        assert basket.discounts.filter(redeemed_discount=existing_discount).exists()
+    applied = (
+        new_discount if expected == DiscountApplication.APPLIED else existing_discount
+    )
+    assert basket.discounts.get().redeemed_discount == applied
+
+
+def test_apply_discount_to_basket_compares_line_totals(user):
+    """A weaker discount doesn't win on a multi-unit line."""
+    basket, _ = Basket.objects.get_or_create(user=user)
+    BasketItem.objects.create(
+        basket=basket, product=ProductFactory.create(), quantity=2
+    )
+    existing_discount = UnlimitedUseDiscountFactory.create(
+        amount=50, discount_type="percent-off"
+    )
+    BasketDiscount.objects.create(
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+        redeemed_discount=existing_discount,
+        redeemed_basket=basket,
+    )
+    weaker = UnlimitedUseDiscountFactory.create(amount=10, discount_type="percent-off")
+
+    assert apply_discount_to_basket(basket, weaker) == DiscountApplication.NOT_BETTER
+    assert basket.discounts.get().redeemed_discount == existing_discount
 
 
 def test_apply_discount_to_basket_prefers_a_full_credit_discount(user):

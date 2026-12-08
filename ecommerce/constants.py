@@ -1,12 +1,19 @@
 """Constants for ecommerce."""
 
+from enum import StrEnum
+
 from mitol.payment_gateway.api import ProcessorResponse
 from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
     MITOL_PAYMENT_GATEWAY_STRIPE,
 )
 
-from courses.constants import CONTENT_TYPE_MODEL_COURSE, CONTENT_TYPE_MODEL_PROGRAM
+from courses.constants import (
+    CONTENT_TYPE_MODEL_COURSE,
+    CONTENT_TYPE_MODEL_COURSERUN,
+    CONTENT_TYPE_MODEL_PROGRAM,
+    CONTENT_TYPE_MODEL_PROGRAMRUN,
+)
 
 REFERENCE_NUMBER_PREFIX = "mitxonline-"
 
@@ -27,6 +34,25 @@ ALL_DISCOUNT_TYPES = [
     DISCOUNT_TYPE_PAID_AMOUNT_OFF,
 ]
 DISCOUNT_TYPES = list(zip(ALL_DISCOUNT_TYPES, ALL_DISCOUNT_TYPES))
+
+
+class DiscountApplication(StrEnum):
+    """What apply_discount_to_basket did with the discount it was given."""
+
+    APPLIED = "applied"
+    # Valid for the basket, but it would charge more for every item than the
+    # basket's current discount does.
+    NOT_BETTER = "not_better"
+    # Used when a basket item is tied to a contract (BasketItem.b2b_contract)
+    # and the basket holds that contract's code: any other discount isn't
+    # applied, even if it would be cheaper, because checkout rejects an item
+    # tied to a paid contract without its contract's code. Contract codes are
+    # free in practice, so nothing undercuts one. This rule defines concrete
+    # behavior in case the scenario ever arises unintentionally; if that flow
+    # is ever intended, this behavior is subject to change.
+    CONTRACT_CODE_KEPT = "contract_code_kept"
+    NOT_VALID = "not_valid"
+
 
 # paid-amount-off implies the program-child-purchase redemption type and a
 # stored amount of 0, so the randomized test factories and bulk code
@@ -49,6 +75,12 @@ ALL_DISCOUNT_SOURCE_TYPES = [
     CONTENT_TYPE_MODEL_PROGRAM,
 ]
 DISCOUNT_SOURCE_TYPES = list(zip(ALL_DISCOUNT_SOURCE_TYPES, ALL_DISCOUNT_SOURCE_TYPES))
+
+# The `type` each purchasable_object variant publishes, as one-value choice
+# sets so the OpenAPI enum component for each can be named (ENUM_NAME_OVERRIDES).
+COURSERUN_PURCHASABLE_OBJECT_TYPES = [(CONTENT_TYPE_MODEL_COURSERUN,) * 2]
+PROGRAMRUN_PURCHASABLE_OBJECT_TYPES = [(CONTENT_TYPE_MODEL_PROGRAMRUN,) * 2]
+PROGRAM_PURCHASABLE_OBJECT_TYPES = [(CONTENT_TYPE_MODEL_PROGRAM,) * 2]
 
 REDEMPTION_TYPE_ONE_TIME = "one-time"
 REDEMPTION_TYPE_ONE_TIME_PER_USER = "one-time-per-user"
