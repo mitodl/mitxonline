@@ -13,7 +13,7 @@ from drf_spectacular.utils import (
     extend_schema_serializer,
 )
 from rest_framework import serializers
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
 from cms.serializers import CoursePageSerializer, ProgramPageSerializer
 from courses.constants import (
@@ -357,6 +357,17 @@ class BasketItemSerializer(serializers.ModelSerializer):
         # both pass the duplicate check and leave duplicate products in the basket.
         with transaction.atomic():
             models.Basket.objects.select_for_update().get(pk=instance.basket_id)
+
+            # The view loaded the item before we held the lock; a concurrent
+            # cart replacement may have deleted it since. Re-fetch it under the
+            # lock so we never save (and so resurrect) a deleted instance.
+            try:
+                instance = BasketItem.objects.select_for_update().get(
+                    pk=instance.pk, basket_id=instance.basket_id
+                )
+            except BasketItem.DoesNotExist:
+                raise NotFound from None
+
             if (
                 product is not None
                 and BasketItem.objects.filter(
