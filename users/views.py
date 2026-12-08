@@ -40,20 +40,27 @@ class UserRetrieveViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
     required_scopes = ["user"]
 
 
+class CurrentUserUpdatePermissionMixin:
+    """Anyone may read the current user; only an authenticated user may update it"""
+
+    def get_permissions(self):
+        """Require authentication for update and partial_update only"""
+        if self.action in ("update", "partial_update"):
+            return [IsAuthenticated()]
+        return []
+
+
 class CurrentUserRetrieveUpdateViewSet(
-    mixins.UpdateModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet
+    CurrentUserUpdatePermissionMixin,
+    mixins.UpdateModelMixin,
+    mixins.RetrieveModelMixin,
+    viewsets.GenericViewSet,
 ):
     """User retrieve and update viewsets for the current user"""
 
     versioning_class = V0Versioning
     # NOTE: this is a separate viewset from UserRetrieveViewSet because of the differences in permission requirements
     serializer_class = UserSerializer
-
-    def get_permissions(self):
-        """Anyone may read the current user; only an authenticated user may update it"""
-        if self.action in ("update", "partial_update"):
-            return [IsAuthenticated()]
-        return []
 
     def get_object(self):
         """Returns the current request user"""
