@@ -1,6 +1,5 @@
 """User serializers"""
 
-import logging
 import re
 
 import pycountry
@@ -19,8 +18,6 @@ from users.models import (
     User,
     UserProfile,
 )
-
-log = logging.getLogger()
 
 US_POSTAL_RE = re.compile(r"[0-9]{5}(-[0-9]{4}){0,1}")
 CA_POSTAL_RE = re.compile(r"[A-Z]\d[A-Z] \d[A-Z]\d$", flags=re.I)

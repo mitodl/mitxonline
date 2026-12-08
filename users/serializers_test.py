@@ -15,12 +15,6 @@ from users.serializers import (
 USERNAME = "my-username"
 
 
-@pytest.fixture
-def application(settings):
-    """Test data and settings needed for create_edx_user tests"""
-    settings.OPENEDX_API_BASE_URL = "http://example.com"
-
-
 def test_validate_legal_address(valid_address_dict):
     """Test that correct address data validates"""
     serializer = LegalAddressSerializer(data=valid_address_dict)
