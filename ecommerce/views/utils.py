@@ -6,22 +6,26 @@ from rest_framework.exceptions import NotFound
 from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
 
-from ecommerce.api import add_product_to_basket
+from ecommerce.api import add_product_to_basket, establish_basket_for_request
 from ecommerce.models import Discount, DiscountProduct, Product
 
 
 class AddBasketItemMixin:
     """
-    perform_create for a basket item viewset: check the basket is the
-    caller's, then add the item through the basket API, so the basket hooks
-    run.
+    perform_create for a basket item viewset: add the item through the basket
+    API, so the basket hooks run.
+
+    A serializer with a writable basket must name one of the caller's own. One
+    without (the v0 serializer) always adds to the caller's own basket.
     """
 
     def perform_create(self, serializer):
-        """Add the validated product to the validated basket, if it's ours."""
+        """Add the validated product to the caller's basket."""
 
-        basket = serializer.validated_data["basket"]
-        if basket.user_id != self.request.user.id:
+        basket = serializer.validated_data.get("basket")
+        if basket is None:
+            basket = establish_basket_for_request(self.request)
+        elif basket.user_id != self.request.user.id:
             raise NotFound
 
         item, _ = add_product_to_basket(

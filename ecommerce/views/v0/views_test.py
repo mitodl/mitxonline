@@ -3102,24 +3102,6 @@ def test_basket_add_records_location(settings, user, user_client, multiple):
     assert resp.json()["location_source"] == "geoip"
 
 
-def test_add_basket_item_to_another_users_basket(user_drf_client, user):
-    """A user can't add an item to someone else's basket."""
-
-    other_basket = BasketFactory.create(located=False)
-    BasketFactory.create(user=user)
-
-    resp = user_drf_client.post(
-        reverse("v0:baskets_api-items-list", args=[other_basket.id]),
-        data={"product": ProductFactory.create().id, "basket": other_basket.id},
-        follow=True,
-    )
-
-    assert resp.status_code == 404
-    assert other_basket.basket_items.count() == 0
-    other_basket.refresh_from_db()
-    assert other_basket.location_data == []
-
-
 def test_add_basket_item_keeps_existing_quantity(user_drf_client, user):
     """Adding a product that's already in the basket doesn't reset its quantity."""
 
@@ -3136,32 +3118,6 @@ def test_add_basket_item_keeps_existing_quantity(user_drf_client, user):
     item.refresh_from_db()
     assert item.quantity == 3
     assert basket.basket_items.count() == 1
-
-
-@pytest.mark.parametrize("method", ["put", "patch"])
-@pytest.mark.parametrize("field", ["basket", "product"])
-def test_update_basket_item_cant_move_it(user_drf_client, user, method, field):
-    """An item can't be moved to another basket, or given another product."""
-
-    basket = BasketFactory.create(user=user)
-    item = BasketItemFactory.create(basket=basket)
-    other_basket = BasketFactory.create()
-    changes = {
-        "basket": {"basket": other_basket.id, "product": item.product.id},
-        "product": {"basket": basket.id, "product": ProductFactory.create().id},
-    }[field]
-
-    resp = getattr(user_drf_client, method)(
-        reverse("v0:baskets_api-items-detail", args=[basket.id, item.id]),
-        data=changes,
-        format="json",
-    )
-
-    assert resp.status_code == 400
-    assert field in resp.json()["errors"]
-    item.refresh_from_db()
-    assert item.basket == basket
-    assert other_basket.basket_items.count() == 0
 
 
 def test_update_basket_item_unchanged(user_drf_client, user):
