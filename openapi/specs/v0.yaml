@@ -2391,7 +2391,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CheckoutBadRequest'
+                $ref: '#/components/schemas/CheckoutError'
           description: ''
   /api/v0/baskets/clear/:
     delete:
@@ -5040,12 +5040,6 @@ components:
           type: boolean
       required:
       - confirmed
-    CheckoutBadRequest:
-      oneOf:
-      - $ref: '#/components/schemas/CheckoutError'
-      - type: string
-        enum:
-        - No basket
     CheckoutError:
       type: object
       description: Why a checkout was refused. Only error is always there.

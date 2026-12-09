@@ -2028,20 +2028,6 @@ def test_start_checkout_compliance_declined(
     assert not Order.objects.filter(purchaser=user).exists()
 
 
-def test_start_checkout_no_basket_matches_spec(mocker, user_drf_client):
-    """Checkout's "No basket" 400 is one of the 400 bodies the spec documents."""
-    mocker.patch(
-        "ecommerce.views.v0.generate_checkout_payload",
-        side_effect=Basket.DoesNotExist,
-    )
-
-    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
-
-    assert resp.status_code == 400
-    assert resp.json() == "No basket"
-    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
-
-
 def test_start_checkout_with_no_lines(user, user_drf_client):
     """Test that checking out with an empty cart generates an error."""
 

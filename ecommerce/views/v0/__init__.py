@@ -9,14 +9,12 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.contenttypes.prefetch import GenericPrefetch
-from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Count, Prefetch, Q
 from django.http import Http404
 from django.shortcuts import redirect
 from django.views import View
 from django_filters import rest_framework as filters
-from drf_spectacular.extensions import OpenApiSerializerExtension
 from drf_spectacular.utils import (
     OpenApiParameter,
     OpenApiResponse,
@@ -568,27 +566,6 @@ def clear_basket(request):
     return Response(None, status=status.HTTP_204_NO_CONTENT)
 
 
-class _CheckoutBadRequestSerializer(serializers.Serializer):
-    """Checkout's 400 body, for the API docs: see CheckoutBadRequestExtension."""
-
-
-class CheckoutBadRequestExtension(OpenApiSerializerExtension):
-    """
-    Documents checkout's 400 body as a CheckoutError or the bare string
-    "No basket". PolymorphicProxySerializer only takes serializers, so it
-    can't describe the string.
-    """
-
-    target_class = _CheckoutBadRequestSerializer
-
-    def get_name(self):
-        return "CheckoutBadRequest"
-
-    def map_serializer(self, auto_schema, direction):
-        error = auto_schema.resolve_serializer(CheckoutErrorSerializer, direction)
-        return {"oneOf": [error.ref, {"type": "string", "enum": ["No basket"]}]}
-
-
 @extend_schema(
     description=(
         "Creates a pending order from the user's basket and returns the payload "
@@ -599,7 +576,7 @@ class CheckoutBadRequestExtension(OpenApiSerializerExtension):
     request=None,
     responses={
         200: CheckoutPayloadSerializer,
-        400: _CheckoutBadRequestSerializer,
+        400: CheckoutErrorSerializer,
     },
 )
 @api_view(["POST"])
@@ -612,17 +589,14 @@ def checkout_basket(request):
     into an Order, and returns the data to start the checkout process.
     """
 
-    try:
-        payload = generate_checkout_payload(request)
-        if "error" in payload:
-            return Response(
-                CheckoutErrorSerializer(payload).data,
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+    payload = generate_checkout_payload(request)
+    if "error" in payload:
+        return Response(
+            CheckoutErrorSerializer(payload).data,
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
-        return Response(CheckoutPayloadSerializer(payload).data)
-    except ObjectDoesNotExist:
-        return Response("No basket", status=status.HTTP_400_BAD_REQUEST)
+    return Response(CheckoutPayloadSerializer(payload).data)
 
 
 class ProductsPagination(LimitOffsetPagination):
