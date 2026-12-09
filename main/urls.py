@@ -27,6 +27,7 @@ from cms.views import instructor_page
 from cms.wagtail_api.urls import api_router as wagtail_api_router
 from main.views import (
     cms_signin_redirect_to_site_signin,
+    create_account_redirect,
     dashboard,
     index,
     refine,
@@ -65,6 +66,7 @@ urlpatterns = [
         name="staff-dashboard-login",
     ),
     re_path(r"^staff-dashboard/.*", refine, name="staff-dashboard"),
+    path("create-account/", create_account_redirect, name="signup"),
     path("create-profile/", index, name="profile-details"),
     path("create-profile-extra/", index, name="profile-details-extra"),
     path("account/confirm-email/", index, name="account-confirm-email-change"),
