@@ -139,9 +139,16 @@ class BasketItemViewSet(ModelViewSet):
         if getattr(self, "swagger_fake_view", False):
             return BasketItem.objects.none()
 
+        basket_id = self.kwargs.get("parent_lookup_basket", "")
+        if not (basket_id.isascii() and basket_id.isdigit()):
+            raise Http404
+
         # BasketItem has no Meta.ordering, so without this the row order is
         # whatever Postgres hands back - it varies between requests.
-        return BasketItem.objects.filter(basket__user=self.request.user).order_by("id")
+        return BasketItem.objects.filter(
+            basket__user=self.request.user,
+            basket__id=basket_id,
+        ).order_by("id")
 
 
 @extend_schema_view(

@@ -5,6 +5,7 @@ MITxOnline ecommerce serializers
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from drf_spectacular.extensions import OpenApiSerializerFieldExtension
 from drf_spectacular.utils import (
     PolymorphicProxySerializer,
@@ -12,6 +13,7 @@ from drf_spectacular.utils import (
     extend_schema_serializer,
 )
 from rest_framework import serializers
+from rest_framework.exceptions import NotFound, ValidationError
 
 from cms.serializers import CoursePageSerializer, ProgramPageSerializer
 from courses.constants import (
@@ -22,6 +24,7 @@ from courses.constants import (
 )
 from courses.models import Course, CourseRun, Program, ProgramRun
 from ecommerce import models
+from ecommerce.api import establish_basket_for_request
 from ecommerce.constants import (
     CYBERSOURCE_CARD_TYPES,
     DISCOUNT_SOURCE_TYPES,
@@ -32,12 +35,10 @@ from ecommerce.constants import (
 )
 from ecommerce.discount_sources import credited_courseware
 from ecommerce.models import (
-    Basket,
     BasketItem,
     Order,
     OrderRefundStatus,
     OrderStatus,
-    Product,
     RefundReasonChoices,
     RefundRequest,
     RefundRequestStatus,
@@ -318,12 +319,52 @@ class ProductSerializer(BaseProductSerializer):
 class BasketItemSerializer(serializers.ModelSerializer):
     """BasketItem model serializer"""
 
-    def perform_create(self, validated_data):
-        basket = Basket.objects.get(user=validated_data["user"])
-        # Product queryset returns active Products by default
-        product = Product.objects.get(id=validated_data["product"])
-        item, _ = BasketItem.objects.get_or_create(basket=basket, product=product)
+    def create(self, validated_data):
+        """Always add the item to the requester's own basket."""
+
+        request = self.context["request"]
+        product = validated_data.get("product")
+
+        # Lock the basket row so concurrent identical POSTs can't both insert.
+        with transaction.atomic():
+            basket = establish_basket_for_request(request, for_update=True)
+            item = BasketItem.objects.filter(basket=basket, product=product).first()
+            if item is None:
+                item = BasketItem.objects.create(basket=basket, product=product)
+
         return item
+
+    def update(self, instance, validated_data):
+        """Change the item's product, under the basket lock to avoid duplicates."""
+
+        product = validated_data.get("product")
+
+        # Hold the same basket row lock as create() so concurrent PATCHes can't
+        # both pass the duplicate check and leave duplicate products in the basket.
+        with transaction.atomic():
+            try:
+                models.Basket.objects.select_for_update().get(pk=instance.basket_id)
+
+                # The view loaded the item before we held the lock; a concurrent
+                # cart replacement may have deleted it (or its basket) since.
+                # Re-fetch under the lock so we never save a deleted instance.
+                instance = BasketItem.objects.select_for_update().get(
+                    pk=instance.pk, basket_id=instance.basket_id
+                )
+            except (models.Basket.DoesNotExist, BasketItem.DoesNotExist):
+                raise NotFound from None
+
+            if (
+                product is not None
+                and BasketItem.objects.filter(
+                    basket_id=instance.basket_id, product=product
+                )
+                .exclude(pk=instance.pk)
+                .exists()
+            ):
+                raise ValidationError({"product": "Product is already in the basket."})
+
+            return super().update(instance, validated_data)
 
     class Meta:
         model = models.BasketItem
@@ -331,6 +372,9 @@ class BasketItemSerializer(serializers.ModelSerializer):
             "basket",
             "product",
             "id",
+        ]
+        read_only_fields = [
+            "basket",
         ]
 
 
@@ -643,13 +687,13 @@ class OrderSerializer(serializers.ModelSerializer):
     )
     def get_refunds(self, instance):
         refunds = []
-        for transaction in (
+        for refund_txn in (
             models.Transaction.objects.filter(order=instance)
             .filter(transaction_type=TRANSACTION_TYPE_REFUND)
             .all()
         ):
             refunds.append(  # noqa: PERF401
-                {"amount": transaction.amount, "date": transaction.created_on}
+                {"amount": refund_txn.amount, "date": refund_txn.created_on}
             )
 
         return refunds
