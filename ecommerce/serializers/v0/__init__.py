@@ -1302,9 +1302,10 @@ class CheckoutPayloadSerializer(serializers.Serializer):
     )
     order_id = serializers.IntegerField(
         read_only=True,
-        required=False,
-        default=0,
-        help_text="If the order was automatically completed, the ID of the new order.",
+        help_text=(
+            "The ID of the order: already fulfilled if no_checkout is set, "
+            "otherwise pending until the payment goes through."
+        ),
     )
 
     class Meta:

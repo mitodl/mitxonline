@@ -5104,9 +5104,8 @@ components:
         order_id:
           type: integer
           readOnly: true
-          default: 0
-          description: If the order was automatically completed, the ID of the new
-            order.
+          description: 'The ID of the order: already fulfilled if no_checkout is set,
+            otherwise pending until the payment goes through.'
       required:
       - method
       - no_checkout

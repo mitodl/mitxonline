@@ -457,6 +457,7 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
                 "error": USER_MSG_TYPE_PAYMENT_ERROR,
             }
 
+    payload["order_id"] = order.id
     return payload
 
 

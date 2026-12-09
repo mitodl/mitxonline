@@ -1924,16 +1924,17 @@ def test_start_checkout_stripe(mocker, settings, user, user_drf_client, products
 
     resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
+    order = Order.objects.get(purchaser=user)
     assert resp.status_code == 200
     assert resp.json() == {
         "no_checkout": False,
         "url": session.url,
         "method": "GET",
         "payload": {},
-        "order_id": 0,
+        "order_id": order.id,
     }
     assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
-    assert Order.objects.get(purchaser=user).state == OrderStatus.PENDING
+    assert order.state == OrderStatus.PENDING
 
 
 def test_start_checkout_rejects_get(user, user_drf_client, products):
