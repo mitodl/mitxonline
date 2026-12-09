@@ -321,17 +321,34 @@ def test_program_ids_dry_run_lists_but_does_not_change_certificates(
     assert "Backfilled" not in output
 
 
-def test_program_ids_with_no_matching_program_processes_nothing(
-    signer, program_selection
-):
-    """An unknown program readable id selects no certificates"""
-    output = _run_by_ids("program", "program-v1:does+not+exist", execute=True)
+def test_program_ids_all_unknown_fails(signer, program_selection):
+    """If no program id matches, the command fails and names the ids"""
+    with pytest.raises(CommandError, match="matched a program"):
+        _run_by_ids("program", "program-v1:nope+1", "program-v1:nope+2", execute=True)
 
     signer.assert_not_called()
-    assert output == ""
     for certificate in program_selection["targets"] + program_selection["others"]:
         certificate.refresh_from_db()
         assert certificate.verifiable_credential is None
+
+
+def test_program_ids_some_unknown_are_reported_and_the_rest_processed(
+    signer, program_selection
+):
+    """Unknown program ids are listed on stderr; known ones are still backfilled"""
+    err = StringIO()
+    call_command(
+        "backfill_verifiable_credentials",
+        "--type",
+        "program",
+        "--ids",
+        f"{program_selection['program'].readable_id},program-v1:typo",
+        stdout=StringIO(),
+        stderr=err,
+    )
+
+    assert "program-v1:typo" in err.getvalue()
+    assert program_selection["program"].readable_id not in err.getvalue()
 
 
 @pytest.fixture
@@ -407,17 +424,34 @@ def test_course_ids_dry_run_lists_but_does_not_change_certificates(
     assert "Backfilled" not in output
 
 
-def test_course_ids_with_no_matching_course_run_processes_nothing(
-    signer, course_selection
-):
-    """An unknown courseware id selects no certificates"""
-    output = _run_by_ids("course", "course-v1:does+not+exist", execute=True)
+def test_course_ids_all_unknown_fails(signer, course_selection):
+    """If no course run id matches, the command fails and names the ids"""
+    with pytest.raises(CommandError, match="matched a course"):
+        _run_by_ids("course", "course-v1:nope+1", "course-v1:nope+2", execute=True)
 
     signer.assert_not_called()
-    assert output == ""
     for certificate in course_selection["targets"] + course_selection["others"]:
         certificate.refresh_from_db()
         assert certificate.verifiable_credential is None
+
+
+def test_course_ids_some_unknown_are_reported_and_the_rest_processed(
+    signer, course_selection
+):
+    """Unknown course run ids are listed on stderr; known ones are still backfilled"""
+    err = StringIO()
+    call_command(
+        "backfill_verifiable_credentials",
+        "--type",
+        "course",
+        "--ids",
+        f"{course_selection['course_run'].courseware_id},course-v1:typo",
+        stdout=StringIO(),
+        stderr=err,
+    )
+
+    assert "course-v1:typo" in err.getvalue()
+    assert course_selection["course_run"].courseware_id not in err.getvalue()
 
 
 def test_program_ids_ignore_spaces_around_ids(signer, program_selection):

@@ -106,6 +106,34 @@ class Command(BaseCommand):
             msg = "You must provide --type (program or course) with --ids."
             raise CommandError(msg)
 
+    def certificates_for_ids(self, courseware_type, ids):
+        """
+        Return the certificates of the programs or course runs named by ids.
+
+        Ids that match nothing are reported on stderr; if none match, fail.
+        An id counts as matched when the program or course run exists, even with no certificates.
+        """
+        if courseware_type == "program":
+            model, id_field = Program, "readable_id"
+            cert_model, cert_field = ProgramCertificate, "program_id"
+        else:
+            model, id_field = CourseRun, "courseware_id"
+            cert_model, cert_field = CourseRunCertificate, "course_run_id"
+        found = dict(
+            model.objects.filter(**{f"{id_field}__in": ids}).values_list(id_field, "id")
+        )
+        unmatched = [i for i in ids if i not in found]
+        if unmatched:
+            self.stderr.write(
+                self.style.WARNING(
+                    f"No {courseware_type} matched these ids: {', '.join(unmatched)}"
+                )
+            )
+        if not found:
+            msg = f"None of the given ids matched a {courseware_type}."
+            raise CommandError(msg)
+        return cert_model.objects.filter(**{f"{cert_field}__in": found.values()})
+
     def handle(self, *args, **options):  # noqa: ARG002
         # These are either the readable IDs of a program or the IDs of course runs to process
         ids = [i.strip() for i in options["ids"].split(",") if i.strip()]
@@ -129,18 +157,8 @@ class Command(BaseCommand):
                 msg = f"No certificate found with UUID {certificate_uuid}."
                 raise CommandError(msg)
             certificates = [certificate]
-        elif courseware_type == "program":
-            program_ids = Program.objects.filter(readable_id__in=ids).values_list(
-                "id", flat=True
-            )
-            certificates = ProgramCertificate.objects.filter(program_id__in=program_ids)
-        elif courseware_type == "course":
-            course_run_ids = CourseRun.objects.filter(
-                courseware_id__in=ids
-            ).values_list("id", flat=True)
-            certificates = CourseRunCertificate.objects.filter(
-                course_run_id__in=course_run_ids
-            )
+        else:
+            certificates = self.certificates_for_ids(courseware_type, ids)
 
         failed = 0
         for cert in certificates:
