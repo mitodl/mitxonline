@@ -1669,7 +1669,7 @@ def _validate_b2b_enrollment_prerequisites(  # noqa: PLR0911
         .exists()
     ):
         log.error(
-            "B2B enroll: attempted to use %s but %s already has verified enrollment in %s",
+            "B2B enroll: attempted to use %s but %s already has a paid enrollment in %s",
             product,
             user,
             purchasable_object,

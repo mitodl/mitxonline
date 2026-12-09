@@ -1154,7 +1154,8 @@ class CheckoutProductView(RedirectView):
                 active=True,
                 program__all_requirements__course=run.course,
                 program__id__in=PaidProgram.objects.filter(
-                    user=self.request.user
+                    user=self.request.user,
+                    order__state=OrderStatus.FULFILLED,
                 ).values_list("program__id", flat=True),
             )
             .distinct()
