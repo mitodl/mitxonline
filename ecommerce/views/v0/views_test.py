@@ -509,7 +509,7 @@ def test_add_basket_item(user_drf_client, user):
 
 @pytest.mark.django_db(transaction=True)
 def test_add_basket_item_wrong_user(user_drf_client, user):
-    """Test adding a new item to a basket only works on the authed user's baskets"""
+    """POSTing to another user's basket URL adds the item to the requester's own"""
     new_product = ProductFactory.create()
     other_user = UserFactory.create()
     basket = BasketFactory.create(user=other_user)
@@ -576,6 +576,38 @@ def test_update_basket_item(user_drf_client, user):
     basket_item.refresh_from_db()
     assert basket_item.product_id == new_product.id
     assert basket_item.basket_id == basket.id
+
+
+@pytest.mark.django_db(transaction=True)
+def test_update_basket_item_cannot_reassign_basket(user_drf_client, user):
+    """Test a PATCH naming another basket can't move the item there"""
+    basket = BasketFactory.create(user=user)
+    basket_item = BasketItemFactory.create(basket=basket)
+    other_basket = BasketFactory.create(user=UserFactory.create())
+
+    resp = user_drf_client.patch(
+        reverse("v0:baskets_api-items-detail", args=[basket.id, basket_item.id]),
+        data={"basket": other_basket.id},
+        format="json",
+    )
+
+    assert resp.status_code == 200
+    basket_item.refresh_from_db()
+    assert basket_item.basket_id == basket.id
+
+
+@pytest.mark.django_db(transaction=True)
+def test_get_basket_item_via_other_basket_url(user_drf_client, user):
+    """Test an item can't be fetched through a different basket's URL"""
+    basket = BasketFactory.create(user=user)
+    basket_item = BasketItemFactory.create(basket=basket)
+    other_basket = BasketFactory.create(user=UserFactory.create())
+
+    resp = user_drf_client.get(
+        reverse("v0:baskets_api-items-detail", args=[other_basket.id, basket_item.id])
+    )
+
+    assert resp.status_code == 404
 
 
 @pytest.mark.django_db(transaction=True)

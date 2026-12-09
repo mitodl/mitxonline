@@ -57,10 +57,7 @@ from courses.models import (
 )
 from courses.utils import is_uai_course_run, is_uai_program, is_xpro_course_run
 from ecommerce import api
-from ecommerce.constants import (
-    BIGINT_MAX_DIGITS,
-    PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
-)
+from ecommerce.constants import PAYMENT_TYPE_FINANCIAL_ASSISTANCE
 from ecommerce.discounts import DiscountType
 from ecommerce.exceptions import (
     VerifiedProgramCourseNotInProgramError,
@@ -294,18 +291,7 @@ class BasketItemViewSet(
     def get_queryset(self):
         """Return just basket items owned by the user."""
 
-        basket_id = self.kwargs.get("parent_lookup_basket", "")
-        if not (
-            basket_id.isascii()
-            and basket_id.isdigit()
-            and len(basket_id) <= BIGINT_MAX_DIGITS
-        ):
-            raise Http404
-
-        return BasketItem.objects.filter(
-            basket__user=self.request.user,
-            basket__id=basket_id,
-        )
+        return BasketItem.objects.filter(basket__user=self.request.user)
 
     def create(self, request, *args, **kwargs):  # noqa: ARG002
         """Create a basket item, ensuring the item/basket is owned by the current user."""

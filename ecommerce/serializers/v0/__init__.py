@@ -13,7 +13,7 @@ from drf_spectacular.utils import (
     extend_schema_serializer,
 )
 from rest_framework import serializers
-from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 
 from cms.serializers import CoursePageSerializer, ProgramPageSerializer
 from courses.constants import (
@@ -320,52 +320,38 @@ class BasketItemSerializer(serializers.ModelSerializer):
     """BasketItem model serializer"""
 
     def create(self, validated_data):
-        """Create the item, ensure the basket belongs to the user."""
+        """Always add the item to the requester's own basket."""
 
-        request = self.context.get("request")
-        if not (request and hasattr(request, "user")):
-            raise ValidationError({"user": "No user"})
-
-        basket = establish_basket_for_request(request)
+        request = self.context["request"]
+        product = validated_data.get("product")
 
         # Lock the basket row so concurrent identical POSTs can't both insert.
         with transaction.atomic():
-            models.Basket.objects.select_for_update().get(pk=basket.pk)
-            item = BasketItem.objects.filter(
-                basket=basket, product=validated_data.get("product")
-            ).first()
+            basket = establish_basket_for_request(request, for_update=True)
+            item = BasketItem.objects.filter(basket=basket, product=product).first()
             if item is None:
-                item = BasketItem.objects.create(
-                    basket=basket, product=validated_data.get("product")
-                )
+                item = BasketItem.objects.create(basket=basket, product=product)
 
         return item
 
     def update(self, instance, validated_data):
-        """Update the item, ensure the basket belongs to the user."""
-
-        request = self.context.get("request")
-        if not (request and hasattr(request, "user")):
-            raise ValidationError({"user": "No user"})
-
-        if not instance.basket.user == request.user:
-            raise PermissionDenied
+        """Change the item's product, under the basket lock to avoid duplicates."""
 
         product = validated_data.get("product")
 
         # Hold the same basket row lock as create() so concurrent PATCHes can't
         # both pass the duplicate check and leave duplicate products in the basket.
         with transaction.atomic():
-            models.Basket.objects.select_for_update().get(pk=instance.basket_id)
-
-            # The view loaded the item before we held the lock; a concurrent
-            # cart replacement may have deleted it since. Re-fetch it under the
-            # lock so we never save (and so resurrect) a deleted instance.
             try:
+                models.Basket.objects.select_for_update().get(pk=instance.basket_id)
+
+                # The view loaded the item before we held the lock; a concurrent
+                # cart replacement may have deleted it (or its basket) since.
+                # Re-fetch under the lock so we never save a deleted instance.
                 instance = BasketItem.objects.select_for_update().get(
                     pk=instance.pk, basket_id=instance.basket_id
                 )
-            except BasketItem.DoesNotExist:
+            except (models.Basket.DoesNotExist, BasketItem.DoesNotExist):
                 raise NotFound from None
 
             if (
