@@ -1306,12 +1306,22 @@ class CheckoutPayloadSerializer(serializers.Serializer):
         default=0,
         help_text="If the order was automatically completed, the ID of the new order.",
     )
+
+    class Meta:
+        fields = [
+            "no_checkout",
+            "url",
+            "method",
+            "payload",
+            "order_id",
+        ]
+
+
+class CheckoutErrorSerializer(serializers.Serializer):
+    """Why a checkout was refused. Only error is always there."""
+
     error = serializers.ChoiceField(
-        read_only=True,
-        required=False,
-        default=None,
-        allow_null=True,
-        help_text="Error message for the order, if there is one.",
+        help_text="Why the checkout was refused.",
         choices=(
             USER_MSG_TYPE_ENROLL_BLOCKED,
             USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
@@ -1326,32 +1336,19 @@ class CheckoutPayloadSerializer(serializers.Serializer):
             USER_MSG_TYPE_PAYMENT_ERROR,
         ),
     )
+    order_id = serializers.IntegerField(
+        required=False,
+        help_text="With a payment-pending-processing error, the ID of the order being paid for.",
+    )
     missing_fields = serializers.ListField(
         child=serializers.CharField(),
-        read_only=True,
         required=False,
-        default=list,
         help_text="With a profile-incomplete error, the profile fields to fix.",
     )
     reason_code = serializers.CharField(
-        read_only=True,
         required=False,
-        default=None,
-        allow_null=True,
         help_text="With an enroll-compliance-declined error, the support code (CS_700).",
     )
-
-    class Meta:
-        fields = [
-            "no_checkout",
-            "url",
-            "method",
-            "payload",
-            "order_id",
-            "error",
-            "missing_fields",
-            "reason_code",
-        ]
 
 
 class OrderStatusSerializer(serializers.ModelSerializer):

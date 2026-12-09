@@ -1925,9 +1925,13 @@ def test_start_checkout_stripe(mocker, settings, user, user_drf_client, products
     resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 200
-    assert resp.json()["method"] == "GET"
-    assert resp.json()["url"] == session.url
-    assert resp.json()["payload"] == {}
+    assert resp.json() == {
+        "no_checkout": False,
+        "url": session.url,
+        "method": "GET",
+        "payload": {},
+        "order_id": 0,
+    }
     assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
     assert Order.objects.get(purchaser=user).state == OrderStatus.PENDING
 
@@ -1991,11 +1995,13 @@ def test_start_checkout_refused_by_earlier_checkout(
 
     assert resp.status_code == 400
     if payment_in_progress:
-        assert resp.json()["error"] == USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING
-        assert resp.json()["order_id"] == paid_order.id
+        assert resp.json() == {
+            "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+            "order_id": paid_order.id,
+        }
     else:
-        assert resp.json()["error"] == USER_MSG_TYPE_PAYMENT_ERROR
-        assert resp.json()["order_id"] == 0
+        assert resp.json() == {"error": USER_MSG_TYPE_PAYMENT_ERROR}
+    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
 
 
 @pytest.mark.skip_nplusone_check
@@ -2014,8 +2020,10 @@ def test_start_checkout_compliance_declined(
     resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 400
-    assert resp.json()["error"] == USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED
-    assert resp.json()["reason_code"] == "CS_700"
+    assert resp.json() == {
+        "error": USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
+        "reason_code": "CS_700",
+    }
     assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
     assert not Order.objects.filter(purchaser=user).exists()
 
@@ -2088,7 +2096,6 @@ def test_start_checkout_with_b2b_products(
 
     if in_contract:
         assert resp.status_code == 200
-        assert not resp_body["error"]
         return
 
     assert "error" in resp_body
@@ -2139,9 +2146,10 @@ def test_start_checkout_with_incomplete_profile(
     resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 400
-    resp_body = resp.json()
-    assert resp_body["error"] == USER_MSG_TYPE_PROFILE_INCOMPLETE
-    assert resp_body["missing_fields"] == ["city", "street_address_1"]
+    assert resp.json() == {
+        "error": USER_MSG_TYPE_PROFILE_INCOMPLETE,
+        "missing_fields": ["city", "street_address_1"],
+    }
     mock_client.return_value.validate_export_compliance.assert_not_called()
 
 

@@ -2391,11 +2391,7 @@ paths:
           content:
             application/json:
               schema:
-                oneOf:
-                - $ref: '#/components/schemas/CheckoutPayload'
-                - type: string
-                  enum:
-                  - No basket
+                $ref: '#/components/schemas/CheckoutBadRequest'
           description: ''
   /api/v0/baskets/clear/:
     delete:
@@ -5044,6 +5040,48 @@ components:
           type: boolean
       required:
       - confirmed
+    CheckoutBadRequest:
+      oneOf:
+      - $ref: '#/components/schemas/CheckoutError'
+      - type: string
+        enum:
+        - No basket
+    CheckoutError:
+      type: object
+      description: Why a checkout was refused. Only error is always there.
+      properties:
+        error:
+          allOf:
+          - $ref: '#/components/schemas/ErrorEnum'
+          description: |-
+            Why the checkout was refused.
+
+            * `enroll-blocked` - enroll-blocked
+            * `enroll-compliance-declined` - enroll-compliance-declined
+            * `enroll-duplicated` - enroll-duplicated
+            * `course-non-upgradable` - course-non-upgradable
+            * `discount-invalid` - discount-invalid
+            * `b2b-error-missing-enrollment-code` - b2b-error-missing-enrollment-code
+            * `b2b-invalid-basket` - b2b-invalid-basket
+            * `basket-empty` - basket-empty
+            * `profile-incomplete` - profile-incomplete
+            * `payment-pending-processing` - payment-pending-processing
+            * `payment-error` - payment-error
+        order_id:
+          type: integer
+          description: With a payment-pending-processing error, the ID of the order
+            being paid for.
+        missing_fields:
+          type: array
+          items:
+            type: string
+          description: With a profile-incomplete error, the profile fields to fix.
+        reason_code:
+          type: string
+          description: With an enroll-compliance-declined error, the support code
+            (CS_700).
+      required:
+      - error
     CheckoutPayload:
       type: object
       description: Serializes the payload for the checkout data.
@@ -5075,46 +5113,11 @@ components:
           default: 0
           description: If the order was automatically completed, the ID of the new
             order.
-        error:
-          readOnly: true
-          nullable: true
-          description: |-
-            Error message for the order, if there is one.
-
-            * `enroll-blocked` - enroll-blocked
-            * `enroll-compliance-declined` - enroll-compliance-declined
-            * `enroll-duplicated` - enroll-duplicated
-            * `course-non-upgradable` - course-non-upgradable
-            * `discount-invalid` - discount-invalid
-            * `b2b-error-missing-enrollment-code` - b2b-error-missing-enrollment-code
-            * `b2b-invalid-basket` - b2b-invalid-basket
-            * `basket-empty` - basket-empty
-            * `profile-incomplete` - profile-incomplete
-            * `payment-pending-processing` - payment-pending-processing
-            * `payment-error` - payment-error
-          oneOf:
-          - $ref: '#/components/schemas/ErrorEnum'
-          - $ref: '#/components/schemas/NullEnum'
-        missing_fields:
-          type: array
-          items:
-            type: string
-          readOnly: true
-          description: With a profile-incomplete error, the profile fields to fix.
-        reason_code:
-          type: string
-          readOnly: true
-          nullable: true
-          description: With an enroll-compliance-declined error, the support code
-            (CS_700).
       required:
-      - error
       - method
-      - missing_fields
       - no_checkout
       - order_id
       - payload
-      - reason_code
       - url
     CompanySizeEnum:
       enum:
