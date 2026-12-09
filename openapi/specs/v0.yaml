@@ -5078,8 +5078,8 @@ components:
           description: With a profile-incomplete error, the profile fields to fix.
         reason_code:
           type: string
-          description: With an enroll-compliance-declined error, the support code
-            (CS_700).
+          description: 'The support code: CS_700 with an enroll-compliance-declined
+            error, CS_701 with a profile-incomplete error.'
       required:
       - error
     CheckoutPayload:

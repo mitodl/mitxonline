@@ -3891,6 +3891,7 @@ def test_generate_checkout_payload_compliance_data_error(
             "profile_incomplete": True,
             "error": USER_MSG_TYPE_PROFILE_INCOMPLETE,
             "missing_fields": ["last_name"],
+            "reason_code": "CS_701",
         }
     assert not PendingOrder.objects.filter(purchaser=user).exists()
 

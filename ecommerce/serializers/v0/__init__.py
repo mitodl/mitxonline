@@ -1347,7 +1347,10 @@ class CheckoutErrorSerializer(serializers.Serializer):
     )
     reason_code = serializers.CharField(
         required=False,
-        help_text="With an enroll-compliance-declined error, the support code (CS_700).",
+        help_text=(
+            "The support code: CS_700 with an enroll-compliance-declined error, "
+            "CS_701 with a profile-incomplete error."
+        ),
     )
 
 

@@ -2149,6 +2149,7 @@ def test_start_checkout_with_incomplete_profile(
     assert resp.json() == {
         "error": USER_MSG_TYPE_PROFILE_INCOMPLETE,
         "missing_fields": ["city", "street_address_1"],
+        "reason_code": "CS_701",
     }
     mock_client.return_value.validate_export_compliance.assert_not_called()
 
