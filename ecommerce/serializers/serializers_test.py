@@ -348,8 +348,8 @@ def create_order_receipt(mocker, user, products, user_client):
     Sets up an order for use with the receipt serializer tests.
     """
     from ecommerce.api import (  # noqa: PLC0415
+        assess_basket_tax,
         generate_checkout_payload,
-        recalculate_basket_tax,
     )
 
     mocker.patch(
@@ -358,11 +358,10 @@ def create_order_receipt(mocker, user, products, user_client):
     )
     create_basket(user, products)
     # The cart has been taxed by the time the user checks out.
-    recalculate_basket_tax(Basket.objects.get(user=user))
-
     rf = RequestFactory()
     request = rf.get("/")
     request.user = user
+    assess_basket_tax(request, Basket.objects.get(user=user))
     request.session = {}
     checkout_payload = generate_checkout_payload(request)
 
@@ -624,7 +623,7 @@ def test_discount_serializer_runs_the_program_child_purchase_shape_rules():
 def test_order_serializers_include_tax(user, taxed_locale):
     """The order, line, and receipt serializers return the tax charged."""
 
-    from ecommerce.api import recalculate_basket_tax  # noqa: PLC0415
+    from ecommerce.api import assess_basket_tax  # noqa: PLC0415
     from ecommerce.serializers import v0 as v0_serializers  # noqa: PLC0415
     from location.constants import GEOLOCATION_TYPE_GEOIP  # noqa: PLC0415
     from location.dataclasses import UserCalculatedLocation  # noqa: PLC0415
@@ -637,7 +636,9 @@ def test_order_serializers_include_tax(user, taxed_locale):
         [UserCalculatedLocation("IN", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
     )
     basket.save()
-    recalculate_basket_tax(basket)
+    request = RequestFactory().get("/")
+    request.user = user
+    assess_basket_tax(request, basket)
     order = PendingOrder.create_from_basket(basket)
     # The receipt reads the payment transaction.
     TransactionFactory.create(order=order, amount=order.total_price_paid)

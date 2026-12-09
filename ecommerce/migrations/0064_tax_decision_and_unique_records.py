@@ -13,10 +13,10 @@ class Migration(migrations.Migration):
     operations = [
         migrations.AddField(
             model_name="basket",
-            name="tax_determined_on",
+            name="tax_assessed_on",
             field=models.DateTimeField(
                 blank=True,
-                help_text="When we decided whether, and at what rate, to tax the user.",
+                help_text="When we last assessed whether, and at what rate, to tax the user.",
                 null=True,
             ),
         ),
@@ -25,7 +25,7 @@ class Migration(migrations.Migration):
             name="tax_location_flag_version",
             field=models.ForeignKey(
                 blank=True,
-                help_text="The version of the LocationFlag whose rule decided it.",
+                help_text="The version of the LocationFlag whose rule decided the assessment.",
                 null=True,
                 on_delete=django.db.models.deletion.PROTECT,
                 related_name="+",
@@ -37,7 +37,7 @@ class Migration(migrations.Migration):
             name="tax_rate_version",
             field=models.ForeignKey(
                 blank=True,
-                help_text="The version of the TaxRate decided on; empty if not taxed.",
+                help_text="The version of the TaxRate last assessed; empty if not taxed.",
                 null=True,
                 on_delete=django.db.models.deletion.PROTECT,
                 related_name="+",
