@@ -1,5 +1,6 @@
 """Tests for the migrate_edx_data management command"""
 
+import json
 import ssl
 from datetime import UTC, datetime
 from io import StringIO
@@ -774,7 +775,7 @@ def test_handle_rejects_edxorg_only_type_for_platform(mocker):
     connect.assert_not_called()
 
 
-@pytest.mark.usefixtures("trino_settings")
+@pytest.mark.usefixtures("starrocks_settings")
 @pytest.mark.parametrize(
     ("method", "table", "expected_where"),
     [
@@ -842,7 +843,7 @@ def test_platform_course_runs_match_signatories(has_matching_signatory):
                 None,
                 None,
                 False,
-                [signatory_name],
+                json.dumps([signatory_name]),
             )
         ],
     )
@@ -962,7 +963,7 @@ def test_platform_program_certificates_apply_certificate_changed():
     assert certificate.is_revoked is True
 
 
-@pytest.mark.usefixtures("trino_settings")
+@pytest.mark.usefixtures("starrocks_settings")
 @pytest.mark.parametrize(
     ("platform", "revision_filter"),
     [
@@ -1114,7 +1115,7 @@ def test_course_runs_dry_run_does_not_write():
                 "course-v1:xPRO+PCC",
                 "Course",
                 f"course-v1:xPRO+PCC+{run}",
-                [signatory.name],
+                json.dumps([signatory.name]),
             )
             for run in ["R1", "R2"]
         ],
