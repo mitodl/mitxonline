@@ -23,6 +23,20 @@ def test_cms_signin_redirect_to_site_signin(client):
     assert response.url == expected_redirect
 
 
+def test_create_account_redirects_anonymous_user_to_login(client):
+    """The old /create-account/ entry point sends anonymous users to the gateway login"""
+    response = client.get("/create-account/", follow=False)
+    assert response.status_code == 302
+    assert response.url == "/login/?next=http%3A//testserver/dashboard/"
+
+
+def test_create_account_redirects_signed_in_user_to_dashboard(user_client):
+    """The old /create-account/ entry point sends signed-in users to the dashboard"""
+    response = user_client.get("/create-account/", follow=False)
+    assert response.status_code == 302
+    assert response.url == reverse("user-dashboard")
+
+
 @pytest.mark.parametrize("url_name", ["user-dashboard", "staff-dashboard"])
 def test_never_cache_views(staff_client, url_name):
     """

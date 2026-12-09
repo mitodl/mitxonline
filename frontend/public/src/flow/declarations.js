@@ -9,7 +9,6 @@ declare type Settings = {
   environment: string,
   gtmTrackingID: ?string,
   gaTrackingID: ?string,
-  recaptchaKey: ?string,
   support_email: string,
   features: {
     enable_multiple_cart_items?: boolean
@@ -24,7 +23,6 @@ declare type Settings = {
   posthog_api_token: ?string,
   posthog_api_host: ?string,
   unified_ecommerce_url: ?string,
-  oidc_login_url: ?string,
   mit_learn_terms_url: ?string,
   mit_learn_privacy_url: ?string,
   mit_learn_honor_code_url: ?string,
