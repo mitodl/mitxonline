@@ -355,7 +355,6 @@ env = [
   "AWS_SECRET_ACCESS_KEY=",
   "AWS_STORAGE_BUCKET_NAME=",
   "CELERY_TASK_ALWAYS_EAGER=True",
-  "D:DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres",  # pragma: allowlist secret
   "DEBUG=False",
   "DJANGO_SETTINGS_MODULE=main.settings",
   "GOOGLE_DOMAIN_VERIFICATION_TAG_VALUE=",
@@ -386,13 +385,17 @@ env = [
   "OPENEDX_API_CLIENT_SECRET=fake_client_secret",
   "OPENEDX_SERVICE_WORKER_API_TOKEN=fake_service_worker_token",
   "SENTRY_DSN=",
-  "D:REDIS_URL=redis://localhost:6379/4",
   "RECAPTCHA_SITE_KEY=",
   "RECAPTCHA_SECRET_KEY=",
   "POSTHOG_ENABLED=True",
   "SECRET_KEY=local_unsafe_key",  # pragma: allowlist secret
   "UAI_MITOL_HUBSPOT_API_PRIVATE_TOKEN=",
   "MITOL_PAYMENT_GATEWAY_STRIPE_API_KEY=not-a-real-key",
+  # The entries above override the caller's environment. pytest-env's D: prefix
+  # sets a variable only if it is unset, so whatever runs the suite (CI, docker
+  # compose, a test pod) can point these at its own services.
+  "D:DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres",  # pragma: allowlist secret
+  "D:REDIS_URL=redis://localhost:6379/4",
 ]
 markers = [
   "dont_mock_enrollments",
