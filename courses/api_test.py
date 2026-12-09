@@ -6108,6 +6108,7 @@ def test_pull_course_modes(mocker, no_initial_modes):
         ("has_certificate", False),
         ("non_live_program", False),
         ("certificates_disabled", False),
+        ("no_progress", False),
     ],
 )
 def test_get_eligible_program_certificate_candidates(scenario, should_include):
@@ -6130,6 +6131,9 @@ def test_get_eligible_program_certificate_candidates(scenario, should_include):
     )
     if scenario == "has_certificate":
         ProgramCertificateFactory.create(user=enrollment.user, program=program)
+    if scenario != "no_progress":
+        # Only learners with some earned credit can newly qualify
+        CourseRunGradeFactory.create(user=enrollment.user, passed=True)
 
     ids = list(qs.values_list("id", flat=True))
     if should_include:
@@ -6218,16 +6222,14 @@ def test_generate_missing_program_certificates_failure_isolation(mock_upsert, mo
     """
     mocker.patch("hubspot_sync.task_helpers.sync_hubspot_user")
 
-    ProgramEnrollmentFactory.create(
-        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
-        active=True,
-        program=ProgramFactory.create(live=True),
-    )
-    ProgramEnrollmentFactory.create(
-        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
-        active=True,
-        program=ProgramFactory.create(live=True),
-    )
+    for _ in range(2):
+        enrollment = ProgramEnrollmentFactory.create(
+            enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
+            active=True,
+            program=ProgramFactory.create(live=True),
+        )
+        # Candidates need some earned credit to be evaluated
+        CourseRunGradeFactory.create(user=enrollment.user, passed=True)
 
     call_count = 0
 

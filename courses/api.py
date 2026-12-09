@@ -2349,6 +2349,10 @@ def get_eligible_program_certificate_candidates():
     Filters applied:
     - Enrollment is active (any mode)
     - Program is live and has certificates enabled
+    - The learner holds at least one unrevoked course run certificate, passing
+      grade or program certificate. Nothing counts toward a program otherwise,
+      and every enrollment is now a candidate regardless of mode, so this keeps
+      the nightly job from evaluating learners who cannot qualify.
     - No existing ProgramCertificate (including revoked) for the same user+program pair
 
     The queryset is ordered by primary key for stable pk-windowed batching and
@@ -2362,11 +2366,28 @@ def get_eligible_program_certificate_candidates():
         program_id=OuterRef("program_id"),
     )
 
+    has_progress = (
+        Exists(
+            CourseRunCertificate.objects.filter(
+                user_id=OuterRef("user_id"), is_revoked=False
+            )
+        )
+        | Exists(
+            CourseRunGrade.objects.filter(user_id=OuterRef("user_id"), passed=True)
+        )
+        | Exists(
+            ProgramCertificate.objects.filter(
+                user_id=OuterRef("user_id"), is_revoked=False
+            )
+        )
+    )
+
     return (
         ProgramEnrollment.objects.filter(
             program__live=True,
             program__certificates_disabled=False,
         )
+        .filter(has_progress)
         .annotate(has_program_cert=Exists(existing_cert))
         .filter(has_program_cert=False)
         .select_related("user", "program")
