@@ -1175,6 +1175,8 @@ def test_checkout_product_cart(  # noqa: PLR0913
     if cart_empty:
         assert resp.data == expected_message
     else:
+        # The cart locates and taxes the basket, so compare with what it saved.
+        basket.refresh_from_db()
         assert_drf_json_equal(resp.json(), BasketWithProductSerializer(basket).data)
 
 
@@ -1362,6 +1364,8 @@ def test_checkout_cart_anonymous(
     if cart_empty:
         assert resp.data == expected_message
     else:
+        # The cart locates and taxes the basket, so compare with what it saved.
+        basket.refresh_from_db()
         assert_drf_json_equal(resp.json(), BasketWithProductSerializer(basket).data)
 
 
@@ -1820,7 +1824,9 @@ def test_checkout_interstitial_location_changed(
     taxed differently, goes back to the cart to see it, and no order is made.
     """
     basket = create_basket_with_product(user, products[0])
-    api.recalculate_basket_tax(basket)
+    request = RequestFactory().get("/")
+    request.user = user
+    api.assess_basket_tax(request, basket)
     assert basket.tax_rate_version_id is not None
     settings.LOCATION_FORCE_COUNTRY = "US"
 

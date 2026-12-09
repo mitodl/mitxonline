@@ -788,6 +788,8 @@ class CheckoutApiViewSet(ViewSet):
         if request.user.is_authenticated:
             api.apply_user_discounts(basket)
 
+        api.assess_basket_tax(request, basket)
+
         return Response(BasketWithProductSerializer(basket).data)
 
     @action(

@@ -416,6 +416,77 @@ def test_get_basket(user_drf_client, user, purchasable_object_factory, expected_
     assert_matches_openapi_response(resp, "/api/v0/baskets/{id}/", "get")
 
 
+def test_get_basket_taxes_the_basket_as_the_user_is_now(
+    user_drf_client, user, taxed_locale
+):
+    """
+    Viewing the cart works out its tax at today's rate, however long the basket
+    has been sitting.
+    """
+    basket = BasketFactory.create(user=user)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    url = reverse("v0:baskets_api-detail", args=[basket.id])
+
+    resp = user_drf_client.get(url)
+
+    assert resp.json()["tax_amount"] == "18.00"
+    assert resp.json()["grand_total"] == "118.00"
+    assert_matches_openapi_response(resp, "/api/v0/baskets/{id}/", "get")
+
+    taxed_locale.tax_rate = Decimal(20)
+    taxed_locale.save()
+
+    resp = user_drf_client.get(url)
+
+    assert resp.json()["tax_amount"] == "20.00"
+    assert resp.json()["grand_total"] == "120.00"
+
+
+@pytest.mark.skip_nplusone_check
+def test_list_baskets_taxes_the_basket(user_drf_client, user, taxed_locale):
+    """The basket list is taxed like a single basket."""
+    basket = BasketFactory.create(user=user)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+
+    resp = user_drf_client.get(reverse("v0:baskets_api-list"))
+
+    assert [b["tax_amount"] for b in resp.json()] == ["18.00"]
+
+
+def test_create_basket_from_product_taxes_the_basket(user_drf_client, taxed_locale):
+    """Adding a product answers with the basket as it would be charged."""
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+
+    resp = user_drf_client.post(
+        reverse("v0:baskets_api-create_from_product", args=[product.id])
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["tax_amount"] == "18.00"
+    assert resp.json()["grand_total"] == "118.00"
+
+
+def test_add_discount_taxes_the_discounted_price(user_drf_client, user, taxed_locale):
+    """A discount code's response taxes the price after the discount."""
+    basket = BasketFactory.create(user=user)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    discount = UnlimitedUseDiscountFactory.create(
+        amount=50, discount_type=DISCOUNT_TYPE_PERCENT_OFF
+    )
+
+    resp = _post_discount_code(user_drf_client, discount.discount_code)
+
+    assert resp.json()["tax_amount"] == "9.00"
+    assert resp.json()["grand_total"] == "59.00"
+
+
 def test_get_basket_course_without_cms_page(user_drf_client, user):
     """A course with no CMS page sends `page` as null, which the spec allows."""
     basket = BasketFactory.create(user=user)
@@ -721,8 +792,10 @@ def test_add_discount_to_basket(
 
     resp = _post_discount_code(user_drf_client, new_discount.discount_code)
 
-    # Re-taxing the basket takes the lock again (a no-op inside the transaction).
-    select_for_update_spy.assert_called()
+    # Three locks, all in this one transaction: establishing the basket, deciding
+    # the discount (apply_discount_to_basket), and assessing the tax for the
+    # response. Dropping the lock around the decision would make it two.
+    assert select_for_update_spy.call_count == 3
     assert resp.status_code == 200
     assert resp.json()["discount_result"] == expected
     assert_drf_json_equal(

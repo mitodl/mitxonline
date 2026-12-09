@@ -154,7 +154,9 @@ class Product(TimestampedModel):
         )
 
 
-@reversion.register()
+# ignore_duplicates: saving a rate with no changes writes no version, so
+# checkout only sees a new rate version when the rate really changed.
+@reversion.register(exclude=("created_on", "updated_on"), ignore_duplicates=True)
 class TaxRate(SoftDeleteTimestampedModel, ValidateOnSaveMixin):
     """
     The tax we charge for a locale.
@@ -295,12 +297,12 @@ class Basket(TimestampedModel, UserLocationModel):
     user = models.OneToOneField(
         User, on_delete=models.CASCADE, related_name="basket", null=True, blank=True
     )
-    # What was decided about the user's tax (see recalculate_basket_tax). Kept
-    # here, not just on the items' tax records, so it outlasts the items.
-    tax_determined_on = models.DateTimeField(
+    # What the user was last shown about their tax (see assess_basket_tax).
+    # Kept here, not just on the items' tax records, so it outlasts the items.
+    tax_assessed_on = models.DateTimeField(
         null=True,
         blank=True,
-        help_text="When we decided whether, and at what rate, to tax the user.",
+        help_text="When we last assessed whether, and at what rate, to tax the user.",
     )
     tax_rate_version = models.ForeignKey(
         "reversion.Version",
@@ -308,7 +310,7 @@ class Basket(TimestampedModel, UserLocationModel):
         related_name="+",
         null=True,
         blank=True,
-        help_text="The version of the TaxRate decided on; empty if not taxed.",
+        help_text="The version of the TaxRate last assessed; empty if not taxed.",
     )
     tax_location_flag_version = models.ForeignKey(
         "reversion.Version",
@@ -316,11 +318,11 @@ class Basket(TimestampedModel, UserLocationModel):
         related_name="+",
         null=True,
         blank=True,
-        help_text="The version of the LocationFlag whose rule decided it.",
+        help_text="The version of the LocationFlag whose rule decided the assessment.",
     )
 
     TAX_DECISION_FIELDS = (
-        "tax_determined_on",
+        "tax_assessed_on",
         "tax_rate_version_id",
         "tax_location_flag_version_id",
     )

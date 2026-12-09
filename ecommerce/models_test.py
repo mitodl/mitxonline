@@ -2451,9 +2451,13 @@ def test_create_from_basket_copies_tax(user, taxed_locale):
         [UserCalculatedLocation("IN", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
     )
     basket.save()
-    from ecommerce.api import recalculate_basket_tax  # noqa: PLC0415
+    from django.test import RequestFactory  # noqa: PLC0415
 
-    recalculate_basket_tax(basket)
+    from ecommerce.api import assess_basket_tax  # noqa: PLC0415
+
+    request = RequestFactory().get("/")
+    request.user = user
+    assess_basket_tax(request, basket)
     version = item.taxes.get().tax_rate_version
 
     # The rate changes before checkout; the order keeps the basket's version.

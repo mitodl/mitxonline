@@ -3,9 +3,8 @@
 import pytest
 from django.contrib.auth.models import AnonymousUser
 from django.test import RequestFactory
-from mitol.common.utils.datetime import now_in_utc
 
-from ecommerce.constants import BASKET_UPDATE_ADD_ITEM, BASKET_UPDATE_CHECKOUT
+from ecommerce.constants import BASKET_UPDATE_ADD_ITEM
 from ecommerce.dataclasses import BasketUpdate
 from ecommerce.factories import BasketFactory, ProductFactory
 from ecommerce.hooks.basket_location import BasketLocation
@@ -111,31 +110,3 @@ def test_basket_location_hook_lookup_error(mocker, user, caplog):
     assert basket.location_source == GEOLOCATION_TYPE_NONE
     assert basket.location_determined_on is not None
     assert f"Couldn't determine the location for basket {basket.id}" in caplog.text
-
-
-def test_basket_location_hook_checkout(mocker, user):
-    """At checkout the hook leaves the basket alone: checkout locates it itself."""
-
-    mock_locate = mocker.patch(
-        "location.api.determine_user_location",
-        return_value=[UserCalculatedLocation("IN", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")],
-    )
-    basket = BasketFactory.create(
-        user=user,
-        located=False,
-        location_country_code="US",
-        location_source=GEOLOCATION_TYPE_GEOIP,
-        location_determined_on=now_in_utc(),
-    )
-    request = RequestFactory().get("/")
-    request.user = user
-
-    BasketLocation().basket_pre_update(
-        request=request,
-        basket=basket,
-        update=BasketUpdate(operation=BASKET_UPDATE_CHECKOUT),
-    )
-
-    basket.refresh_from_db()
-    mock_locate.assert_not_called()
-    assert basket.location_country_code == "US"

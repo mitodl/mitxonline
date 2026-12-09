@@ -54,6 +54,7 @@ from courses.utils import is_uai_course_run, is_uai_program, is_xpro_course_run
 from ecommerce.api import (
     add_product_to_basket,
     apply_discount_to_basket,
+    assess_basket_tax,
     establish_basket,
     establish_basket_for_request,
     generate_checkout_payload,
@@ -205,6 +206,21 @@ class BasketViewSet(ReadOnlyModelViewSet):
 
         return Basket.objects.filter(user=self.request.user).all()
 
+    def get_object(self):
+        """Return the basket, taxed as the user is now."""
+
+        basket = super().get_object()
+        assess_basket_tax(self.request, basket)
+        return basket
+
+    def list(self, request, *args, **kwargs):
+        """List the user's baskets, each taxed as the user is now."""
+
+        queryset = self.filter_queryset(self.get_queryset())
+        for basket in queryset:
+            assess_basket_tax(request, basket)
+        return super().list(request, *args, **kwargs)
+
 
 _AddDiscountErrorSerializer = inline_serializer(
     name="AddDiscountError", fields={"error": serializers.CharField()}
@@ -275,6 +291,7 @@ def add_discount_to_basket(request):
         result = apply_discount_to_basket(basket, discount)
         if result == DiscountApplication.NOT_VALID:
             return not_found
+        assess_basket_tax(request, basket)
         data = AddDiscountResponseSerializer(
             basket, context={"discount_result": result}
         ).data
@@ -390,6 +407,8 @@ def _create_basket_from_product(
             if request.user.is_authenticated
             else "checkout-anonymous"
         )
+
+    assess_basket_tax(request, basket)
 
     return Response(
         BasketWithProductSerializer(basket).data,
@@ -568,6 +587,8 @@ def create_basket_with_products(request):
 
     if checkout:
         return redirect("checkout_interstitial_page")
+
+    assess_basket_tax(request, basket)
 
     return Response(
         BasketWithProductSerializer(basket).data,
