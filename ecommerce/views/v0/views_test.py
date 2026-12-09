@@ -1968,40 +1968,54 @@ def test_start_checkout_with_discounts(user, user_drf_client, products):
     assert order.state == OrderStatus.PENDING
 
 
-@pytest.mark.parametrize("payment_in_progress", [True, False])
-def test_start_checkout_refused_by_earlier_checkout(
-    mocker, user, user_drf_client, payment_in_progress
-):
+def test_start_checkout_payment_in_progress(mocker, user, user_drf_client):
     """
-    Checkout refused because of an earlier Stripe checkout returns a 400 with
-    the error, and the order being paid for when that's the reason.
+    Checkout refused because an earlier order is being paid for returns a 400
+    naming that order.
     """
 
     paid_order = OrderFactory.create(purchaser=user, state=OrderStatus.PENDING)
     mocker.patch(
         "ecommerce.views.v0.generate_checkout_payload",
-        return_value=(
-            {
-                "payment_in_progress": True,
-                "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
-                "order": paid_order,
-                "order_id": paid_order.id,
-            }
-            if payment_in_progress
-            else {"checkout_unavailable": True, "error": USER_MSG_TYPE_PAYMENT_ERROR}
-        ),
+        return_value={
+            "payment_in_progress": True,
+            "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+            "order": paid_order,
+            "order_id": paid_order.id,
+        },
     )
 
     resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 400
-    if payment_in_progress:
-        assert resp.json() == {
-            "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
-            "order_id": paid_order.id,
-        }
-    else:
-        assert resp.json() == {"error": USER_MSG_TYPE_PAYMENT_ERROR}
+    assert resp.json() == {
+        "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+        "order_id": paid_order.id,
+    }
+    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
+
+
+@pytest.mark.parametrize(
+    ("refusal", "expected_status"),
+    [("checkout_unavailable", 502), ("order_cancelled", 409)],
+)
+def test_start_checkout_payment_error_status(
+    mocker, user_drf_client, refusal, expected_status
+):
+    """
+    A payment error isn't a bad request: Stripe being unreachable is a 502,
+    and the order being cancelled while its payment page opened is a 409.
+    """
+
+    mocker.patch(
+        "ecommerce.views.v0.generate_checkout_payload",
+        return_value={refusal: True, "error": USER_MSG_TYPE_PAYMENT_ERROR},
+    )
+
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
+
+    assert resp.status_code == expected_status
+    assert resp.json() == {"error": USER_MSG_TYPE_PAYMENT_ERROR}
     assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
 
 

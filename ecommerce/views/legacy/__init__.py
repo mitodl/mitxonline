@@ -1306,7 +1306,10 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_BASKET_EMPTY},
             )
-        if "checkout_unavailable" in checkout_payload:
+        if (
+            "checkout_unavailable" in checkout_payload
+            or "order_cancelled" in checkout_payload
+        ):
             return redirect_with_user_message(
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_PAYMENT_ERROR},

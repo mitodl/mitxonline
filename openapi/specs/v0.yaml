@@ -2392,7 +2392,21 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CheckoutError'
-          description: ''
+          description: The checkout was refused; `error` says why.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutError'
+          description: The order was cancelled while its payment page was being opened,
+            by a newer checkout or by staff. Checking out again starts a new order.
+        '502':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutError'
+          description: Stripe couldn't be reached to close an earlier payment page,
+            so no new one was opened. Try again later.
   /api/v0/baskets/clear/:
     delete:
       operationId: baskets_clear_destroy

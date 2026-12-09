@@ -576,7 +576,25 @@ def clear_basket(request):
     request=None,
     responses={
         200: CheckoutPayloadSerializer,
-        400: CheckoutErrorSerializer,
+        400: OpenApiResponse(
+            CheckoutErrorSerializer,
+            description="The checkout was refused; `error` says why.",
+        ),
+        409: OpenApiResponse(
+            CheckoutErrorSerializer,
+            description=(
+                "The order was cancelled while its payment page was being "
+                "opened, by a newer checkout or by staff. Checking out again "
+                "starts a new order."
+            ),
+        ),
+        502: OpenApiResponse(
+            CheckoutErrorSerializer,
+            description=(
+                "Stripe couldn't be reached to close an earlier payment page, "
+                "so no new one was opened. Try again later."
+            ),
+        ),
     },
 )
 @api_view(["POST"])
@@ -590,13 +608,16 @@ def checkout_basket(request):
     """
 
     payload = generate_checkout_payload(request)
-    if "error" in payload:
-        return Response(
-            CheckoutErrorSerializer(payload).data,
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+    if "error" not in payload:
+        return Response(CheckoutPayloadSerializer(payload).data)
 
-    return Response(CheckoutPayloadSerializer(payload).data)
+    if "checkout_unavailable" in payload:
+        refusal_status = status.HTTP_502_BAD_GATEWAY
+    elif "order_cancelled" in payload:
+        refusal_status = status.HTTP_409_CONFLICT
+    else:
+        refusal_status = status.HTTP_400_BAD_REQUEST
+    return Response(CheckoutErrorSerializer(payload).data, status=refusal_status)
 
 
 class ProductsPagination(LimitOffsetPagination):

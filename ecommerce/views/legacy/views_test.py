@@ -2454,15 +2454,16 @@ def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):
     )
 
 
-def test_checkout_interstitial_checkout_unavailable(mocker, user_client):
-    """A learner whose earlier checkout couldn't be checked goes back to the cart."""
+@pytest.mark.parametrize("refusal", ["checkout_unavailable", "order_cancelled"])
+def test_checkout_interstitial_payment_error(mocker, user_client, refusal):
+    """
+    A learner whose earlier checkout couldn't be checked, or whose order was
+    cancelled while its payment page opened, goes back to the cart.
+    """
 
     mocker.patch(
         "ecommerce.api.generate_checkout_payload",
-        return_value={
-            "checkout_unavailable": True,
-            "error": USER_MSG_TYPE_PAYMENT_ERROR,
-        },
+        return_value={refusal: True, "error": USER_MSG_TYPE_PAYMENT_ERROR},
     )
 
     resp = user_client.get(reverse("checkout_interstitial_page"))

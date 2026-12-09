@@ -4535,7 +4535,7 @@ def test_generate_checkout_payload_cancelled_during_start_payment(
 
     order = Order.objects.get(purchaser=user)
     assert payload == {
-        "checkout_unavailable": True,
+        "order_cancelled": True,
         "error": USER_MSG_TYPE_PAYMENT_ERROR,
     }
     assert order.transactions.filter(
@@ -4588,7 +4588,7 @@ def test_generate_checkout_payload_superseded_while_opening(mocker, user, produc
 
     first_order = Order.objects.filter(purchaser=user).order_by("id").first()
     assert payload == {
-        "checkout_unavailable": True,
+        "order_cancelled": True,
         "error": USER_MSG_TYPE_PAYMENT_ERROR,
     }
     assert first_order.state == OrderStatus.CANCELED

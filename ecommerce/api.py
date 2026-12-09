@@ -453,7 +453,7 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
         if not still_pending:
             expire_cancelled_stripe_checkout.delay(order.id)
             return {
-                "checkout_unavailable": True,
+                "order_cancelled": True,
                 "error": USER_MSG_TYPE_PAYMENT_ERROR,
             }
 
