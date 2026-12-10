@@ -174,7 +174,10 @@ class StaffDashboardUserSerializer(serializers.ModelSerializer):
 class UserSerializer(serializers.ModelSerializer):
     """Serializer for users"""
 
-    # Keycloak owns the email and username lifecycle, so neither is writable here
+    # Keycloak owns the email, and the Open edX username is set when the Open edX
+    # user is provisioned, so neither is writable here.
+    # allow_null makes an anonymous user (no email attribute) serialize as
+    # "email": null; without it DRF omits the read-only field entirely.
     email = serializers.EmailField(read_only=True, allow_null=True)
     username = serializers.CharField(
         source="edx_username",
