@@ -2260,12 +2260,11 @@ def test_apply_discount_to_basket_refuses_finaid_without_the_flag(user):
     assert basket.discounts.count() == 0
 
 
-def test_get_auto_apply_discounts(user):  # noqa: PLR0915
+def test_get_auto_apply_discounts(user):
     """
     Test that the auto-apply discount function works as expected.
 
     Depending on what the user's basket has in it, we should get back any of:
-    - User discounts (if there's any assigned)
     - Financial assistance tier discount (if the user has finaid)
     - Discounts marked as "automatic"
     - Nothing, if none of these apply
@@ -2310,25 +2309,24 @@ def test_get_auto_apply_discounts(user):  # noqa: PLR0915
         "id", flat=True
     )
 
-    # attach the user, we should see both it and the auto product ones now
+    # a UserDiscount is an allow list, not an assignment: it doesn't make the
+    # discount apply by itself
     UserDiscount.objects.create(discount=plain_attached_user_discount, user=user)
-    plain_attached_user_discount.save()
 
     discounts = get_auto_apply_discounts_for_basket(basket.id)
 
-    assert discounts.count() == 2
-    assert plain_discount.id not in discounts.all().values_list("id", flat=True)
-    assert plain_attached_user_discount.id in discounts.all().values_list(
+    assert discounts.count() == 1
+    assert plain_attached_user_discount.id not in discounts.all().values_list(
         "id", flat=True
     )
 
-    # make the regular one auto too - now we should have 3
+    # make the regular one auto too - now we should have 2
     plain_discount.automatic = True
     plain_discount.save()
 
     discounts = get_auto_apply_discounts_for_basket(basket.id)
 
-    assert discounts.count() == 3
+    assert discounts.count() == 2
     assert plain_discount.id in discounts.all().values_list("id", flat=True)
 
     # add some financial assistance discounts
@@ -2342,13 +2340,13 @@ def test_get_auto_apply_discounts(user):  # noqa: PLR0915
 
     discounts = get_auto_apply_discounts_for_basket(basket.id)
 
-    assert discounts.count() == 4
+    assert discounts.count() == 3
     assert finaid_tier.discount.id in discounts.all().values_list("id", flat=True)
 
     # test with a new basket and a new product, but for the same user
-    # we should get the plain discount and the user discount. we should _also_
-    # get the product discount, because the discount itself is automatic (but
-    # it won't apply, because it won't be valid)
+    # we should get the plain discount. we should _also_ get the product
+    # discount, because the discount itself is automatic (but it won't apply,
+    # because it won't be valid)
 
     new_product = ProductFactory.create()
     basket.delete()
@@ -2357,11 +2355,8 @@ def test_get_auto_apply_discounts(user):  # noqa: PLR0915
 
     discounts = get_auto_apply_discounts_for_basket(basket.id)
 
-    assert discounts.count() == 3
+    assert discounts.count() == 2
     assert plain_discount.id in discounts.all().values_list("id", flat=True)
-    assert plain_attached_user_discount.id in discounts.all().values_list(
-        "id", flat=True
-    )
     assert plain_attached_product_discount.id in discounts.all().values_list(
         "id", flat=True
     )
@@ -2505,24 +2500,35 @@ def test_quote_user_price_breaks_a_price_tie_on_the_lowest_discount_id(user):
     assert quote.price == Decimal("70.00")
 
 
-def test_quote_user_price_considers_every_user_tied_discount(user):
+def test_quote_user_price_ignores_a_user_discount_that_is_not_automatic(user):
     """
-    Checkout's auto-apply queryset offers every user-tied discount the learner
-    holds, so a second, cheaper UserDiscount row beats the first.
+    A UserDiscount only allows the learner to redeem the discount; it doesn't
+    offer it, so a non-automatic discount isn't quoted.
     """
     product = ProductFactory.create(price=Decimal("100.00"))
-    dearer = UnlimitedUseDiscountFactory.create(
-        amount=10, discount_type=DISCOUNT_TYPE_PERCENT_OFF
-    )
-    cheaper = UnlimitedUseDiscountFactory.create(
+    discount = UnlimitedUseDiscountFactory.create(
         amount=40, discount_type=DISCOUNT_TYPE_PERCENT_OFF
     )
-    UserDiscount.objects.create(discount=dearer, user=user)
-    UserDiscount.objects.create(discount=cheaper, user=user)
+    UserDiscount.objects.create(discount=discount, user=user)
 
     quote = quote_user_price(product, user)
 
-    assert quote.discount == cheaper
+    assert quote.discount is None
+    assert quote.price == Decimal("100.00")
+
+
+def test_quote_user_price_quotes_an_automatic_the_learner_is_allowed(user):
+    """An automatic discount whose allow list names the learner is quoted."""
+    product = ProductFactory.create(price=Decimal("100.00"))
+    discount = UnlimitedUseDiscountFactory.create(
+        automatic=True, amount=40, discount_type=DISCOUNT_TYPE_PERCENT_OFF
+    )
+    UserDiscount.objects.create(discount=discount, user=user)
+    UserDiscount.objects.create(discount=discount, user=UserFactory.create())
+
+    quote = quote_user_price(product, user)
+
+    assert quote.discount == discount
     assert quote.price == Decimal("60.00")
 
 
@@ -2851,8 +2857,8 @@ def test_claim_anonymous_basket_discards_existing_user_basket(user):
     assert not Basket.objects.filter(pk=existing_basket.pk).exists()
 
 
-def test_claim_anonymous_basket_applies_user_discount_after_conversion(user):
-    """Test that a pre-assigned user discount is applied once the basket is claimed"""
+def test_claim_anonymous_basket_does_not_apply_user_discount_after_conversion(user):
+    """A UserDiscount is an allow list, so claiming a basket doesn't apply it"""
     product = ProductFactory.create()
     discount = UnlimitedUseDiscountFactory.create()
     UserDiscount.objects.create(discount=discount, user=user)
@@ -2871,12 +2877,9 @@ def test_claim_anonymous_basket_applies_user_discount_after_conversion(user):
 
     claimed = claim_anonymous_basket(claim_request)
 
-    assert (
-        BasketDiscount.objects.filter(
-            redeemed_basket=claimed, redeemed_discount=discount
-        ).count()
-        == 1
-    )
+    assert not BasketDiscount.objects.filter(
+        redeemed_basket=claimed, redeemed_discount=discount
+    ).exists()
 
 
 def test_cull_anonymous_baskets(settings, user):
@@ -3485,10 +3488,10 @@ def test_retrieve_pending_cs_orders(mocker, test_type):
         assert len(cancelled.keys()) == (0 if test_type == "completed" else 1)
 
 
-def test_apply_user_discounts_validates_against_the_whole_basket(
+def test_apply_discount_validates_against_the_whole_basket(
     paid_amount_off_source,
 ):
-    """A user discount linked to the second basket item is applied, not refused against the first."""
+    """A discount linked to the second basket item is applied, not refused against the first."""
     basket = Basket.objects.create(user=paid_amount_off_source.user)
     BasketItem.objects.create(
         basket=basket, product=ProductFactory.create(), quantity=1
@@ -3500,7 +3503,7 @@ def test_apply_user_discounts_validates_against_the_whole_basket(
         user=paid_amount_off_source.user, discount=paid_amount_off_source.discount
     )
 
-    apply_user_discounts(basket)
+    apply_discount_to_basket(basket, paid_amount_off_source.discount)
 
     assert basket.discounts.get().redeemed_discount == paid_amount_off_source.discount
 
@@ -3522,7 +3525,7 @@ def test_revalidation_passes_a_resolvable_program_child_purchase_discount(
         user=paid_amount_off_source.user, discount=paid_amount_off_source.discount
     )
 
-    apply_user_discounts(basket)
+    apply_discount_to_basket(basket, paid_amount_off_source.discount)
 
     assert basket.discounts.get().redeemed_discount == paid_amount_off_source.discount
     assert check_basket_discounts_for_validity(basket) is True
@@ -4656,3 +4659,40 @@ def test_generate_checkout_payload_cybersource_skips_supersede(mocker, user, pro
 
     assert payload == mock_start_payment.return_value
     mock_supersede.assert_not_called()
+
+
+def test_user_discount_is_an_allow_list(user):
+    """With UserDiscount rows, only those users may redeem the discount."""
+    discount = UnlimitedUseDiscountFactory.create()
+    other = UserFactory.create()
+    stranger = UserFactory.create()
+    product = ProductFactory.create()
+    basket = Basket.objects.create(user=user)
+    BasketItem.objects.create(basket=basket, product=product, quantity=1)
+
+    # no rows: open to everyone
+    assert discount.is_redeemable_by(user)
+
+    UserDiscount.objects.create(discount=discount, user=other)
+
+    assert not discount.is_redeemable_by(user)
+    assert not discount.is_redeemable_by(stranger)
+    assert not discount.is_redeemable_by(AnonymousUser())
+    assert discount.is_redeemable_by(other)
+    assert apply_discount_to_basket(basket, discount) == DiscountApplication.NOT_VALID
+
+    UserDiscount.objects.create(discount=discount, user=user)
+
+    assert apply_discount_to_basket(basket, discount) == DiscountApplication.APPLIED
+
+
+def test_user_discount_is_not_applied_automatically(user):
+    """A UserDiscount alone doesn't put the discount in the learner's basket."""
+    discount = UnlimitedUseDiscountFactory.create()
+    UserDiscount.objects.create(discount=discount, user=user)
+    basket = Basket.objects.create(user=user)
+    BasketItem.objects.create(basket=basket, product=ProductFactory.create())
+
+    apply_user_discounts(basket)
+
+    assert not basket.discounts.exists()

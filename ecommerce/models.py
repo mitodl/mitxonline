@@ -542,6 +542,23 @@ class Discount(TimestampedModel):
         """Returns True if the discount has been redeemed"""
         return DiscountRedemption.objects.filter(redeemed_discount=self).exists()
 
+    def is_user_allowed(self, user: User | None) -> bool:
+        """
+        Whether ``user`` is on this discount's allow list.
+
+        A discount with no UserDiscount rows is open to everyone. Once it has
+        any, only the users named by them may redeem it, and an anonymous or
+        missing user may not.
+        """
+        allowed = self.user_discount_discount.all()
+        if not allowed.exists():
+            return True
+        return bool(
+            user is not None
+            and user.is_authenticated
+            and allowed.filter(user=user).exists()
+        )
+
     def is_redeemable_by(self, user: User, products: Iterable[Product] | None = None):
         """
         Whether ``user`` may redeem this discount. See eligibility_for.
@@ -565,7 +582,8 @@ class Discount(TimestampedModel):
         Enforces the redemption rules for a given discount: whether its type is
         learner-redeemable at all, whether it is inside its date window, whether
         this user is in the contract the code belongs to (if it is one), how
-        often it may be redeemed, and — for a program-child-purchase redemption
+        often it may be redeemed, whether this user is on the discount's allow
+        list (UserDiscount rows, if it has any), and — for a program-child-purchase redemption
         — whether this user still holds an unconsumed qualifying purchase for
         one of the products in hand.
 
@@ -604,6 +622,9 @@ class Discount(TimestampedModel):
             and user.is_authenticated
             and user.b2b_contracts.filter(pk=self.b2b_contract_id).exists()
         ):
+            return None
+
+        if not self.is_user_allowed(user):
             return None
 
         if (
@@ -679,10 +700,10 @@ class Discount(TimestampedModel):
         """
         Check if the discount is valid for the basket.
 
-        Performs the finaid gate and user-tied-discount checks, then delegates
-        product scope to check_validity_with_products and the redemption-limit,
-        date-window and program-child-purchase eligibility rules to
-        is_redeemable_by.
+        Performs the finaid gate, then delegates
+        product scope to check_validity_with_products and the allow list,
+        redemption-limit, date-window and program-child-purchase eligibility
+        rules to is_redeemable_by.
 
         Financial assistance discounts are excluded by default, because this
         check is used for discount codes that are submitted by the user, and
@@ -699,26 +720,11 @@ class Discount(TimestampedModel):
 
         """
 
-        def _discount_user_has_discount() -> bool:
-            """
-            Check if the discount is associated with the basket's user.
-
-            Returns:
-                bool: True if the discount is associated with the basket's user,
-                or not associated with any user.
-            """
-            return (
-                self.user_discount_discount.count() == 0
-                or self.user_discount_discount.filter(user=basket.user).count() > 0
-            )
-
         if not allow_finaid and self.payment_type == PAYMENT_TYPE_FINANCIAL_ASSISTANCE:
             return False
         products = basket.get_products()
-        return (
-            self.check_validity_with_products(products)
-            and _discount_user_has_discount()
-            and self.is_redeemable_by(basket.user, products)
+        return self.check_validity_with_products(products) and self.is_redeemable_by(
+            basket.user, products
         )
 
     def friendly_format(self):
@@ -815,7 +821,15 @@ class DiscountProduct(TimestampedModel):
 
 
 class UserDiscount(TimestampedModel):
-    """pre-assignment for a discount to a user"""
+    """
+    Allow list entry: lets ``user`` redeem ``discount``.
+
+    A discount with no UserDiscount rows can be redeemed by anyone who is
+    otherwise eligible. Once it has any, only the users named by them can
+    redeem it. Attaching a row never applies the discount to the user's cart;
+    they still have to supply the code (or have an automatic or flexible
+    pricing discount apply on its own merits).
+    """
 
     discount = models.ForeignKey(
         Discount, on_delete=models.CASCADE, related_name="user_discount_discount"
