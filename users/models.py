@@ -2,12 +2,10 @@
 
 import contextlib
 import logging
-import uuid
 from datetime import timedelta
 from functools import cached_property
 
 import pycountry
-from django.conf import settings
 from django.contrib.auth.base_user import BaseUserManager
 from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin
 from django.core.exceptions import ValidationError
@@ -399,18 +397,6 @@ class User(
         constraints = [
             models.UniqueConstraint(Lower("email"), name="user_email_unique"),
         ]
-
-
-# Referenced by migration 0012_changeemailrequest
-def generate_change_email_code():
-    """Generates a new change email code"""
-    return uuid.uuid4().hex
-
-
-# Referenced by migration 0012_changeemailrequest
-def generate_change_email_expires():
-    """Generates the expiry datetime for a change email request"""
-    return now_in_utc() + timedelta(minutes=settings.AUTH_CHANGE_EMAIL_TTL_IN_MINUTES)
 
 
 def validate_iso_3166_1_code(value):
