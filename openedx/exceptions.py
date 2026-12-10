@@ -107,25 +107,6 @@ class UnknownEdxApiEmailSettingsException(Exception):  # noqa: N818
         super().__init__(msg)
 
 
-class EdxApiRegistrationValidationException(Exception):  # noqa: N818
-    """An edX Registration Validation API call resulted in an error response"""
-
-    def __init__(self, username, response, msg=None):
-        """
-        Sets exception properties and adds a default message
-
-        Args:
-            username (str): The username being compared for uniqueness
-            response (requests.Response): edX response for username validation
-        """
-        self.edx_username = username
-        self.response = response
-        if msg is None:
-            # Set some default useful error message
-            msg = f"EdX API error validating registration username {self.edx_username}.\n{get_error_response_summary(self.response)}"
-        super().__init__(msg)
-
-
 class OpenEdxUserMissingError(Exception):
     """We tried to do something that requires an Open edX user, and there isn't one."""
 

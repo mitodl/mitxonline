@@ -146,23 +146,11 @@ button.btn-secondary.unstyled {
   }
 }
 
-.link-black {
-  text-decoration: underline;
-  color: black;
-  font-weight: bold;
-}
-
 .card {
   background-color: #ffffff;
   border: 0;
   border-radius: 4px !important;
   box-shadow: 0 1px 0 0 rgb(0 0 0 / 12%);
-}
-
-.card-shadow {
-  -webkit-box-shadow: -4px 5px 8px 0px rgba(204,204,204,0.8); // sass-lint:disable-line no-vendor-prefixes
-  -moz-box-shadow: -4px 5px 8px 0px rgba(204,204,204,0.8); // sass-lint:disable-line no-vendor-prefixes
-  box-shadow: -4px 5px 8px 0px rgba(204,204,204,0.8);
 }
 
 .card-listing {

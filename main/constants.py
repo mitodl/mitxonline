@@ -63,8 +63,6 @@ DISALLOWED_CURRENCY_TYPES = [
     DISALLOWED_CURRENCY_NORTH_KOREAN_WON,
 ]
 
-USER_REGISTRATION_FAILED_MSG = "Unable to register at this time, please try again later"
-
 # Maps the value of settings.ENVIRONMENT to the hostname for that environment's Learn instance
 ENV_TO_LEARN_HOSTNAME_MAP = {
     "production": "learn.mit.edu",

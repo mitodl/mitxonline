@@ -1,36 +1,23 @@
 """User serializers"""
 
-import logging
 import re
 
 import pycountry
 from django.db import transaction
 from drf_spectacular.utils import extend_schema_field
-from requests import HTTPError
-from requests.exceptions import ConnectionError as RequestsConnectionError
 from rest_framework import serializers
 
 from b2b.api import get_user_b2b_organizations
 from b2b.serializers.v0 import UserOrganizationPageSerializer
 from compliance.api import get_missing_export_compliance_fields
-from hubspot_sync.task_helpers import sync_hubspot_user
 
 # from ecommerce.api import fetch_and_serialize_unused_coupons  # noqa: ERA001
-from mail import verification_api
-from main.constants import USER_REGISTRATION_FAILED_MSG
-from openedx.api import validate_username_email_with_edx
 from openedx.constants import OPENEDX_USERNAME_MAX_LEN
-from openedx.exceptions import EdxApiRegistrationValidationException
-from openedx.models import OpenEdxUser
-from openedx.tasks import change_edx_user_email_async
 from users.models import (
-    ChangeEmailRequest,
     LegalAddress,
     User,
     UserProfile,
 )
-
-log = logging.getLogger()
 
 US_POSTAL_RE = re.compile(r"[0-9]{5}(-[0-9]{4}){0,1}")
 CA_POSTAL_RE = re.compile(r"[A-Z]\d[A-Z] \d[A-Z]\d$", flags=re.I)
@@ -43,22 +30,6 @@ USER_GIVEN_NAME_RE = re.compile(
     """,
     flags=re.I | re.VERBOSE | re.MULTILINE,
 )
-USERNAME_RE_PARTIAL = r"[\w ._+-]+"
-USERNAME_RE = re.compile(rf"(?P<username>{USERNAME_RE_PARTIAL})")
-USERNAME_ERROR_MSG = "Username can only contain letters, numbers, spaces, and the following characters: _+-"
-USERNAME_ALREADY_EXISTS_MSG = (
-    "A user already exists with this username. Please try a different one."
-)
-EMAIL_CONFLICT_MSG = (
-    "This email is associated with an existing account. Please try a different one."
-)
-
-OPENEDX_ACCOUNT_CREATION_VALIDATION_MSGS_MAP = {
-    "It looks like this username is already taken": USERNAME_ALREADY_EXISTS_MSG,
-    "This email is already associated with an existing account": EMAIL_CONFLICT_MSG,
-}
-
-EMAIL_ERROR_MSG = "Email address already exists in the system."
 
 
 class UserProfileSerializer(serializers.ModelSerializer):
@@ -203,38 +174,25 @@ class StaffDashboardUserSerializer(serializers.ModelSerializer):
 class UserSerializer(serializers.ModelSerializer):
     """Serializer for users"""
 
-    # password is explicitly write_only
-    password = serializers.CharField(write_only=True, required=False)
-    email = serializers.EmailField(required=False, allow_null=True)
+    # Keycloak owns the email, and the Open edX username is set when the Open edX
+    # user is provisioned, so neither is writable here.
+    # allow_null makes an anonymous user (no email attribute) serialize as
+    # "email": null; without it DRF omits the read-only field entirely.
+    email = serializers.EmailField(read_only=True, allow_null=True)
     username = serializers.CharField(
         source="edx_username",
-        required=False,
+        read_only=True,
         allow_null=True,
         max_length=OPENEDX_USERNAME_MAX_LEN,
     )
     legal_address = LegalAddressSerializer(allow_null=True)
     user_profile = UserProfileSerializer(allow_null=True, required=False)
     grants = serializers.SerializerMethodField(read_only=True, required=False)
-    is_active = serializers.BooleanField(default=True)
+    is_active = serializers.BooleanField(read_only=True)
     b2b_organizations = serializers.SerializerMethodField()
     is_anonymous = serializers.BooleanField(read_only=True)
     is_authenticated = serializers.BooleanField(read_only=True)
     compliance_missing_fields = serializers.SerializerMethodField()
-
-    def validate_email(self, value):
-        if (
-            not self.instance
-            and User.objects.filter(email__iexact=value.strip().lower()).exists()
-        ):
-            raise serializers.ValidationError(EMAIL_ERROR_MSG)
-
-        return value
-
-    def validate_username(self, value):
-        trimmed_value = value.strip()
-        if not re.fullmatch(USERNAME_RE, trimmed_value):
-            raise serializers.ValidationError(USERNAME_ERROR_MSG)
-        return trimmed_value
 
     @extend_schema_field(list[str])
     def get_grants(self, instance):
@@ -258,102 +216,10 @@ class UserSerializer(serializers.ModelSerializer):
 
         return get_missing_export_compliance_fields(instance)
 
-    def validate(self, data):
-        request = self.context.get("request", None)
-        if request is not None and request.method == "POST":
-            if not data.get("password"):
-                raise serializers.ValidationError(
-                    {"password": "This field is required."}
-                )
-            if not data.get("edx_username"):
-                raise serializers.ValidationError(
-                    {"username": "This field is required."}
-                )
-
-        username = data.get("edx_username")
-        email = data.get("email")
-
-        if username:
-            # Local duplicate check
-            if (
-                not self.instance
-                and OpenEdxUser.objects.filter(edx_username__iexact=username).exists()
-            ):
-                raise serializers.ValidationError(
-                    {
-                        "username": "A user already exists with this username. Please try a different one."
-                    }
-                )
-
-            # Open edX username/email validation
-            try:
-                openedx_validation_msg_dict = validate_username_email_with_edx(
-                    username, email
-                )
-            except (
-                HTTPError,
-                RequestsConnectionError,
-                EdxApiRegistrationValidationException,
-            ) as exc:
-                log.exception("Unable to create user account")
-                raise serializers.ValidationError(USER_REGISTRATION_FAILED_MSG) from exc
-
-            if openedx_validation_msg_dict["username"]:
-                raise serializers.ValidationError(
-                    {
-                        "username": OPENEDX_ACCOUNT_CREATION_VALIDATION_MSGS_MAP.get(
-                            openedx_validation_msg_dict["username"]
-                        )
-                    }
-                )
-
-            if openedx_validation_msg_dict["email"]:
-                raise serializers.ValidationError(
-                    {"email": openedx_validation_msg_dict["email"]}
-                )
-
-        return data
-
-    def create(self, validated_data):
-        """Create a new user"""
-        legal_address_data = validated_data.pop("legal_address")
-        user_profile_data = validated_data.pop("user_profile", None)
-
-        username = validated_data.pop("edx_username")
-        email = validated_data.pop("email")
-        password = validated_data.pop("password")
-
-        with transaction.atomic():
-            user = User.objects.create_user(
-                username,
-                email=email,
-                password=password,
-                **validated_data,
-            )
-
-            # this side-effects such that user.legal_address and user.profile are updated in-place
-            if legal_address_data:
-                legal_address = LegalAddressSerializer(
-                    user.legal_address, data=legal_address_data
-                )
-                if legal_address.is_valid():
-                    legal_address.save()
-
-            if user_profile_data:
-                user_profile = UserProfileSerializer(
-                    user.user_profile, data=user_profile_data
-                )
-                if user_profile.is_valid():
-                    user_profile.save()
-
-        sync_hubspot_user(user)
-        return user
-
     def update(self, instance, validated_data):
         """Update an existing user"""
         legal_address_data = validated_data.pop("legal_address", None)
         user_profile_data = validated_data.pop("user_profile", None)
-        password = validated_data.pop("password", None)
 
         with transaction.atomic():
             # this side-effects such that user.legal_address is updated in-place
@@ -390,10 +256,6 @@ class UserSerializer(serializers.ModelSerializer):
             # clear openedx error data to give this another chance to sync
             instance.openedx_users.update(has_sync_error=False, sync_error_data=None)
 
-            # save() will be called in super().update()
-            if password is not None:
-                instance.set_password(password)
-
             user = super().update(instance, validated_data)
 
         return user  # noqa: RET504
@@ -405,7 +267,6 @@ class UserSerializer(serializers.ModelSerializer):
             "username",
             "name",
             "email",
-            "password",
             "legal_address",
             "user_profile",
             "is_anonymous",
@@ -434,85 +295,6 @@ class UserSerializer(serializers.ModelSerializer):
             "b2b_organizations",
             "compliance_missing_fields",
         )
-
-
-class ChangeEmailRequestCreateSerializer(serializers.ModelSerializer):
-    """Serializer for starting a user email change"""
-
-    user = serializers.HiddenField(default=serializers.CurrentUserDefault())
-    new_email = serializers.EmailField()
-    password = serializers.CharField(write_only=True)
-
-    def validate(self, attrs):
-        """Validate the change request"""
-        # verify no other user has this email address
-        errors = {}
-
-        user = attrs["user"]
-        new_email = attrs["new_email"]
-        password = attrs.pop("password")
-
-        if user.email == new_email:
-            # verify the user isn't trying to change their email to their current one
-            # this would indicate a programming error on the frontend if this request is allowed
-            errors["email"] = "Provided email address is same as your current one"
-        elif User.objects.filter(email=new_email).exists():
-            errors["email"] = "Invalid email address"
-
-        if errors:
-            raise serializers.ValidationError(errors)
-
-        # verify the password verifies for the current user
-        if not user.check_password(password):
-            raise serializers.ValidationError("Invalid Password")  # noqa: EM101
-
-        return attrs
-
-    def create(self, validated_data):
-        """Create the email change request"""
-        change_request = super().create(validated_data)
-
-        verification_api.send_verify_email_change_email(
-            self.context["request"], change_request
-        )
-
-        return change_request
-
-    class Meta:
-        model = ChangeEmailRequest
-
-        fields = ("user", "new_email", "password")
-
-
-class ChangeEmailRequestUpdateSerializer(serializers.ModelSerializer):
-    """Serializer for confirming a user email change"""
-
-    confirmed = serializers.BooleanField()
-
-    @transaction.atomic
-    def update(self, instance, validated_data):
-        """Updates an email change request"""
-        if User.objects.filter(email__iexact=instance.new_email).exists():
-            log.debug(
-                "User %s tried to change email address to one already in use", instance
-            )
-            raise serializers.ValidationError("Unable to change email")  # noqa: EM101
-
-        result = super().update(instance, validated_data)
-
-        # change request has been confirmed
-        if result.confirmed:
-            user = result.user
-            user.email = result.new_email
-            user.save()
-            change_edx_user_email_async.delay(user.id)
-
-        return result
-
-    class Meta:
-        model = ChangeEmailRequest
-
-        fields = ("confirmed",)
 
 
 class StateProvinceSerializer(serializers.Serializer):
