@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [2026.12.10.1] - 2026-12-10
+
+### Changes
+
+- **Update dependency redis** (#4036) by 29139614+renovate[bot]@users.noreply.github.com
+- **Remove the legacy email/password login and registration flow** (#4402) by rhysyngsun@users.noreply.github.com
+- **Ensure the BasketItems viewset only works on the user's own items** (#4399) by jkachel@mit.edu
+
 ## [2026.12.7.1] - 2026-12-07
 
 ### Changes
