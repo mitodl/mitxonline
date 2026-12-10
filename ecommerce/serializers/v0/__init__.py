@@ -4,6 +4,7 @@ MITxOnline ecommerce serializers
 
 from decimal import Decimal
 
+import stripe
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from drf_spectacular.extensions import OpenApiSerializerFieldExtension
@@ -1260,6 +1261,18 @@ class OrderReceiptSerializer(serializers.ModelSerializer):
         model = models.Order
 
 
+class _GatewayPayloadField(serializers.JSONField):
+    """A payment gateway's checkout payload, as JSON."""
+
+    def to_representation(self, value):
+        # Stripe's payload is its Checkout Session. A redirect has no form data
+        # (the client goes to the top-level url), so the session isn't sent,
+        # and clients can't come to depend on Stripe's object shape.
+        if isinstance(value, stripe.StripeObject):
+            return {}
+        return super().to_representation(value)
+
+
 class CheckoutPayloadSerializer(serializers.Serializer):
     """Serializes the payload for the checkout data."""
 
@@ -1281,20 +1294,35 @@ class CheckoutPayloadSerializer(serializers.Serializer):
         default="POST",
         help_text="The method to use for the data - POST for form data, GET for redirect.",
     )
-    payload = serializers.JSONField(
-        read_only=True, required=False, default={}, help_text="The data for the form."
+    payload = _GatewayPayloadField(
+        read_only=True,
+        required=False,
+        default={},
+        help_text="The data for the form. Empty for a redirect.",
     )
     order_id = serializers.IntegerField(
         read_only=True,
-        required=False,
-        default=0,
-        help_text="If the order was automatically completed, the ID of the new order.",
+        help_text=(
+            "The ID of the order: already fulfilled if no_checkout is set, "
+            "otherwise pending until the payment goes through."
+        ),
     )
+
+    class Meta:
+        fields = [
+            "no_checkout",
+            "url",
+            "method",
+            "payload",
+            "order_id",
+        ]
+
+
+class CheckoutErrorSerializer(serializers.Serializer):
+    """Why a checkout was refused. Only error is always there."""
+
     error = serializers.ChoiceField(
-        read_only=True,
-        required=False,
-        default=None,
-        help_text="Error message for the order, if there is one.",
+        help_text="Why the checkout was refused.",
         choices=(
             USER_MSG_TYPE_ENROLL_BLOCKED,
             USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
@@ -1309,32 +1337,22 @@ class CheckoutPayloadSerializer(serializers.Serializer):
             USER_MSG_TYPE_PAYMENT_ERROR,
         ),
     )
+    order_id = serializers.IntegerField(
+        required=False,
+        help_text="With a payment-pending-processing error, the ID of the order being paid for.",
+    )
     missing_fields = serializers.ListField(
         child=serializers.CharField(),
-        read_only=True,
         required=False,
-        default=list,
         help_text="With a profile-incomplete error, the profile fields to fix.",
     )
     reason_code = serializers.CharField(
-        read_only=True,
         required=False,
-        default=None,
-        allow_null=True,
-        help_text="With an enroll-compliance-declined error, the support code (CS_700).",
+        help_text=(
+            "The support code: CS_700 with an enroll-compliance-declined error, "
+            "CS_701 with a profile-incomplete error."
+        ),
     )
-
-    class Meta:
-        fields = [
-            "no_checkout",
-            "url",
-            "method",
-            "payload",
-            "order_id",
-            "error",
-            "missing_fields",
-            "reason_code",
-        ]
 
 
 class OrderStatusSerializer(serializers.ModelSerializer):

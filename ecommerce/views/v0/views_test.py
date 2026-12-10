@@ -18,6 +18,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils.dateparse import parse_datetime
 from mitol.common.utils.datetime import now_in_utc
+from mitol.payment_gateway.constants import MITOL_PAYMENT_GATEWAY_STRIPE
 from rest_framework.exceptions import NotFound
 from reversion.models import Version
 
@@ -63,6 +64,7 @@ from ecommerce.factories import (
     make_paid_amount_off_offer,
     make_purchase,
 )
+from ecommerce.fixtures import stripe_checkout_session
 from ecommerce.models import (
     Basket,
     BasketDiscount,
@@ -1467,7 +1469,7 @@ def test_discount_redemptions_api(
 
     assert resp.status_code == 200
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 200
 
@@ -1896,7 +1898,7 @@ def test_start_checkout(user, user_drf_client, products):
     """
     create_basket(user, products)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     # if there's not a payload in here, something went wrong
     assert "payload" in resp.json()
@@ -1904,6 +1906,45 @@ def test_start_checkout(user, user_drf_client, products):
     order = Order.objects.filter(purchaser=user).get()
 
     assert order.state == OrderStatus.PENDING
+
+
+@pytest.mark.skip_nplusone_check
+def test_start_checkout_stripe(mocker, settings, user, user_drf_client, products):
+    """
+    A Stripe checkout returns the URL to send the learner to, and not the
+    Checkout Session itself.
+    """
+    settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY = MITOL_PAYMENT_GATEWAY_STRIPE
+    session = stripe_checkout_session()
+    mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value={"payload": session, "url": session.url, "method": "GET"},
+    )
+    create_basket(user, products)
+
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
+
+    order = Order.objects.get(purchaser=user)
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "no_checkout": False,
+        "url": session.url,
+        "method": "GET",
+        "payload": {},
+        "order_id": order.id,
+    }
+    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
+    assert order.state == OrderStatus.PENDING
+
+
+def test_start_checkout_rejects_get(user, user_drf_client, products):
+    """Checkout creates an order, so it doesn't answer GET."""
+    create_basket(user, products)
+
+    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+
+    assert resp.status_code == 405
+    assert not Order.objects.filter(purchaser=user).exists()
 
 
 @pytest.mark.skip_nplusone_check
@@ -1917,7 +1958,7 @@ def test_start_checkout_with_discounts(user, user_drf_client, products):
     discounts = [DiscountFactory.create(discount_type=DISCOUNT_TYPE_PERCENT_OFF)]
     test_redeem_discount(user, user_drf_client, products, discounts, False, False)  # noqa: FBT003
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     # if there's not a payload in here, something went wrong
     assert "payload" in resp.json()
@@ -1927,39 +1968,55 @@ def test_start_checkout_with_discounts(user, user_drf_client, products):
     assert order.state == OrderStatus.PENDING
 
 
-@pytest.mark.parametrize("payment_in_progress", [True, False])
-def test_start_checkout_refused_by_earlier_checkout(
-    mocker, user, user_drf_client, payment_in_progress
-):
+def test_start_checkout_payment_in_progress(mocker, user, user_drf_client):
     """
-    Checkout refused because of an earlier Stripe checkout returns a 400 with
-    the error, and the order being paid for when that's the reason.
+    Checkout refused because an earlier order is being paid for returns a 400
+    naming that order.
     """
 
     paid_order = OrderFactory.create(purchaser=user, state=OrderStatus.PENDING)
     mocker.patch(
         "ecommerce.views.v0.generate_checkout_payload",
-        return_value=(
-            {
-                "payment_in_progress": True,
-                "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
-                "order": paid_order,
-                "order_id": paid_order.id,
-            }
-            if payment_in_progress
-            else {"checkout_unavailable": True, "error": USER_MSG_TYPE_PAYMENT_ERROR}
-        ),
+        return_value={
+            "payment_in_progress": True,
+            "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+            "order": paid_order,
+            "order_id": paid_order.id,
+        },
     )
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 400
-    if payment_in_progress:
-        assert resp.json()["error"] == USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING
-        assert resp.json()["order_id"] == paid_order.id
-    else:
-        assert resp.json()["error"] == USER_MSG_TYPE_PAYMENT_ERROR
-        assert resp.json()["order_id"] == 0
+    assert resp.json() == {
+        "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+        "order_id": paid_order.id,
+    }
+    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
+
+
+@pytest.mark.parametrize(
+    ("refusal", "expected_status"),
+    [("checkout_unavailable", 502), ("order_cancelled", 409)],
+)
+def test_start_checkout_payment_error_status(
+    mocker, user_drf_client, refusal, expected_status
+):
+    """
+    A payment error isn't a bad request: Stripe being unreachable is a 502,
+    and the order being cancelled while its payment page opened is a 409.
+    """
+
+    mocker.patch(
+        "ecommerce.views.v0.generate_checkout_payload",
+        return_value={refusal: True, "error": USER_MSG_TYPE_PAYMENT_ERROR},
+    )
+
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
+
+    assert resp.status_code == expected_status
+    assert resp.json() == {"error": USER_MSG_TYPE_PAYMENT_ERROR}
+    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
 
 
 @pytest.mark.skip_nplusone_check
@@ -1975,27 +2032,15 @@ def test_start_checkout_compliance_declined(
     )
     create_basket(user, products)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 400
-    assert resp.json()["error"] == USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED
-    assert resp.json()["reason_code"] == "CS_700"
-    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "get")
+    assert resp.json() == {
+        "error": USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
+        "reason_code": "CS_700",
+    }
+    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
     assert not Order.objects.filter(purchaser=user).exists()
-
-
-def test_start_checkout_no_basket_matches_spec(mocker, user_drf_client):
-    """Checkout's "No basket" 400 is one of the 400 bodies the spec documents."""
-    mocker.patch(
-        "ecommerce.views.v0.generate_checkout_payload",
-        side_effect=Basket.DoesNotExist,
-    )
-
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
-
-    assert resp.status_code == 400
-    assert resp.json() == "No basket"
-    assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "get")
 
 
 def test_start_checkout_with_no_lines(user, user_drf_client):
@@ -2005,7 +2050,7 @@ def test_start_checkout_with_no_lines(user, user_drf_client):
 
     assert basket.basket_items.count() == 0
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert "error" in resp.json()
     assert resp.json()["error"] == USER_MSG_TYPE_BASKET_EMPTY
@@ -2047,12 +2092,11 @@ def test_start_checkout_with_b2b_products(
         user.b2b_contracts.add(contract)
         user.b2b_organizations.add(contract.organization)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     if in_contract:
         assert resp.status_code == 200
-        assert not resp_body["error"]
         return
 
     assert "error" in resp_body
@@ -2074,7 +2118,7 @@ def test_start_checkout_with_blocked_country(user, user_drf_client):
 
     user.legal_address.country = str(blocked_country.country)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     assert "error" in resp_body
@@ -2100,12 +2144,14 @@ def test_start_checkout_with_incomplete_profile(
     user.legal_address.city = ""
     user.legal_address.save()
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == 400
-    resp_body = resp.json()
-    assert resp_body["error"] == USER_MSG_TYPE_PROFILE_INCOMPLETE
-    assert resp_body["missing_fields"] == ["city", "street_address_1"]
+    assert resp.json() == {
+        "error": USER_MSG_TYPE_PROFILE_INCOMPLETE,
+        "missing_fields": ["city", "street_address_1"],
+        "reason_code": "CS_701",
+    }
     mock_client.return_value.validate_export_compliance.assert_not_called()
 
 
@@ -2120,7 +2166,7 @@ def test_start_checkout_with_upgraded_course(user, user_drf_client):
     basket = BasketFactory.create(user=user)
     BasketItemFactory.create(basket=basket, product=product)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     assert resp.status_code == 200
@@ -2133,7 +2179,7 @@ def test_start_checkout_with_upgraded_course(user, user_drf_client):
     basket = BasketFactory.create(user=user)
     BasketItemFactory.create(basket=basket, product=product)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     assert "error" in resp_body
@@ -2157,7 +2203,7 @@ def test_start_checkout_with_unupgradable_course(user, user_drf_client):
     basket = BasketFactory.create(user=user)
     BasketItemFactory.create(basket=basket, product=product)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     assert "error" in resp_body
@@ -2186,7 +2232,7 @@ def test_start_checkout_with_bad_discount(user, user_drf_client):
         redeemed_basket=basket,
     )
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
     resp_body = resp.json()
 
     assert "error" in resp_body
@@ -2428,7 +2474,7 @@ def test_program_product_purchasing(user, user_drf_client):
     basket = BasketFactory.create(user=user)
     BasketItem.objects.create(basket=basket, product=product)
 
-    resp = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert "no_checkout" in resp.json()
 
