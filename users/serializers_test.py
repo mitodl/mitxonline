@@ -125,7 +125,6 @@ def test_update_user_serializer_with_profile(
     serializer = UserSerializer(
         instance=user,
         data={
-            "password": "ignored-password-value",
             "legal_address": valid_address_dict,
             "user_profile": user_profile_dict,
         },
@@ -155,7 +154,6 @@ def test_update_user_serializer_sets_addl_field_flag(
     serializer = UserSerializer(
         instance=user,
         data={
-            "password": "ignored-password-value",
             "legal_address": valid_address_dict,
             "user_profile": user_profile_dict,
         },
