@@ -662,7 +662,12 @@ class ManagerContractViewSet(NestedViewSetMixin, viewsets.ReadOnlyModelViewSet):
 
         with transaction.atomic():
             lock_contract_for_code_assignment(contract)
-            if discount.contract_redemptions.exists():
+            # A code reserved for a learner (UserDiscount) can't be assigned
+            # to anyone else; they couldn't redeem it.
+            if (
+                discount.contract_redemptions.exists()
+                or discount.user_discount_discount.exists()
+            ):
                 return Response(
                     {"detail": "Code has already been assigned or redeemed."},
                     status=http_status.HTTP_409_CONFLICT,

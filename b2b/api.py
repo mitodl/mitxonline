@@ -1139,10 +1139,27 @@ def _update_discount(
         redemption_type=redemption_type,
         **defaults,
     )
+    if redemption_type == REDEMPTION_TYPE_UNLIMITED:
+        # An unlimited code is shared by the whole contract, so a reservation
+        # left from when it was single-use would lock everyone else out.
+        UserDiscount.objects.filter(discount=discount).delete()
 
 
 def _handle_extra_enrollment_codes(contract: ContractPage, product: Product) -> int:
-    """Remove any extra codes, so there's just enough for the given product."""
+    """
+    Remove any extra codes, so there's just enough for the given product.
+
+    Holds the contract's code assignment lock, so a learner can't be handed a
+    code that this is about to remove.
+    """
+
+    with transaction.atomic():
+        lock_contract_for_code_assignment(contract)
+        return _remove_extra_enrollment_codes(contract, product)
+
+
+def _remove_extra_enrollment_codes(contract: ContractPage, product: Product) -> int:
+    """Remove the extra codes. Run under the contract lock."""
 
     remove_count = contract.get_discounts().filter(
         products__product=product
@@ -1759,17 +1776,38 @@ def _get_or_create_contract_discount(
         .order_by("id")
     )
 
-    # The user's own reservation comes first, then codes nobody has reserved.
-    # Codes reserved for someone else are out, whatever else is true of them.
+    # The user's own reservation comes first, then a single-use code they
+    # attached to the contract with before codes were reserved, then codes
+    # nobody has reserved. Codes reserved for someone else are out, as are
+    # single-use codes someone else attached with.
     reserved_for_user = applicable_discounts_qs.filter(
         discount__user_discount_discount__user=user
     ).first()
     if reserved_for_user:
         return reserved_for_user.discount
 
-    unreserved = applicable_discounts_qs.filter(
-        discount__user_discount_discount__isnull=True
-    ).first()
+    attached_discount_ids = DiscountContractAttachmentRedemption.objects.filter(
+        contract=contract, user=user
+    ).values_list("discount_id", flat=True)
+    attached_by_user = (
+        applicable_discounts_qs.filter(discount__id__in=attached_discount_ids)
+        .exclude(discount__redemption_type=REDEMPTION_TYPE_UNLIMITED)
+        .first()
+    )
+    if attached_by_user:
+        return _reserve_contract_discount(attached_by_user.discount, user)
+
+    attached_to_others = DiscountContractAttachmentRedemption.objects.filter(
+        contract=contract, user__isnull=False
+    ).values_list("discount_id", flat=True)
+    unreserved = (
+        applicable_discounts_qs.filter(discount__user_discount_discount__isnull=True)
+        .exclude(
+            Q(discount__id__in=attached_to_others),
+            ~Q(discount__redemption_type=REDEMPTION_TYPE_UNLIMITED),
+        )
+        .first()
+    )
     if unreserved:
         # We have unused codes for this product, so we should use one.
         return _reserve_contract_discount(unreserved.discount, user)
