@@ -18,6 +18,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils.dateparse import parse_datetime
 from mitol.common.utils.datetime import now_in_utc
+from rest_framework.exceptions import NotFound
 from reversion.models import Version
 
 from b2b.constants import CONTRACT_MEMBERSHIP_CODE, CONTRACT_MEMBERSHIP_MANAGED
@@ -85,6 +86,9 @@ from ecommerce.serializers.v0 import (
     BasketWithProductSerializer,
     ProductSerializer,
 )
+from ecommerce.serializers.v0 import (
+    BasketItemSerializer as BasketItemSerializerV0,
+)
 from flexiblepricing.constants import FlexiblePriceStatus
 from flexiblepricing.factories import (
     FlexiblePriceFactory,
@@ -106,6 +110,7 @@ from main.constants import (
 from main.settings import TIME_ZONE
 from main.test_utils import assert_drf_json_equal, assert_matches_openapi_response
 from openedx.constants import EDX_ENROLLMENT_VERIFIED_MODE
+from users.factories import UserFactory
 
 pytestmark = pytest.mark.django_db
 
@@ -480,6 +485,7 @@ def test_delete_basket_item(user_drf_client, user):
     assert BasketItem.objects.filter(basket=basket).count() == 0
 
 
+@pytest.mark.django_db(transaction=True)
 def test_add_basket_item(user_drf_client, user):
     """Test the view to add a new item into the Basket"""
     new_product = ProductFactory.create()
@@ -499,6 +505,169 @@ def test_add_basket_item(user_drf_client, user):
 
     assert resp.status_code == 201
     assert BasketItem.objects.filter(basket__user=user).count() == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_add_basket_item_wrong_user(user_drf_client, user):
+    """POSTing to another user's basket URL adds the item to the requester's own"""
+    new_product = ProductFactory.create()
+    other_user = UserFactory.create()
+    basket = BasketFactory.create(user=other_user)
+    BasketItemFactory.create(basket=basket)
+    assert BasketItem.objects.filter(basket__user=other_user).count() == 1
+
+    resp = user_drf_client.post(
+        reverse("v0:baskets_api-items-list", args=[basket.id]),
+        data={
+            "user": user.id,
+            "product": new_product.id,
+            "basket": basket.id,
+        },
+        follow=True,
+    )
+
+    assert resp.status_code == 201
+    assert BasketItem.objects.filter(basket__user=user).count() == 1
+    assert BasketItem.objects.filter(basket__user=other_user).count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_update_basket_item_wrong_user(user_drf_client, user):
+    """Test updating an item in a basket only works on the authed user's baskets"""
+    new_product = ProductFactory.create()
+    other_user = UserFactory.create()
+    basket = BasketFactory.create(user=other_user)
+    basket_item = BasketItemFactory.create(basket=basket)
+    assert BasketItem.objects.filter(basket__user=other_user).count() == 1
+
+    resp = user_drf_client.patch(
+        reverse(
+            "v0:baskets_api-items-detail",
+            args=[
+                basket.id,
+                basket_item.id,
+            ],
+        ),
+        data={
+            "user": user.id,
+            "product": new_product.id,
+            "basket": basket.id,
+        },
+        follow=True,
+    )
+
+    assert resp.status_code == 404
+
+
+@pytest.mark.django_db(transaction=True)
+def test_update_basket_item(user_drf_client, user):
+    """Test PATCHing an item in the user's own basket changes its product"""
+    new_product = ProductFactory.create()
+    basket = BasketFactory.create(user=user)
+    basket_item = BasketItemFactory.create(basket=basket)
+
+    resp = user_drf_client.patch(
+        reverse("v0:baskets_api-items-detail", args=[basket.id, basket_item.id]),
+        data={"product": new_product.id},
+        follow=True,
+    )
+
+    assert resp.status_code == 200
+    basket_item.refresh_from_db()
+    assert basket_item.product_id == new_product.id
+    assert basket_item.basket_id == basket.id
+
+
+@pytest.mark.django_db(transaction=True)
+def test_update_basket_item_cannot_reassign_basket(user_drf_client, user):
+    """Test a PATCH naming another basket can't move the item there"""
+    basket = BasketFactory.create(user=user)
+    basket_item = BasketItemFactory.create(basket=basket)
+    other_basket = BasketFactory.create(user=UserFactory.create())
+
+    resp = user_drf_client.patch(
+        reverse("v0:baskets_api-items-detail", args=[basket.id, basket_item.id]),
+        data={"basket": other_basket.id},
+        format="json",
+    )
+
+    assert resp.status_code == 200
+    basket_item.refresh_from_db()
+    assert basket_item.basket_id == basket.id
+
+
+@pytest.mark.django_db(transaction=True)
+def test_get_basket_item_via_other_basket_url(user_drf_client, user):
+    """Test an item can't be fetched through a different basket's URL"""
+    basket = BasketFactory.create(user=user)
+    basket_item = BasketItemFactory.create(basket=basket)
+    other_basket = BasketFactory.create(user=UserFactory.create())
+
+    resp = user_drf_client.get(
+        reverse("v0:baskets_api-items-detail", args=[other_basket.id, basket_item.id])
+    )
+
+    assert resp.status_code == 404
+
+
+@pytest.mark.django_db(transaction=True)
+def test_update_basket_item_without_product(user_drf_client, user):
+    """Test a PATCH that omits the product leaves the item unchanged"""
+    basket = BasketFactory.create(user=user)
+    basket_item = BasketItemFactory.create(basket=basket)
+    product_id = basket_item.product_id
+
+    resp = user_drf_client.patch(
+        reverse("v0:baskets_api-items-detail", args=[basket.id, basket_item.id]),
+        data={},
+        format="json",
+    )
+
+    assert resp.status_code == 200
+    basket_item.refresh_from_db()
+    assert basket_item.product_id == product_id
+
+
+@pytest.mark.django_db(transaction=True)
+def test_update_basket_item_duplicate_product(user_drf_client, user):
+    """Test a PATCH can't make an item duplicate another item's product"""
+    basket = BasketFactory.create(user=user)
+    first = BasketItemFactory.create(basket=basket)
+    second = BasketItemFactory.create(basket=basket)
+    second_product_id = second.product_id
+
+    resp = user_drf_client.patch(
+        reverse("v0:baskets_api-items-detail", args=[basket.id, second.id]),
+        data={"product": first.product_id},
+        follow=True,
+    )
+
+    assert resp.status_code == 400
+    second.refresh_from_db()
+    assert second.product_id == second_product_id
+
+
+@pytest.mark.django_db(transaction=True)
+def test_update_basket_item_deleted_while_waiting(user, mocker):
+    """Test update() 404s rather than resurrecting an item deleted after it was loaded"""
+    basket = BasketFactory.create(user=user)
+    stale_item = BasketItemFactory.create(basket=basket)
+    new_product = ProductFactory.create()
+    BasketItem.objects.filter(pk=stale_item.pk).delete()
+
+    request = mocker.Mock(user=user)
+    serializer = BasketItemSerializerV0(
+        stale_item,
+        data={"product": new_product.id},
+        partial=True,
+        context={"request": request},
+    )
+    assert serializer.is_valid(), serializer.errors
+
+    with pytest.raises(NotFound):
+        serializer.save()
+
+    assert not BasketItem.objects.filter(basket=basket).exists()
 
 
 @pytest.fixture

@@ -4829,6 +4829,7 @@ components:
       properties:
         basket:
           type: integer
+          readOnly: true
         product:
           type: integer
         id:

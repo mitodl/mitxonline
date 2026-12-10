@@ -39,7 +39,7 @@ from main.env import get_float
 from main.sentry import init_sentry
 from openapi.settings_spectacular import open_spectacular_settings
 
-VERSION = "2026.12.3.1"
+VERSION = "2026.12.7.1"
 
 log = logging.getLogger()
 
@@ -816,13 +816,6 @@ REACT_GA_DEBUG = get_bool(
     description="Enable debug for react-ga, development only",
 )
 
-RECAPTCHA_SITE_KEY = get_string(
-    name="RECAPTCHA_SITE_KEY", default="", description="The ReCaptcha site key"
-)
-RECAPTCHA_SECRET_KEY = get_string(
-    name="RECAPTCHA_SECRET_KEY", default="", description="The ReCaptcha secret key"
-)
-
 USE_X_FORWARDED_HOST = get_bool(
     name="USE_X_FORWARDED_HOST",
     default=False,
@@ -1167,7 +1160,13 @@ CACHES = {
     "redis": {
         "BACKEND": "django_redis.cache.RedisCache",
         "LOCATION": CELERY_BROKER_URL,
-        "OPTIONS": {"CLIENT_CLASS": "django_redis.client.DefaultClient"},
+        "OPTIONS": {
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            # redis-py 8 defaults socket_timeout to 5s, which cuts off the BLPOP behind
+            # get_redis_lock().acquire(timeout=...); keep it above
+            # OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS.
+            "SOCKET_TIMEOUT": 10,
+        },
     },
     "durable": {
         "BACKEND": "django.core.cache.backends.db.DatabaseCache",

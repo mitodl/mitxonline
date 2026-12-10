@@ -24,27 +24,6 @@ export const routes = {
   catalog:                "/catalog/",
   apiGatewayLogin:        "/login/",
 
-  // authentication related routes
-  login: include("/signin/", {
-    begin:    "",
-    email:    "email/",
-    password: "password/", // pragma: allowlist secret
-    forgot:   include("forgot-password/", {
-      begin:   "",
-      confirm: "confirm/:uid/:token/"
-    })
-  }),
-
-  register: include("/create-account/", {
-    begin:             "",
-    confirm:           "confirm/",
-    confirmSent:       "confirm-sent/",
-    details:           "details/",
-    additionalDetails: "additional-details/",
-    error:             "error/",
-    denied:            "denied/"
-  }),
-
   account: include("/account/", {
     confirmEmail: "confirm-email",
     action:       include("action/start/", {
