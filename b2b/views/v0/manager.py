@@ -236,6 +236,8 @@ def _match_free_codes(
     available_discounts = list(
         contract.get_discounts()
         .filter(contract_redemptions__isnull=True)
+        # A code reserved for a learner (UserDiscount) isn't free to hand out.
+        .filter(user_discount_discount__isnull=True)
         .order_by("id")[: len(email_assignees)]
     )
 

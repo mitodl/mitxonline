@@ -47,7 +47,7 @@ from b2b.serializers.v0 import (
 from courses.models import CourseRun
 from courses.serializers.v1.base import BaseCourseRunSerializer
 from ecommerce.constants import REDEMPTION_TYPE_UNLIMITED
-from ecommerce.models import Discount, Product
+from ecommerce.models import Discount, Product, UserDiscount
 from main.authentication import CsrfExemptSessionAuthentication
 from main.constants import USER_MSG_TYPE_B2B_ENROLL_SUCCESS
 from main.versioning import V0Versioning
@@ -421,11 +421,12 @@ class AttachContractApi(APIView):
 
                 # The user's own rows don't count: one code can cover several
                 # contracts, and this loop redeems it once for each.
-                if (
-                    single_use
-                    and code.contract_redemptions.filter(user__isnull=False)
+                if single_use and (
+                    code.contract_redemptions.filter(user__isnull=False)
                     .exclude(user=user)
                     .exists()
+                    # Reserved for another learner.
+                    or code.user_discount_discount.exclude(user=user).exists()
                 ):
                     log.warning(
                         "B2B attach to contract: code %s was redeemed by someone "
@@ -453,6 +454,10 @@ class AttachContractApi(APIView):
                     user=None,
                     defaults={"user": user, "redeemed_on": now_in_utc()},
                 )
+                if single_use:
+                    # Reserve the code for the learner who attached with it, so
+                    # nobody else can redeem it at checkout first.
+                    UserDiscount.objects.get_or_create(discount=code, user=user)
 
             # After the commit, so the lock is not held across the Keycloak
             # call this makes.
