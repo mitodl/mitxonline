@@ -1160,7 +1160,13 @@ CACHES = {
     "redis": {
         "BACKEND": "django_redis.cache.RedisCache",
         "LOCATION": CELERY_BROKER_URL,
-        "OPTIONS": {"CLIENT_CLASS": "django_redis.client.DefaultClient"},
+        "OPTIONS": {
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            # redis-py 8 defaults socket_timeout to 5s, which cuts off the BLPOP behind
+            # get_redis_lock().acquire(timeout=...); keep it above
+            # OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS.
+            "SOCKET_TIMEOUT": 10,
+        },
     },
     "durable": {
         "BACKEND": "django.core.cache.backends.db.DatabaseCache",

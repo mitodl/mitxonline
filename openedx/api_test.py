@@ -13,7 +13,7 @@ import pytest
 import requests
 import responses
 from django.contrib.auth import get_user_model
-from django.core.cache import cache
+from django.core.cache import cache, caches
 from django.core.exceptions import ImproperlyConfigured
 from edx_api.course_detail.models import CourseMode
 from edx_api.course_runs.exceptions import CourseRunAPIError
@@ -76,6 +76,7 @@ from openedx.constants import (
     EDX_DEFAULT_ENROLLMENT_MODE,
     EDX_ENROLLMENT_AUDIT_MODE,
     EDX_ENROLLMENT_VERIFIED_MODE,
+    OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS,
     OPENEDX_ENROLLMENT_REPAIR_MAX_RETRIES,
     OPENEDX_JWT_EXPIRY_MARGIN_SECONDS,
     OPENEDX_REPAIR_GRACE_PERIOD_MINS,
@@ -3417,3 +3418,10 @@ def test_sync_upgrade_deadline_propagates_edx_errors(mocker):
 
     with pytest.raises(HTTPError):
         sync_courserun_upgrade_deadline_to_edx(run)
+
+
+def test_redis_socket_timeout_outlasts_create_user_lock_wait():
+    """A socket timeout at or below the lock wait makes the lock's BLPOP raise TimeoutError instead of returning False"""
+    pool = caches["redis"].client.get_client().connection_pool
+
+    assert pool.make_connection().socket_timeout > OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS
