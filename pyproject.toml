@@ -1,6 +1,6 @@
 [project]
 name = "mitxonline"
-version = "2026.12.3.1"
+version = "2026.12.7.1"
 description = "MITx Online"
 authors = [{ name = "MIT ODL" }]
 requires-python = "~=3.11.0"
@@ -10,7 +10,7 @@ dependencies = [
     "beautifulsoup4>=4.8.2,<5",
     "bleach>=6.0.0,<7",
     "boto3>=1.16.63,<2",
-    "celery>=5.2.2,<6",
+    "celery[redis]>=5.2.2,<6",
     "celery-redbeat>=2.0.0,<3",
     "click>=8.1,!=8.2.0",
     "deepdiff>=8.0.0,<9",
@@ -54,7 +54,7 @@ dependencies = [
     "pyOpenSSL>=26,<27",
     "pycountry>=26.2.16,<27",
     "pyparsing>=3.2,<4",
-    "redis>=5.0.0,<6",
+    "redis>=8.2,<9",
     "requests>=2.28.2,<3",
     "rich>=14.0.0,<15",
     "sentry-sdk>=2.73.0,<3",
@@ -75,7 +75,6 @@ dependencies = [
     "django-object-actions>=5.0.0,<6",
     "requests-oauthlib>=2.0.0,<3",
     "authlib>=1.9.0,<2",
-    "trino>=0.336.0,<0.337",
     "pymysql>=1.1.1,<2",
     "granian>=2.5.4,<3",
     "mitol-django-olposthog>=2026.10.30,<2027",
@@ -396,7 +395,7 @@ markers = [
 pythonpath = ["."]
 
 [tool.bumpversion]
-current_version = "2026.12.3.1"
+current_version = "2026.12.7.1"
 commit = false
 tag = false
 parse = "(?P<release>(?:[1-9][0-9]{3})\\.(?:1[0-2]|[1-9])\\.(?:3[0-1]|[12][0-9]|[1-9]))\\.(?P<build>\\d+)"

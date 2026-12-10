@@ -39,6 +39,7 @@ from openedx.constants import (
     CANNOT_CLEAR_DEADLINE_MSG,
     EDX_DEFAULT_ENROLLMENT_MODE,
     EDX_ENROLLMENT_VERIFIED_MODE,
+    OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS,
     OPENEDX_ENROLLMENT_REPAIR_MAX_RETRIES,
     OPENEDX_JWT_EXPIRY_MARGIN_SECONDS,
     OPENEDX_REPAIR_GRACE_PERIOD_MINS,
@@ -345,7 +346,7 @@ def _create_edx_user_request(open_edx_user, user, access_token):  # noqa: C901, 
     lock = get_redis_lock(lock_name, expire=120)
 
     # 5 second timeout to acquire the lock
-    if not lock.acquire(timeout=5):
+    if not lock.acquire(timeout=OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS):
         log.debug("Failed to acquire lock: %s", lock_name)
         return False
 

@@ -39,7 +39,7 @@ from main.env import get_float
 from main.sentry import init_sentry
 from openapi.settings_spectacular import open_spectacular_settings
 
-VERSION = "2026.12.3.1"
+VERSION = "2026.12.7.1"
 
 log = logging.getLogger()
 
@@ -1154,7 +1154,13 @@ CACHES = {
     "redis": {
         "BACKEND": "django_redis.cache.RedisCache",
         "LOCATION": CELERY_BROKER_URL,
-        "OPTIONS": {"CLIENT_CLASS": "django_redis.client.DefaultClient"},
+        "OPTIONS": {
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            # redis-py 8 defaults socket_timeout to 5s, which cuts off the BLPOP behind
+            # get_redis_lock().acquire(timeout=...); keep it above
+            # OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS.
+            "SOCKET_TIMEOUT": 10,
+        },
     },
     "durable": {
         "BACKEND": "django.core.cache.backends.db.DatabaseCache",
@@ -1663,45 +1669,6 @@ DISABLE_USER_REPAIR_TASK = get_bool(
     name="DISABLE_USER_REPAIR_TASK",
     default=False,
     description="Disable the task so it no-ops",
-)
-
-EDX_MIGRATION_WAREHOUSE = get_string(
-    name="EDX_MIGRATION_WAREHOUSE",
-    default="trino",
-    description=(
-        "Which data platform warehouse migrate_edx_data reads from: trino "
-        "(TRINO_* settings) or starrocks (STARROCKS_* settings)"
-    ),
-)
-
-TRINO_HOST = get_string(
-    name="TRINO_HOST",
-    default=None,
-    description="Host URL for Trino server",
-)
-
-TRINO_PORT = get_int(
-    name="TRINO_PORT",
-    default=443,
-    description="Port number for Trino server",
-)
-
-TRINO_CATALOG = get_string(
-    name="TRINO_CATALOG",
-    default=None,
-    description="Catalog name for Trino queries",
-)
-
-TRINO_USER = get_string(
-    name="TRINO_USER",
-    default=None,
-    description="Username for Trino authentication",
-)
-
-TRINO_PASSWORD = get_string(
-    name="TRINO_PASSWORD",
-    default=None,
-    description="Password for Trino authentication",
 )
 
 STARROCKS_HOST = get_string(
