@@ -409,21 +409,23 @@ CURRENT_USER_URLS = [
 
 
 @pytest.mark.parametrize("url", CURRENT_USER_URLS)
-def test_update_current_user_ignores_email_password_is_active(
+def test_update_current_user_ignores_email_password_is_active_username(
     mocker, user_client, user, valid_address_dict, url
 ):
-    """PATCH on the current user never writes email, password or is_active"""
+    """PATCH on the current user never writes email, password, is_active or username"""
     mocker.patch("openedx.api.update_edx_user_name")
     mocker.patch("openedx.api.update_edx_user_profile")
     mocker.patch("users.views.sync_hubspot_user")
     mocker.patch("users.new_views.sync_hubspot_user")
     original_email = user.email
     original_password = user.password
+    original_username = user.edx_username
     payload = {
         "name": user.name,
         "email": "someone-else@example.com",
         "password": "ignored-password-value",
         "is_active": False,
+        "username": "someone-else",
         "legal_address": valid_address_dict,
         "user_profile": None,
     }
@@ -437,6 +439,7 @@ def test_update_current_user_ignores_email_password_is_active(
     assert user.password == original_password
     assert user.check_password("ignored-password-value") is False
     assert user.is_active is True
+    assert user.edx_username == original_username
 
 
 @pytest.mark.django_db
