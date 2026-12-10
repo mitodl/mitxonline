@@ -234,6 +234,17 @@ CHECKOUT_CANCEL_ROUTE_MAP = {
 # Signs the order reference number in the Stripe cancel URL.
 CHECKOUT_CANCEL_SIGNING_SALT = "ecommerce.stripe-checkout-cancel"
 
+# MIT Learn's API host serves this app under this path, and its gateway strips
+# the prefix before the request reaches Django, so reverse() doesn't include it.
+# The same path as LEARN_API_MITXONLINE_PATH_PREFIX in ol-infrastructure, which
+# leaves off the leading slash.
+LEARN_API_MITXONLINE_PATH_PREFIX = "/mitxonline"
+
+# Query parameter on the Stripe cancel URL of a checkout started from Learn's
+# cart, telling the cancel view to send the learner back there.
+CHECKOUT_CANCEL_RETURN_PARAM = "return"
+CHECKOUT_CANCEL_RETURN_LEARN = "learn"
+
 STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION = "Initial CheckoutSession"
 
 STRIPE_OBJECT_CHECKOUT_SESSION = "checkout.session"

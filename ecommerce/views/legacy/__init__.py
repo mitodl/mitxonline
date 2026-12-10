@@ -57,7 +57,11 @@ from courses.models import (
 )
 from courses.utils import is_uai_course_run, is_uai_program, is_xpro_course_run
 from ecommerce import api
-from ecommerce.constants import PAYMENT_TYPE_FINANCIAL_ASSISTANCE
+from ecommerce.constants import (
+    CHECKOUT_CANCEL_RETURN_LEARN,
+    CHECKOUT_CANCEL_RETURN_PARAM,
+    PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
+)
 from ecommerce.discounts import DiscountType
 from ecommerce.exceptions import (
     VerifiedProgramCourseNotInProgramError,
@@ -975,9 +979,10 @@ class CheckoutResultCancelView(LoginRequiredMixin, View):
 
     This queues expiring the order's checkout session, so the payment page
     can't still be used (e.g. from another tab), and redirects the user back to
-    the cart. The order is cancelled once Stripe confirms the session expired.
-    Only the signed cancel URL given to Stripe expires the session, so a link
-    from elsewhere can't cancel the learner's checkout.
+    the cart they checked out from: MIT Learn's, if the cancel URL says so, or
+    this app's. The order is cancelled once Stripe confirms the session
+    expired. Only the signed cancel URL given to Stripe expires the session, so
+    a link from elsewhere can't cancel the learner's checkout.
     """
 
     def get(self, request, reference_number):
@@ -1000,6 +1005,14 @@ class CheckoutResultCancelView(LoginRequiredMixin, View):
             reference_number, request.GET.get("token")
         ):
             expire_cancelled_stripe_checkout.delay(order.id)
+
+        if (
+            request.GET.get(CHECKOUT_CANCEL_RETURN_PARAM)
+            == CHECKOUT_CANCEL_RETURN_LEARN
+        ):
+            return HttpResponseRedirect(
+                f"{settings.MIT_LEARN_BASE_URL}/cart?order_status={OrderStatus.CANCELED}"
+            )
 
         return redirect_with_user_message(
             reverse("cart"), {"type": USER_MSG_TYPE_PAYMENT_CANCELLED}

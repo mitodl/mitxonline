@@ -1912,11 +1912,13 @@ def test_start_checkout(user, user_drf_client, products):
 def test_start_checkout_stripe(mocker, settings, user, user_drf_client, products):
     """
     A Stripe checkout returns the URL to send the learner to, and not the
-    Checkout Session itself.
+    Checkout Session itself. Stripe returns the learner through this app's
+    prefix on Learn's API host, since only Learn's cart calls this.
     """
     settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY = MITOL_PAYMENT_GATEWAY_STRIPE
+    settings.MIT_LEARN_API_BASE_URL = "https://api.learn.example.com"
     session = stripe_checkout_session()
-    mocker.patch(
+    mock_start_payment = mocker.patch(
         "ecommerce.api.PaymentGateway.start_payment",
         return_value={"payload": session, "url": session.url, "method": "GET"},
     )
@@ -1925,6 +1927,13 @@ def test_start_checkout_stripe(mocker, settings, user, user_drf_client, products
     resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     order = Order.objects.get(purchaser=user)
+    success_url, cancel_url = mock_start_payment.call_args.args[2:4]
+    learn_result_url = "https://api.learn.example.com/mitxonline/checkout/result"
+    assert success_url == f"{learn_result_url}/success/{order.reference_number}/"
+    assert cancel_url.startswith(
+        f"{learn_result_url}/cancel/{order.reference_number}/?"
+    )
+    assert parse_qs(urlparse(cancel_url).query)["return"] == ["learn"]
     assert resp.status_code == 200
     assert resp.json() == {
         "no_checkout": False,

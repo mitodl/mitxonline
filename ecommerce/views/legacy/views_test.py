@@ -4,6 +4,7 @@ import random
 import uuid
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import freezegun
@@ -60,6 +61,7 @@ from ecommerce.factories import (
     ProductFactory,
     UnlimitedUseDiscountFactory,
 )
+from ecommerce.fixtures import stripe_checkout_session
 from ecommerce.models import (
     Basket,
     BasketDiscount,
@@ -651,6 +653,37 @@ def test_start_checkout_with_stripe(mocker, user, user_client, fake):
     resp = user_client.get(reverse("checkout_interstitial_page"))
 
     assert resp.status_code == 302
+
+
+@pytest.mark.skip_nplusone_check
+def test_checkout_interstitial_stripe_returns_here(
+    mocker, settings, user, user_client, products
+):
+    """
+    Stripe returns a learner who checked out from this app's cart to this
+    app's own host, not through Learn.
+    """
+
+    settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY = MITOL_PAYMENT_GATEWAY_STRIPE
+    settings.SITE_BASE_URL = "https://mitxonline.example.com"
+    settings.MIT_LEARN_API_BASE_URL = "https://api.learn.example.com"
+    session = stripe_checkout_session()
+    mock_start_payment = mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value={"payload": session, "url": session.url, "method": "GET"},
+    )
+    create_basket(user, products)
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    assert resp.status_code == 302
+    assert resp.url == session.url
+    order = Order.objects.get(purchaser=user)
+    success_url, cancel_url = mock_start_payment.call_args.args[2:4]
+    result_url = "https://mitxonline.example.com/checkout/result"
+    assert success_url == f"{result_url}/success/{order.reference_number}/"
+    assert cancel_url.startswith(f"{result_url}/cancel/{order.reference_number}/?")
+    assert "return" not in parse_qs(urlparse(cancel_url).query)
 
 
 @pytest.mark.skip_nplusone_check
@@ -2426,6 +2459,46 @@ def test_checkout_result_cancel_redirects_to_cart(  # noqa: PLR0913
     assert (
         f"CheckoutResultCancelView: order={order.reference_number} user={user.id}"
     ) in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("return_to", "expected_url"),
+    [
+        ("learn", "https://learn.example.com/cart?order_status=canceled"),
+        # The marker only picks between fixed destinations; it's never a URL.
+        ("https://evil.example.com", reverse("cart")),
+    ],
+)
+def test_checkout_result_cancel_return_marker(  # noqa: PLR0913
+    settings, mocker, user, user_client, return_to, expected_url
+):
+    """
+    A cancel URL marked as Learn's sends the learner back to Learn's cart; any
+    other marker value goes to this app's cart. Either way the checkout
+    session's expiry is still queued.
+    """
+
+    settings.MIT_LEARN_BASE_URL = "https://learn.example.com"
+    mock_expire = mocker.patch(
+        "ecommerce.views.legacy.expire_cancelled_stripe_checkout.delay"
+    )
+    order = OrderFactory.create(
+        purchaser=user,
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+    )
+
+    resp = user_client.get(
+        reverse(
+            "checkout-result-cancel",
+            kwargs={"reference_number": order.reference_number},
+        ),
+        {"token": sign_checkout_cancel(order.reference_number), "return": return_to},
+    )
+
+    assert resp.status_code == 302
+    assert resp.url == expected_url
+    mock_expire.assert_called_once_with(order.id)
 
 
 def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):
