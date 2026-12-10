@@ -36,7 +36,6 @@ from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 from rest_framework_extensions.mixins import NestedViewSetMixin
 
 from b2b.api import (
-    apply_contract_discounts_to_basket,
     is_product_courserun,
     is_product_program,
 )
@@ -56,8 +55,8 @@ from ecommerce.api import (
     establish_basket_for_request,
     generate_checkout_payload,
     generate_discount_code,
-    get_auto_apply_discounts_for_basket,
     quote_user_price,
+    refresh_basket_discounts,
 )
 from ecommerce.constants import DiscountApplication
 from ecommerce.discount_sources import funds_fulfilled_redemption_exists
@@ -164,7 +163,14 @@ class BasketItemViewSet(ModelViewSet):
     ),
 )
 class BasketViewSet(ReadOnlyModelViewSet):
-    """API view set for Basket"""
+    """
+    API view set for Basket.
+
+    Reading a basket refreshes its discounts first. Otherwise a basket is
+    repriced only when an item is added or at checkout, so a learner coming
+    back to one after their financial assistance was approved, or after a
+    promotion started, would see the old price.
+    """
 
     serializer_class = BasketWithProductSerializer
     permission_classes = (IsAuthenticated,)
@@ -177,6 +183,19 @@ class BasketViewSet(ReadOnlyModelViewSet):
             return Basket.objects.none()
 
         return Basket.objects.filter(user=self.request.user).all()
+
+    def list(self, request, *args, **kwargs):  # noqa: ARG002
+        """Refresh the user's basket's discounts, then list it."""
+        baskets = list(self.filter_queryset(self.get_queryset()))
+        for basket in baskets:
+            refresh_basket_discounts(basket)
+        return Response(self.get_serializer(baskets, many=True).data)
+
+    def retrieve(self, request, *args, **kwargs):  # noqa: ARG002
+        """Refresh the basket's discounts, then return it."""
+        basket = self.get_object()
+        refresh_basket_discounts(basket)
+        return Response(self.get_serializer(basket).data)
 
 
 _AddDiscountErrorSerializer = inline_serializer(
@@ -294,9 +313,9 @@ def _create_basket_from_product(
         basket = establish_basket_for_request(request, for_update=True)
 
         if not getattr(settings, "ENABLE_MULTIPLE_CART_ITEMS", False):
+            # The basket's discount stays: refresh_basket_discounts below
+            # checks it against the new item.
             basket.basket_items.all().delete()
-            # Don't clear discounts here — the read→delete→reapply logic below
-            # already preserves and re-checks them correctly.
 
         # FUTURE: This is where the basket_add hook was called.
 
@@ -322,40 +341,7 @@ def _create_basket_from_product(
                 ),
             )
 
-            # Discounts (including auto-applied financial assistance) are only
-            # ever computed against a real user, and shouldn't show up at all for
-            # a logged-out cart - so this whole step is skipped for anonymous
-            # baskets rather than run against a basket with no user to check.
-            existing_basket_discounts = [
-                bd.redeemed_discount for bd in basket.discounts.all()
-            ]
-            discounts_to_apply = [
-                *existing_basket_discounts,
-                *list(get_auto_apply_discounts_for_basket(basket.id).all()),
-            ]
-
-            # Clear the discounts that are in the basket - we retained whatever was
-            # already applied above and will re-apply so the codes get re-checked. (So,
-            # if a code has now expired, you don't get it anymore.)
-            BasketDiscount.objects.filter(redeemed_basket=basket).delete()
-
-            for discount in discounts_to_apply:
-                apply_discount_to_basket(basket, discount, allow_finaid=True)
-
-            # Order matters - apply the code supplied last so we can always attach a
-            # better-value discount by hand if we want. (Also, turn off finaid flag here.)
-            if discount_code:
-                try:
-                    supplied_discount = Discount.objects.get(
-                        discount_code=discount_code
-                    )
-                    apply_discount_to_basket(basket, supplied_discount)
-                except Discount.DoesNotExist:
-                    pass
-
-            # Contract pricing goes last - if it wins, the item gets tied to the
-            # contract, and that only holds if nothing replaces its code after.
-            apply_contract_discounts_to_basket(basket)
+        refresh_basket_discounts(basket, discount_code=discount_code)
 
     basket.refresh_from_db()
 
@@ -520,18 +506,7 @@ def create_basket_with_products(request):
             status=status.HTTP_451_UNAVAILABLE_FOR_LEGAL_REASONS,
         )
 
-    auto_apply_discounts = get_auto_apply_discounts_for_basket(basket.id)
-    for discount in auto_apply_discounts:
-        apply_discount_to_basket(basket, discount, allow_finaid=True)
-
-    if discount_code:
-        try:
-            discount = Discount.objects.get(discount_code=discount_code)
-            apply_discount_to_basket(basket, discount)
-        except Discount.DoesNotExist:
-            pass
-
-    apply_contract_discounts_to_basket(basket)
+    refresh_basket_discounts(basket, discount_code=discount_code)
 
     basket.refresh_from_db()
 

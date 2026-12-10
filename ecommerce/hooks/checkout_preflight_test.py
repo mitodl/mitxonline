@@ -11,6 +11,7 @@ from ecommerce.api import _run_checkout_preflight
 from ecommerce.factories import (
     BasketFactory,
     BasketItemFactory,
+    ProductFactory,
     UnlimitedUseDiscountFactory,
 )
 from ecommerce.hooks.checkout_preflight import (
@@ -20,11 +21,10 @@ from ecommerce.hooks.checkout_preflight import (
     _check_basket_purchasable,
     hookimpl,
 )
-from ecommerce.models import BasketDiscount
+from ecommerce.models import BasketDiscount, DiscountProduct
 from main.constants import (
     USER_MSG_TYPE_BASKET_EMPTY,
     USER_MSG_TYPE_COURSE_NON_UPGRADABLE,
-    USER_MSG_TYPE_DISCOUNT_INVALID,
     USER_MSG_TYPE_ENROLL_BLOCKED,
     USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
     USER_MSG_TYPE_ENROLL_DUPLICATED,
@@ -111,36 +111,25 @@ def test_check_basket_purchasable_compliance_declined(
         }
 
 
-@pytest.mark.parametrize("discounts_valid", [True, False])
-def test_check_basket_discounts(mocker, basket_request, discounts_valid):
-    """Invalid discounts get cleared and the user's discounts reapplied."""
+def test_check_basket_discounts_drops_a_price_neutral_invalid_discount(basket_request):
+    """
+    A discount that no longer holds but never lowered the price is dropped
+    without stopping checkout: the learner pays what the basket showed.
+    """
 
     request, basket = basket_request
-    mocker.patch(
-        "ecommerce.api.check_basket_discounts_for_validity",
-        return_value=discounts_valid,
-    )
-    mocked_apply = mocker.patch("ecommerce.api.apply_user_discounts")
+    discount = UnlimitedUseDiscountFactory.create()
+    # Scoped to another product, so it prices nothing in this basket.
+    DiscountProduct.objects.create(discount=discount, product=ProductFactory.create())
     BasketDiscount.objects.create(
         redemption_date=now_in_utc(),
         redeemed_by=request.user,
-        redeemed_discount=UnlimitedUseDiscountFactory.create(),
+        redeemed_discount=discount,
         redeemed_basket=basket,
     )
 
-    result = _check_basket_discounts(request, basket)
-
-    if discounts_valid:
-        assert result is None
-        mocked_apply.assert_not_called()
-        assert basket.discounts.count() == 1
-    else:
-        assert result == {
-            "invalid_discounts": True,
-            "error": USER_MSG_TYPE_DISCOUNT_INVALID,
-        }
-        assert basket.discounts.count() == 0
-        mocked_apply.assert_called_once_with(basket)
+    assert _check_basket_discounts(request, basket) is None
+    assert not basket.discounts.exists()
 
 
 @pytest.mark.parametrize("b2b_error", [{}, {"invalid_discounts": True, "error": "x"}])

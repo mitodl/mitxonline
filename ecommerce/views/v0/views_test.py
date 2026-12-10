@@ -97,6 +97,7 @@ from flexiblepricing.factories import (
     FlexiblePriceTierFactory,
     approve_flexible_price,
 )
+from flexiblepricing.models import FlexiblePrice
 from main.constants import (
     USER_MSG_TYPE_B2B_ERROR_MISSING_ENROLLMENT_CODE,
     USER_MSG_TYPE_BASKET_EMPTY,
@@ -433,6 +434,228 @@ def test_get_basket_totals_are_decimal_strings(user_drf_client, user):
     resp = user_drf_client.get(reverse("v0:baskets_api-detail", args=[basket.id]))
     assert resp.json()["total_price"] == str(item.product.price)
     assert resp.json()["discounted_price"] == str(item.product.price)
+
+
+# What reading a one-item basket costs with a code applied and financial
+# assistance on offer, refreshing its discounts included. Serializing alone is
+# 23; each candidate discount costs several more in apply_discount_to_basket.
+# A drop is welcome and means lowering this.
+BASKET_READ_QUERIES = 70
+
+
+def _read_basket(client):
+    """The user's basket, as the basket list API returns it."""
+    resp = client.get(reverse("v0:baskets_api-list"))
+    assert resp.status_code == 200
+    (basket,) = resp.json()
+    return basket
+
+
+def _applied_codes(basket_json):
+    return [d["redeemed_discount"]["discount_code"] for d in basket_json["discounts"]]
+
+
+@pytest.fixture
+def basket_of_100(user):
+    """The user's basket, holding one course run priced at 100 and no discount."""
+    run = CourseRunFactory.create()
+    with reversion.create_revision():
+        product = ProductFactory.create(purchasable_object=run, price=Decimal(100))
+    basket = BasketFactory.create(user=user)
+    BasketItemFactory.create(basket=basket, product=product)
+    return SimpleNamespace(basket=basket, run=run, product=product)
+
+
+@pytest.mark.parametrize("read_basket_first", [True, False])
+def test_financial_assistance_approved_after_the_add_is_shown_and_charged(
+    user, user_drf_client, basket_of_100, read_basket_first
+):
+    """
+    Financial assistance approved after the course went into the basket shows
+    on the next basket read, and checkout charges it whether or not the
+    learner read the basket first.
+    """
+    approve_flexible_price(user, basket_of_100.run.course, 25)
+
+    if read_basket_first:
+        assert _read_basket(user_drf_client)["discounted_price"] == "75.00"
+
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
+    assert resp.status_code == 200
+    line = Order.objects.get(purchaser=user).lines.get()
+    assert line.discounted_price == Decimal(75)
+
+
+def test_start_checkout_after_financial_assistance_is_denied(
+    user, user_drf_client, basket_of_100
+):
+    """
+    A financial assistance tier the learner no longer has comes off the basket
+    at checkout, which stops with invalid_discounts so they see the list price
+    before paying it.
+    """
+    approve_flexible_price(user, basket_of_100.run.course, 25)
+    assert _read_basket(user_drf_client)["discounted_price"] == "75.00"
+    FlexiblePrice.objects.filter(user=user).update(status=FlexiblePriceStatus.DENIED)
+
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
+
+    assert resp.status_code == 400
+    assert resp.json()["error"] == USER_MSG_TYPE_DISCOUNT_INVALID
+    assert _read_basket(user_drf_client)["discounted_price"] == "100.00"
+
+
+def test_discount_refresh_does_not_record_a_hubspot_cart_add(
+    settings, mocker, user, user_drf_client, basket_of_100
+):
+    """
+    Reading the basket and checking out reprice it without telling HubSpot the
+    learner added something to their cart.
+    """
+    approve_flexible_price(user, basket_of_100.run.course, 25)
+    settings.MITOL_HUBSPOT_API_PRIVATE_TOKEN = "token"  # noqa: S105
+    cart_add = mocker.patch("hubspot_sync.tasks.sync_cart_add_event_with_hubspot")
+
+    assert _read_basket(user_drf_client)["discounted_price"] == "75.00"
+    detail = reverse("v0:baskets_api-detail", args=[basket_of_100.basket.id])
+    assert user_drf_client.get(detail).status_code == 200
+    FlexiblePrice.objects.filter(user=user).update(status=FlexiblePriceStatus.DENIED)
+    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
+
+    assert resp.status_code == 400
+    cart_add.apply_async.assert_not_called()
+
+
+def test_basket_read_picks_up_a_promotion_that_started_after_the_add(
+    user_drf_client, basket_of_100
+):
+    """An automatic discount whose window opens after the add applies on read."""
+    starts = now_in_utc() + timedelta(days=1)
+    promotion = UnlimitedUseDiscountFactory.create(
+        automatic=True,
+        activation_date=starts,
+        discount_type=DISCOUNT_TYPE_PERCENT_OFF,
+        amount=10,
+    )
+    assert _read_basket(user_drf_client)["discounted_price"] == "100.00"
+
+    with freezegun.freeze_time(starts + timedelta(hours=1)):
+        basket = _read_basket(user_drf_client)
+
+    assert basket["discounted_price"] == "90.00"
+    assert _applied_codes(basket) == [promotion.discount_code]
+
+
+@pytest.mark.parametrize("automatic_percent_off", [10, 50])
+def test_basket_read_keeps_a_code_over_an_automatic_discount_that_is_no_better(
+    user, user_drf_client, basket_of_100, automatic_percent_off
+):
+    """
+    A code the learner entered stays when an automatic discount charges more or
+    the same.
+    """
+    code = UnlimitedUseDiscountFactory.create(
+        discount_type=DISCOUNT_TYPE_PERCENT_OFF, amount=50
+    )
+    BasketDiscount.objects.create(
+        redemption_date=now_in_utc(),
+        redeemed_by=user,
+        redeemed_discount=code,
+        redeemed_basket=basket_of_100.basket,
+    )
+    UnlimitedUseDiscountFactory.create(
+        automatic=True,
+        discount_type=DISCOUNT_TYPE_PERCENT_OFF,
+        amount=automatic_percent_off,
+    )
+
+    basket = _read_basket(user_drf_client)
+
+    assert basket["discounted_price"] == "50.00"
+    assert _applied_codes(basket) == [code.discount_code]
+
+
+def test_basket_read_that_changes_nothing_leaves_the_discount_row_alone(
+    user, user_drf_client, basket_of_100
+):
+    """Reading a basket whose discount still holds doesn't rewrite it."""
+    applied = BasketDiscount.objects.create(
+        redemption_date=now_in_utc() - timedelta(days=1),
+        redeemed_by=user,
+        redeemed_discount=UnlimitedUseDiscountFactory.create(),
+        redeemed_basket=basket_of_100.basket,
+    )
+
+    _read_basket(user_drf_client)
+
+    after = BasketDiscount.objects.get(redeemed_basket=basket_of_100.basket)
+    assert (after.id, after.redemption_date) == (applied.id, applied.redemption_date)
+
+
+def test_basket_read_keeps_contract_pricing_for_a_contract_item(user, user_drf_client):
+    """
+    An item tied to a contract keeps the contract's price, even when an
+    automatic discount would charge less: checkout refuses a contract item
+    without its contract's code.
+    """
+    contract = ContractPageFactory.create(
+        membership_type=CONTRACT_MEMBERSHIP_MANAGED,
+        enrollment_fixed_price=Decimal(10),
+    )
+    user.b2b_contracts.add(contract)
+    run = CourseRunFactory.create(b2b_only=False, b2b_contracts=[contract])
+    with reversion.create_revision():
+        product = ProductFactory.create(purchasable_object=run, price=Decimal(100))
+    basket = BasketFactory.create(user=user)
+    BasketItemFactory.create(basket=basket, product=product)
+    # The first read ties the item to the contract.
+    assert _read_basket(user_drf_client)["discounted_price"] == "10.00"
+    UnlimitedUseDiscountFactory.create(
+        automatic=True, discount_type=DISCOUNT_TYPE_FIXED_PRICE, amount=5
+    )
+
+    basket_json = _read_basket(user_drf_client)
+
+    assert basket_json["discounted_price"] == "10.00"
+    assert basket.basket_items.get().b2b_contract == contract
+    assert basket.discounts.get().redeemed_discount.b2b_contract_id == contract.id
+
+
+def _basket_read_query_count(client):
+    with CaptureQueriesContext(connection) as queries:
+        _read_basket(client)
+    return len(queries.captured_queries)
+
+
+@pytest.mark.parametrize("unrelated_promotions", [0, 5])
+def test_basket_read_query_count_ignores_promotions_for_other_products(
+    user, user_drf_client, basket_of_100, unrelated_promotions
+):
+    """
+    Pin what a basket read costs in queries with a code applied and financial
+    assistance on offer. Automatic discounts live for other products are
+    filtered out of the candidates in SQL, so they add nothing; checked one by
+    one, each would cost several queries on every read.
+    """
+    approve_flexible_price(user, basket_of_100.run.course, 25)
+    BasketDiscount.objects.create(
+        redemption_date=now_in_utc(),
+        redeemed_by=user,
+        redeemed_discount=UnlimitedUseDiscountFactory.create(
+            discount_type=DISCOUNT_TYPE_PERCENT_OFF, amount=50
+        ),
+        redeemed_basket=basket_of_100.basket,
+    )
+    for _ in range(unrelated_promotions):
+        DiscountProduct.objects.create(
+            discount=UnlimitedUseDiscountFactory.create(automatic=True),
+            product=ProductFactory.create(),
+        )
+    # The ContentType cache is process-wide, so the first read in a process
+    # pays its misses.
+    _read_basket(user_drf_client)
+
+    assert _basket_read_query_count(user_drf_client) == BASKET_READ_QUERIES
 
 
 def test_get_basket_items(user_drf_client, user):
@@ -2211,33 +2434,29 @@ def test_start_checkout_with_unupgradable_course(user, user_drf_client):
     assert resp.status_code == 400
 
 
-@pytest.mark.skip_nplusone_check
-def test_start_checkout_with_bad_discount(user, user_drf_client):
-    """Test that we get an error if the user has a bad discount in the basket."""
-
-    basket = BasketFactory.create(user=user)
-    BasketItemFactory.create(basket=basket)
-    discount = UnlimitedUseDiscountFactory.create()
-
-    other_product = ProductFactory.create()
-    DiscountProduct.objects.create(
-        discount=discount,
-        product=other_product,
+def test_start_checkout_with_expired_discount(user, user_drf_client, basket_of_100):
+    """
+    A code that expired since the learner applied it stops checkout with
+    invalid_discounts and no order, and the basket shows the new price.
+    """
+    expires = now_in_utc() + timedelta(days=1)
+    code = UnlimitedUseDiscountFactory.create(
+        expiration_date=expires, discount_type=DISCOUNT_TYPE_PERCENT_OFF, amount=50
     )
-
     BasketDiscount.objects.create(
         redemption_date=now_in_utc(),
         redeemed_by=user,
-        redeemed_discount=discount,
-        redeemed_basket=basket,
+        redeemed_discount=code,
+        redeemed_basket=basket_of_100.basket,
     )
 
-    resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
-    resp_body = resp.json()
+    with freezegun.freeze_time(expires + timedelta(hours=1)):
+        resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
-    assert "error" in resp_body
-    assert resp_body["error"] == USER_MSG_TYPE_DISCOUNT_INVALID
     assert resp.status_code == 400
+    assert resp.json()["error"] == USER_MSG_TYPE_DISCOUNT_INVALID
+    assert not Order.objects.filter(purchaser=user).exists()
+    assert _read_basket(user_drf_client)["discounted_price"] == "100.00"
 
 
 def test_order_history_list(user, user_drf_client):

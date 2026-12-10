@@ -113,7 +113,10 @@ def checkout_validate_basket(request, basket, options):
 @hookspec(firstresult=True)
 def checkout_validate_discounts(request, basket):
     """
-    Check that the discounts applied to the basket are valid.
+    Bring the basket's discounts up to date and check them.
+
+    Hooks may change the basket's discounts; checkout_finalize_basket sees
+    the result.
 
     This is a first result spec: the first hook to return something stops
     processing, and checkout returns that result to the caller.

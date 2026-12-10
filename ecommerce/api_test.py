@@ -56,7 +56,6 @@ from ecommerce.api import (
     apply_user_discounts,
     auto_refund_request,
     check_and_process_pending_orders_for_resolution,
-    check_basket_discounts_for_validity,
     check_for_double_spent_sources,
     check_for_duplicate_discount_redemptions,
     claim_anonymous_basket,
@@ -3503,29 +3502,6 @@ def test_apply_user_discounts_validates_against_the_whole_basket(
     apply_user_discounts(basket)
 
     assert basket.discounts.get().redeemed_discount == paid_amount_off_source.discount
-
-
-def test_revalidation_passes_a_resolvable_program_child_purchase_discount(
-    paid_amount_off_source,
-):
-    """
-    Both revalidation call sites hand the basket's products to is_redeemable_by.
-    Without them a program-child-purchase discount fails closed, and a False from
-    check_basket_discounts_for_validity wipes every basket discount and blocks
-    checkout.
-    """
-    basket = Basket.objects.create(user=paid_amount_off_source.user)
-    BasketItem.objects.create(
-        basket=basket, product=paid_amount_off_source.program_product, quantity=1
-    )
-    UserDiscount.objects.create(
-        user=paid_amount_off_source.user, discount=paid_amount_off_source.discount
-    )
-
-    apply_user_discounts(basket)
-
-    assert basket.discounts.get().redeemed_discount == paid_amount_off_source.discount
-    assert check_basket_discounts_for_validity(basket) is True
 
 
 STRIPE_TEST_PAYMENT_INTENT_ID = "pi_1GszsK2eZvKYlo2CfhZyoZLp"

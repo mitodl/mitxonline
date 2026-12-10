@@ -28,6 +28,7 @@ from mitol.payment_gateway.constants import (
 )
 
 from b2b.api import (
+    apply_contract_discounts_to_basket,
     get_active_contracts_from_basket_items,
     is_discount_supplied_for_b2b_purchase,
 )
@@ -262,8 +263,6 @@ def _run_checkout_preflight(
     Returns:
     - dict|None: the error payload from the first check that failed, or None
     """
-    from b2b.api import apply_contract_discounts_to_basket  # noqa: PLC0415
-
     pm = get_plugin_manager()
 
     if result := pm.hook.checkout_validate_basket(
@@ -275,9 +274,6 @@ def _run_checkout_preflight(
         },
     ):
         return result
-
-    if not skip_discount_check:
-        apply_contract_discounts_to_basket(basket)
 
     if not skip_discount_check and (
         result := pm.hook.checkout_validate_discounts(request=request, basket=basket)
@@ -482,27 +478,6 @@ def check_discount_for_products(discount, basket, products=None):
     basket_products = basket.get_products() if products is None else products
 
     return discount.check_validity_with_products(basket_products)
-
-
-def check_basket_discounts_for_validity(basket):
-    """
-    Checks the validity of the discounts in the basket against the user and
-    the products in the basket.
-
-    Returns:
-        boolean: True if all discounts are valid, False otherwise.
-    """
-    basket_products = basket.get_products()
-
-    for basket_discount in basket.discounts.all():
-        if not basket_discount.redeemed_discount.is_redeemable_by(
-            basket.user, basket_products
-        ) or not check_discount_for_products(
-            basket_discount.redeemed_discount, basket, basket_products
-        ):
-            return False
-
-    return True
 
 
 def apply_user_discounts(basket):
@@ -1965,7 +1940,7 @@ def get_auto_apply_discounts_for_basket(basket_id: int) -> QuerySet[Discount]:
 
 
 def apply_discount_to_basket(
-    basket: Basket, discount: Discount, *, allow_finaid=False
+    basket: Basket, discount: Discount, *, allow_finaid=False, replace_on_tie=True
 ) -> DiscountApplication:
     """
     Apply a discount to a basket.
@@ -1979,7 +1954,8 @@ def apply_discount_to_basket(
     - The discount is not a discount marked as financial assistance
       (``payment_type``), unless allow_finaid is set
     - The discount prices some basket item at or below that item's current
-      discounted price (comparing line totals, so quantity counts)
+      discounted price (comparing line totals, so quantity counts); strictly
+      below when replace_on_tie is off
     - The discount doesn't replace a contract's code while a basket item is
       tied to that contract, unless it's a code for the same contract: checkout
       rejects an item tied to a paid contract without its code
@@ -1993,12 +1969,12 @@ def apply_discount_to_basket(
     otherwise no class of discount outranks another, so a user-tied discount, a
     financial assistance tier discount, an automatic discount and a typed-in
     code all compete on price alone, and a candidate that ties the applied price
-    replaces it, which is why the basket view applies the code the learner typed
-    in last. Those views tie an item to a contract only after every other
-    discount is applied. With several items bullet 3 applies as written: a
-    candidate is kept when it prices *some* item at or below the applied price,
-    so which candidates survive, and the basket total, depend on the order they
-    arrive in.
+    replaces it unless replace_on_tie is off, which is why the basket view
+    applies the code the learner typed in last. Those views tie an item to a
+    contract only after every other discount is applied. With several items
+    bullet 3 applies as written: a candidate is kept when it prices *some* item
+    at or below the applied price, so which candidates survive, and the basket
+    total, depend on the order they arrive in.
 
     This function is not for use with B2B or verified program enrollment code
     redemption. Those use cases have their own redemption code paths because
@@ -2008,6 +1984,8 @@ def apply_discount_to_basket(
         discount (Discount): The Discount to apply to the basket.
     Keyword Args:
         allow_finaid (bool): Allow a financial assistance discount through.
+        replace_on_tie (bool): Replace the applied discount with one that gives
+            the same price.
     Returns:
         DiscountApplication: APPLIED if the basket now carries the discount,
         NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3,
@@ -2038,9 +2016,11 @@ def apply_discount_to_basket(
         for item in basket.basket_items.all():
             test_price = discount.discount_product(item.product, basket.user)
             # test_price is a unit price; discounted_price is the line total.
-            if (
-                test_price is not None
-                and item.discounted_price >= test_price * item.quantity
+            if test_price is None:
+                continue
+            candidate_price = test_price * item.quantity
+            if item.discounted_price > candidate_price or (
+                replace_on_tie and item.discounted_price == candidate_price
             ):
                 found_better = True
                 break
@@ -2055,6 +2035,134 @@ def apply_discount_to_basket(
         create_defaults=defaults,
     )
     return DiscountApplication.APPLIED
+
+
+def refresh_basket_discounts(basket: Basket, *, discount_code: str | None = None):
+    """
+    Give the basket the discount the learner should get for what's in it now.
+
+    The candidates go through apply_discount_to_basket in this order:
+
+    1. the discount already on the basket, so a code the learner typed in keeps
+       competing, and a tied contract's code is in place before anything else
+       is tried (apply_discount_to_basket's bullet 4); then, if an item is
+       tied to a contract, the contract's codes, so a spent one-time code is
+       swapped for a live one before a cheaper discount can take its place
+       and leave the item without the code checkout requires
+    2. the discounts on offer to the learner for the basket's products:
+       automatic ones, ones tied to the learner, and the learner's financial
+       assistance tier
+    3. ``discount_code``, if given and it exists
+    4. for items not yet tied to a contract, the enrollment codes of the
+       learner's contracts (b2b.api.apply_contract_discounts_to_basket), which
+       must come last
+
+    So for the single-item baskets checkout builds, the cheapest discount wins,
+    except that a tied contract's code stays. Steps 1 and 2 don't replace on a
+    tie, so a discount the basket already has keeps its place against an
+    offered one that gives the same price; ``discount_code`` and the contract
+    codes do, as a code the learner types in does. A refresh that leaves the
+    basket's discount and its items' contracts as they were writes nothing.
+
+    The discount already on the basket is checked again rather than kept, so
+    one that expired, ran out of redemptions, or is a financial assistance tier
+    the learner no longer has drops out, and the basket can cost more after a
+    refresh than before. It is checked with allow_finaid off: a tier comes back
+    only by being the learner's current tier, from step 2.
+
+    An anonymous basket is left alone. Discounts are only ever computed against
+    a real user, and a logged-out cart shows none.
+
+    Args:
+        basket (Basket): the basket to refresh
+    Keyword Args:
+        discount_code (str or None): a code the learner just supplied; one that
+            doesn't exist is ignored
+    """
+    if basket.is_anonymous:
+        return
+
+    with transaction.atomic():
+        # The basket holds at most one BasketDiscount (unique per user and
+        # basket), and this deletes and recreates it. Locking the basket row
+        # makes concurrent refreshes queue instead of racing on that insert.
+        list(
+            Basket.objects.select_for_update()
+            .filter(pk=basket.pk)
+            .values_list("pk", flat=True)
+        )
+
+        offered = (
+            get_auto_apply_discounts_for_basket(basket.id)
+            # Narrows to the discounts that can price something in the basket,
+            # as quote_user_price does. apply_discount_to_basket would reject
+            # the rest, but only after several queries each, and automatic
+            # discounts live for other products would make every basket read
+            # pay for them.
+            .filter(
+                Q(products__isnull=True)
+                | Q(products__product__basket_item__basket=basket)
+            )
+            .filter(
+                Q(user_discount_discount__isnull=True)
+                | Q(user_discount_discount__user=basket.user)
+            )
+            .distinct()
+            .order_by("id")
+        )
+        existing = [
+            basket_discount.redeemed_discount
+            for basket_discount in basket.discounts.select_related("redeemed_discount")
+        ]
+        item_contracts = _basket_item_contracts(basket)
+        item_contract_ids = [contract_id for _, contract_id in item_contracts]
+
+        # Recomputed from scratch, then rolled back if it lands where it
+        # started, so a refresh that changes nothing writes nothing.
+        savepoint = transaction.savepoint()
+        BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+
+        for discount in existing:
+            apply_discount_to_basket(basket, discount, replace_on_tie=False)
+
+        # A tied item gets its contract's code here, if the learner is still in
+        # the contract, and apply_discount_to_basket keeps it from then on. So
+        # the last step is needed only to tie untied items.
+        # apply_contract_discounts_to_basket locks the contract each time it
+        # runs, so it runs once for a single-item basket.
+        if any(item_contract_ids):
+            apply_contract_discounts_to_basket(basket)
+
+        for discount in offered:
+            apply_discount_to_basket(
+                basket, discount, allow_finaid=True, replace_on_tie=False
+            )
+
+        if discount_code:
+            try:
+                supplied = Discount.objects.get(discount_code=discount_code)
+            except Discount.DoesNotExist:
+                pass
+            else:
+                apply_discount_to_basket(basket, supplied)
+
+        if None in item_contract_ids:
+            apply_contract_discounts_to_basket(basket)
+
+        unchanged = sorted(
+            basket.discounts.values_list("redeemed_discount_id", flat=True)
+        ) == sorted(discount.id for discount in existing) and (
+            _basket_item_contracts(basket) == item_contracts
+        )
+        if unchanged:
+            transaction.savepoint_rollback(savepoint)
+        else:
+            transaction.savepoint_commit(savepoint)
+
+
+def _basket_item_contracts(basket: Basket) -> list[tuple[int, int | None]]:
+    """Each basket item's id and the contract it's tied to, if any."""
+    return list(basket.basket_items.order_by("id").values_list("id", "b2b_contract_id"))
 
 
 def create_verified_program_discount(program):

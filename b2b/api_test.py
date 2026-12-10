@@ -4026,11 +4026,16 @@ def test_apply_user_discounts_applies_contract_code(public_contract_run):
     assert item.discounted_price == Decimal(10)
 
 
-def test_checkout_swaps_in_unused_contract_code(public_contract_run):
+@pytest.mark.parametrize("cheaper_automatic_discount", [False, True])
+def test_checkout_swaps_in_unused_contract_code(
+    public_contract_run, cheaper_automatic_discount
+):
     """
     If the basket's one-time contract code was redeemed by someone else, checkout
     should swap in an unused code before checking the basket's discounts, rather
-    than clearing the code and returning discount-invalid.
+    than clearing the code and returning discount-invalid. That holds even when
+    an automatic discount charges less: the item is tied to the contract, and
+    checkout refuses it without the contract's code.
     """
 
     from ecommerce.api import generate_checkout_payload  # noqa: PLC0415
@@ -4042,13 +4047,19 @@ def test_checkout_swaps_in_unused_contract_code(public_contract_run):
         OneTimeDiscountFactory.create(
             is_bulk=True,
             discount_type=DISCOUNT_TYPE_FIXED_PRICE,
-            amount=Decimal(0),
+            amount=contract.enrollment_fixed_price,
             b2b_contract=contract,
         )
         for _ in range(2)
     ]
     for code in (used_code, unused_code):
         DiscountProduct.objects.create(discount=code, product=product)
+    if cheaper_automatic_discount:
+        UnlimitedUseDiscountFactory.create(
+            automatic=True,
+            discount_type=DISCOUNT_TYPE_FIXED_PRICE,
+            amount=contract.enrollment_fixed_price - 5,
+        )
 
     user = _make_contract_user({"c": contract}, ["c"])
     basket = _basket_with(user, product, contract)

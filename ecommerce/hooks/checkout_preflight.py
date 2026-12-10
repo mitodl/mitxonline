@@ -10,6 +10,7 @@ imports the plugin manager, which imports this module.
 """
 
 import logging
+from decimal import Decimal
 
 import pluggy
 
@@ -83,29 +84,45 @@ def _check_basket_purchasable(basket, options) -> dict | None:
     return None
 
 
-def _check_basket_discounts(request, basket) -> dict | None:  # noqa: ARG001
-    """
-    Check that the basket's discounts are still valid.
+def _basket_total(basket) -> Decimal:
+    """What the basket's items cost with the discount it carries right now."""
 
-    If they aren't, clear them and reapply the ones the user should get, so
-    the user can see the corrected price before they try again.
-    """
-
-    from ecommerce.api import (  # noqa: PLC0415
-        apply_user_discounts,
-        check_basket_discounts_for_validity,
+    # BasketItem.discounted_price is cached per instance, so this reads fresh
+    # items rather than any the caller already priced.
+    return sum(
+        (
+            item.discounted_price
+            for item in basket.basket_items.select_related("product")
+        ),
+        Decimal(0),
     )
 
-    if check_basket_discounts_for_validity(basket):
-        return None
 
-    # We only allow one discount per basket so clear all of them here.
-    basket.discounts.all().delete()
-    apply_user_discounts(basket)
-    return {
-        "invalid_discounts": True,
-        "error": USER_MSG_TYPE_DISCOUNT_INVALID,
-    }
+def _check_basket_discounts(request, basket) -> dict | None:  # noqa: ARG001
+    """
+    Give the basket the discounts the learner should get now, and stop
+    checkout if that raised the price.
+
+    A newly available better discount just applies. When the refresh raises
+    the basket's total, checkout stops with invalid_discounts, so the learner
+    sees the new price before paying it. For the single-item baskets checkout
+    builds, that happens only when the discount the basket carried no longer
+    holds: it expired, ran out of redemptions, is a financial assistance tier
+    the learner no longer has, and so on (see refresh_basket_discounts).
+    """
+
+    from ecommerce.api import refresh_basket_discounts  # noqa: PLC0415
+
+    total_before = _basket_total(basket)
+    refresh_basket_discounts(basket)
+
+    if _basket_total(basket) > total_before:
+        return {
+            "invalid_discounts": True,
+            "error": USER_MSG_TYPE_DISCOUNT_INVALID,
+        }
+
+    return None
 
 
 def _check_basket_finalized(request, basket) -> dict | None:  # noqa: ARG001
