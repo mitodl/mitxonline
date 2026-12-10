@@ -91,3 +91,11 @@ POST /api/v0/baskets/create_with_products/ the `discounted_price` response's pro
 POST /api/v0/baskets/create_with_products/ the `total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
 GET /api/v0/baskets/{id}/ the `discounted_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
 GET /api/v0/baskets/{id}/ the `total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+
+# /api/v1/departments/ removed (hq#14768). It has returned 500 on every
+# request since PR #3001 (v0.131.3) and has no callers: MITx Online's
+# frontend uses /api/v2/departments/, which is unchanged.
+#
+# Delete this block once the change has shipped to `release`.
+GET /api/v1/departments/ API path removed without deprecation
+GET /api/v1/departments/{id}/ API path removed without deprecation
