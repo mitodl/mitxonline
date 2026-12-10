@@ -104,7 +104,7 @@ dev = [
     "pdbpp>=0.11.6,<0.12",
     "pytest-cov>=7.0.0,<8",
     "pytest-django>=4.5.2,<5",
-    "pytest-env>=1.0.0,<2",
+    "pytest-env>=1.8.6,<2",
     "pytest-lazy-fixtures>=1.1.4,<2",
     "pytest-mock>=3.11.1,<4",
     "responses>=0.26.0,<0.27",
@@ -349,50 +349,57 @@ filterwarnings = [
     # google-api-core warns from 2026-10-24 that it drops Python 3.11 on 2027-10-24
     "ignore:You are using a Python version .* which Google will stop supporting:FutureWarning",
 ]
-env = [
-  "AWS_ACCESS_KEY_ID=",
-  "AWS_SECRET_ACCESS_KEY=",
-  "AWS_STORAGE_BUCKET_NAME=",
-  "CELERY_TASK_ALWAYS_EAGER=True",
-  "DEBUG=False",
-  "DJANGO_SETTINGS_MODULE=main.settings",
-  "GOOGLE_DOMAIN_VERIFICATION_TAG_VALUE=",
-  "KEYCLOAK_BASE_URL=http://keycloak/",
-  "KEYCLOAK_REALM_NAME=ol-test",
-  "KEYCLOAK_CLIENT_ID=mitxonline",
-  "KEYCLOAK_DISCOVERY_URL=https://keycloak/",
-  "KEYCLOAK_ADMIN_CLIENT_ID=apisix",
-  "KEYCLOAK_ADMIN_CLIENT_SECRET=fake_admin_secret",
-  "KEYCLOAK_ADMIN_CLIENT_SCOPES=openid profile email",
-  "KEYCLOAK_ADMIN_CLIENT_NO_VERIFY_SSL=True",
-  "LOGOUT_REDIRECT_URL=https://openedx.odl.local/logout",
-  "MAILGUN_KEY=invalid-key",
-  "MAILGUN_SENDER_DOMAIN=localhost",
-  "MITOL_APIGATEWAY_DISABLE_MIDDLEWARE=True",
-  "MITOL_HUBSPOT_API_PRIVATE_TOKEN=",
-  "MITX_ONLINE_BASE_URL=http://mitxonline.odl.local",
-  "MITX_ONLINE_DB_DISABLE_SSL=True",
-  "MITX_ONLINE_SECURE_SSL_REDIRECT=False",
-  "MITX_ONLINE_EMAIL_BACKEND=django.core.mail.backends.locmem.EmailBackend",
-  "MITX_ONLINE_NOTIFICATION_EMAIL_BACKEND=django.core.mail.backends.locmem.EmailBackend",
-  "MITX_ONLINE_ENVIRONMENT=pytest",
-  "MITX_ONLINE_USE_S3=False",
-  "MITXONLINE_DOCKER_BASE_URL=",
-  "OPENEDX_API_BASE_URL=http://localhost:18000",
-  "OPENEDX_API_CLIENT_ID=fake_client_id",
-  "OPENEDX_API_CLIENT_SECRET=fake_client_secret",
-  "OPENEDX_SERVICE_WORKER_API_TOKEN=fake_service_worker_token",
-  "SENTRY_DSN=",
-  "POSTHOG_ENABLED=True",
-  "UAI_MITOL_HUBSPOT_API_PRIVATE_TOKEN=",
-  "MITOL_PAYMENT_GATEWAY_STRIPE_API_KEY=not-a-real-key",
-]
 markers = [
   "dont_mock_enrollments",
   "skip_nplusone_check",
   "zeal_allow(model, field): ignore one known N+1 (see fixtures/common.py check_nplusone)"
 ]
 pythonpath = ["."]
+
+[tool.pytest_env]
+AWS_ACCESS_KEY_ID = ""
+AWS_SECRET_ACCESS_KEY = ""
+AWS_STORAGE_BUCKET_NAME = ""
+CELERY_TASK_ALWAYS_EAGER = "True"
+DEBUG = "False"
+DJANGO_SETTINGS_MODULE = "main.settings"
+GOOGLE_DOMAIN_VERIFICATION_TAG_VALUE = ""
+KEYCLOAK_BASE_URL = "http://keycloak/"
+KEYCLOAK_REALM_NAME = "ol-test"
+KEYCLOAK_CLIENT_ID = "mitxonline"
+KEYCLOAK_DISCOVERY_URL = "https://keycloak/"
+KEYCLOAK_ADMIN_CLIENT_ID = "apisix"
+KEYCLOAK_ADMIN_CLIENT_SECRET = "fake_admin_secret"
+KEYCLOAK_ADMIN_CLIENT_SCOPES = "openid profile email"
+KEYCLOAK_ADMIN_CLIENT_NO_VERIFY_SSL = "True"
+LOGOUT_REDIRECT_URL = "https://openedx.odl.local/logout"
+MAILGUN_KEY = "invalid-key"
+MAILGUN_SENDER_DOMAIN = "localhost"
+MITOL_APIGATEWAY_DISABLE_MIDDLEWARE = "True"
+MITOL_HUBSPOT_API_PRIVATE_TOKEN = ""
+MITX_ONLINE_ADMIN_EMAIL = "example@localhost"
+MITX_ONLINE_BASE_URL = "http://mitxonline.odl.local"
+MITX_ONLINE_DB_DISABLE_SSL = "True"
+MITX_ONLINE_SECURE_SSL_REDIRECT = "False"
+MITX_ONLINE_EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
+MITX_ONLINE_NOTIFICATION_EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
+MITX_ONLINE_ENVIRONMENT = "pytest"
+MITX_ONLINE_USE_S3 = "False"
+MITXONLINE_DOCKER_BASE_URL = ""
+OPENEDX_API_BASE_URL = "http://localhost:18000"
+OPENEDX_API_CLIENT_ID = "fake_client_id"
+OPENEDX_API_CLIENT_SECRET = "fake_client_secret"
+OPENEDX_SERVICE_WORKER_API_TOKEN = "fake_service_worker_token"
+SENTRY_DSN = ""
+POSTHOG_ENABLED = "True"
+SECRET_KEY = "local_unsafe_key"  # pragma: allowlist secret
+UAI_MITOL_HUBSPOT_API_PRIVATE_TOKEN = ""
+MITOL_PAYMENT_GATEWAY_STRIPE_API_KEY = "not-a-real-key"
+# The entries above override the caller's environment. skip_if_set leaves a
+# value the caller already set, so whatever runs the suite (CI, docker
+# compose, a test pod) can point these at its own services.
+DATABASE_URL = { value = "postgres://postgres:postgres@localhost:5432/postgres", skip_if_set = true }  # pragma: allowlist secret
+REDIS_URL = { value = "redis://localhost:6379/4", skip_if_set = true }
 
 [tool.bumpversion]
 current_version = "2026.12.10.1"
