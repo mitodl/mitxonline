@@ -1716,6 +1716,14 @@ class PendingOrder(Order):
         """
         Creates a new pending order from a product
 
+        This order is never taxed: it has no location and no tax records, so
+        its total is the product's discounted price alone. Use it only for
+        orders that are not charged through checkout: zero-value orders, orders
+        backfilled for historical enrollments, and the pending order that
+        tracks an audit enrollment in HubSpot. Anything that charges the user
+        goes through a basket (create_from_basket), where checkout assesses
+        the tax. Nothing taxes a PendingOrder after it is created.
+
         Args:
             product (Product):  the product to create an order for
             user (User):  the user to create an order for

@@ -680,6 +680,19 @@ def test_pending_order_from_same_product_is_fresh():
     assert first_order.reference_number != second_order.reference_number
 
 
+def test_pending_order_from_product_is_not_taxed():
+    """create_from_product doesn't tax the order: no location and no tax records."""
+    user = UserFactory.create()
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+
+    order = PendingOrder.create_from_product(product, user)
+
+    assert order.total_price_paid == Decimal("100.00")
+    assert order.get_tax_records() == []
+    assert order.lines.get().tax_amount == Decimal("0.00")
+
+
 # A basket can't hold the same product twice (and a purchasable object has one
 # product), so these give _create_with_data the repeats directly.
 
