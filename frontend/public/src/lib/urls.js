@@ -25,8 +25,7 @@ export const routes = {
   apiGatewayLogin:        "/login/",
 
   account: include("/account/", {
-    confirmEmail: "confirm-email",
-    action:       include("action/start/", {
+    action: include("action/start/", {
       updateEmail:    "update-email/",
       updatePassword: "update-password/"
     })

@@ -465,12 +465,6 @@ AUTHENTICATION_BACKENDS = (
     "django.contrib.auth.backends.ModelBackend",
 )
 
-AUTH_CHANGE_EMAIL_TTL_IN_MINUTES = get_int(
-    name="AUTH_CHANGE_EMAIL_TTL_IN_MINUTES",
-    default=60 * 24,
-    description="Expiry time for a change email request, default is 1440 minutes(1 day)",
-)
-
 # Disable the OIDC button on the signin screen.
 # Doesn't actually disable OIDC login - you can still go to /login/ol-oidc/
 # (assuming OIDC is set up).
@@ -1287,7 +1281,7 @@ MITOL_MAIL_REPLY_TO_ADDRESS = MITX_ONLINE_REPLY_TO_ADDRESS
 MITOL_MAIL_MESSAGE_CLASSES = ["b2b.mail.EnrollmentCodeAssignmentMessage"]
 MITOL_MAIL_RECIPIENT_OVERRIDE = MAILGUN_RECIPIENT_OVERRIDE
 MITOL_MAIL_FORMAT_RECIPIENT_FUNC = "users.utils.format_recipient"
-MITOL_MAIL_ENABLE_EMAIL_DEBUGGER = get_bool(  # NOTE: this will override the legacy mail debugger defined in this project
+MITOL_MAIL_ENABLE_EMAIL_DEBUGGER = get_bool(
     name="MITOL_MAIL_ENABLE_EMAIL_DEBUGGER",
     default=False,
     description="Enable the mitol-mail email debugger",

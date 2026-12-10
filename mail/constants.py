@@ -5,12 +5,7 @@
 # and can be overridden per-environment.
 EMAIL_SITE_NAME = "MIT Learn"
 
-EMAIL_CHANGE_EMAIL = "change_email"
 EMAIL_PRODUCT_ORDER_RECEIPT = "product_order_receipt"
-
-EMAIL_TYPE_DESCRIPTIONS = {
-    EMAIL_CHANGE_EMAIL: "Change Email",
-}
 
 MAILGUN_API_DOMAIN = "api.mailgun.net"
 
