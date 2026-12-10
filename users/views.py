@@ -10,7 +10,7 @@ from rest_framework import mixins, status, viewsets
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.filters import SearchFilter
 from rest_framework.generics import GenericAPIView
-from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.permissions import IsAdminUser, IsAuthenticatedOrReadOnly
 from rest_framework.response import Response
 
 from hubspot_sync.task_helpers import sync_hubspot_user
@@ -40,18 +40,7 @@ class UserRetrieveViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
     required_scopes = ["user"]
 
 
-class CurrentUserUpdatePermissionMixin:
-    """Anyone may read the current user; only an authenticated user may update it"""
-
-    def get_permissions(self):
-        """Require authentication for update and partial_update only"""
-        if self.action in ("update", "partial_update"):
-            return [IsAuthenticated()]
-        return []
-
-
 class CurrentUserRetrieveUpdateViewSet(
-    CurrentUserUpdatePermissionMixin,
     mixins.UpdateModelMixin,
     mixins.RetrieveModelMixin,
     viewsets.GenericViewSet,
@@ -61,6 +50,8 @@ class CurrentUserRetrieveUpdateViewSet(
     versioning_class = V0Versioning
     # NOTE: this is a separate viewset from UserRetrieveViewSet because of the differences in permission requirements
     serializer_class = UserSerializer
+    # Anyone may read the current user; only an authenticated user may update it
+    permission_classes = [IsAuthenticatedOrReadOnly]
 
     def get_object(self):
         """Returns the current request user"""

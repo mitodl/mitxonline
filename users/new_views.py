@@ -2,15 +2,14 @@
 
 from django.db import transaction
 from rest_framework import mixins, viewsets
+from rest_framework.permissions import IsAuthenticatedOrReadOnly
 
 from hubspot_sync.task_helpers import sync_hubspot_user
 from main.versioning import V0Versioning
 from users.serializers import UserSerializer
-from users.views import CurrentUserUpdatePermissionMixin
 
 
 class CurrentUserRetrieveUpdateViewSet(
-    CurrentUserUpdatePermissionMixin,
     mixins.UpdateModelMixin,
     mixins.RetrieveModelMixin,
     viewsets.GenericViewSet,
@@ -19,6 +18,8 @@ class CurrentUserRetrieveUpdateViewSet(
 
     versioning_class = V0Versioning
     serializer_class = UserSerializer
+    # Anyone may read the current user; only an authenticated user may update it
+    permission_classes = [IsAuthenticatedOrReadOnly]
 
     def get_object(self):
         """Returns the current request user"""

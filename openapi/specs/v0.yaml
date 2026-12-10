@@ -4178,6 +4178,8 @@ paths:
         This is to prevent issues with Open edX OAuth client that expect an edx_username to be present
       tags:
       - userinfo
+      security:
+      - {}
       responses:
         '200':
           content:
@@ -4211,6 +4213,8 @@ paths:
       description: User retrieve and update viewsets for the current user
       tags:
       - users
+      security:
+      - {}
       responses:
         '200':
           content:
@@ -4247,6 +4251,8 @@ paths:
       description: User retrieve and update viewsets for the current user
       tags:
       - users
+      security:
+      - {}
       responses:
         '200':
           content:
