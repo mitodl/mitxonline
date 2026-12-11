@@ -39,6 +39,7 @@ from openedx.constants import (
     CANNOT_CLEAR_DEADLINE_MSG,
     EDX_DEFAULT_ENROLLMENT_MODE,
     EDX_ENROLLMENT_VERIFIED_MODE,
+    OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS,
     OPENEDX_ENROLLMENT_REPAIR_MAX_RETRIES,
     OPENEDX_JWT_EXPIRY_MARGIN_SECONDS,
     OPENEDX_REPAIR_GRACE_PERIOD_MINS,
@@ -51,7 +52,6 @@ from openedx.exceptions import (
     EdxApiEmailSettingsErrorException,
     EdxApiEnrollErrorException,
     EdxApiNotificationPreferencesError,
-    EdxApiRegistrationValidationException,
     EdxApiUserUpdateError,
     EdxEnrollmentsJwtError,
     NoEdxApiAuthError,
@@ -68,7 +68,6 @@ log = logging.getLogger(__name__)
 User = get_user_model()
 
 OPENEDX_REGISTER_USER_PATH = "/user_api/v1/account/registration/"
-OPENEDX_REGISTRATION_VALIDATION_PATH = "/api/user/v1/validation/registration"
 OPENEDX_UPDATE_USER_PATH = "/api/user/v1/accounts/"
 OPENEDX_NOTIFICATION_PREFERENCES_PATH = "/api/notifications/v3/configurations/"
 OPENEDX_REQUEST_DEFAULTS = dict(honor_code=True)  # noqa: C408
@@ -347,7 +346,7 @@ def _create_edx_user_request(open_edx_user, user, access_token):  # noqa: C901, 
     lock = get_redis_lock(lock_name, expire=120)
 
     # 5 second timeout to acquire the lock
-    if not lock.acquire(timeout=5):
+    if not lock.acquire(timeout=OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS):
         log.debug("Failed to acquire lock: %s", lock_name)
         return False
 
@@ -1914,35 +1913,6 @@ def unsubscribe_from_edx_course_emails(user, course_run):
     except Exception as exc:
         raise UnknownEdxApiEmailSettingsException(user, course_run, exc) from exc
     return result
-
-
-def validate_username_email_with_edx(edx_username, email):
-    """
-    Returns validation message after validating it with edX.
-
-    Args:
-        edx_username (str): the username in edx
-        email (str): the email
-
-    Raises:
-        EdxApiRegistrationValidationException: Raised if response status is not OK.
-    """
-
-    req_session = requests.Session()
-    req_session.headers.update(
-        {ACCESS_TOKEN_HEADER_NAME: settings.MITX_ONLINE_REGISTRATION_ACCESS_TOKEN}
-    )
-    resp = req_session.post(
-        edx_url(OPENEDX_REGISTRATION_VALIDATION_PATH),
-        data=dict(  # noqa: C408
-            username=edx_username,
-            email=email,
-        ),
-    )
-    if resp.status_code != status.HTTP_200_OK:
-        raise EdxApiRegistrationValidationException(edx_username, resp)
-    result = resp.json()
-    return result["validation_decisions"]
 
 
 def bulk_retire_edx_users(edx_usernames):

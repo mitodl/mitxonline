@@ -289,10 +289,14 @@ class BasketItemViewSet(
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
+        """Return just basket items owned by the user."""
+
         return BasketItem.objects.filter(basket__user=self.request.user)
 
     def create(self, request, *args, **kwargs):  # noqa: ARG002
-        basket = Basket.objects.get(user=request.user)
+        """Create a basket item, ensuring the item/basket is owned by the current user."""
+
+        basket = api.establish_basket_for_request(request)
         product_id = request.data.get("product")
         serializer = self.get_serializer(
             data={"product": product_id, "basket": basket.id}
@@ -1302,7 +1306,10 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_BASKET_EMPTY},
             )
-        if "checkout_unavailable" in checkout_payload:
+        if (
+            "checkout_unavailable" in checkout_payload
+            or "order_cancelled" in checkout_payload
+        ):
             return redirect_with_user_message(
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_PAYMENT_ERROR},

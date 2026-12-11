@@ -39,7 +39,7 @@ from main.env import get_float
 from main.sentry import init_sentry
 from openapi.settings_spectacular import open_spectacular_settings
 
-VERSION = "2026.12.3.1"
+VERSION = "2026.12.10.1"
 
 log = logging.getLogger()
 
@@ -465,12 +465,6 @@ AUTHENTICATION_BACKENDS = (
     "django.contrib.auth.backends.ModelBackend",
 )
 
-AUTH_CHANGE_EMAIL_TTL_IN_MINUTES = get_int(
-    name="AUTH_CHANGE_EMAIL_TTL_IN_MINUTES",
-    default=60 * 24,
-    description="Expiry time for a change email request, default is 1440 minutes(1 day)",
-)
-
 # Disable the OIDC button on the signin screen.
 # Doesn't actually disable OIDC login - you can still go to /login/ol-oidc/
 # (assuming OIDC is set up).
@@ -814,13 +808,6 @@ REACT_GA_DEBUG = get_bool(
     default=False,
     dev_only=True,
     description="Enable debug for react-ga, development only",
-)
-
-RECAPTCHA_SITE_KEY = get_string(
-    name="RECAPTCHA_SITE_KEY", default="", description="The ReCaptcha site key"
-)
-RECAPTCHA_SECRET_KEY = get_string(
-    name="RECAPTCHA_SECRET_KEY", default="", description="The ReCaptcha secret key"
 )
 
 USE_X_FORWARDED_HOST = get_bool(
@@ -1167,7 +1154,13 @@ CACHES = {
     "redis": {
         "BACKEND": "django_redis.cache.RedisCache",
         "LOCATION": CELERY_BROKER_URL,
-        "OPTIONS": {"CLIENT_CLASS": "django_redis.client.DefaultClient"},
+        "OPTIONS": {
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            # redis-py 8 defaults socket_timeout to 5s, which cuts off the BLPOP behind
+            # get_redis_lock().acquire(timeout=...); keep it above
+            # OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS.
+            "SOCKET_TIMEOUT": 10,
+        },
     },
     "durable": {
         "BACKEND": "django.core.cache.backends.db.DatabaseCache",
@@ -1288,7 +1281,7 @@ MITOL_MAIL_REPLY_TO_ADDRESS = MITX_ONLINE_REPLY_TO_ADDRESS
 MITOL_MAIL_MESSAGE_CLASSES = ["b2b.mail.EnrollmentCodeAssignmentMessage"]
 MITOL_MAIL_RECIPIENT_OVERRIDE = MAILGUN_RECIPIENT_OVERRIDE
 MITOL_MAIL_FORMAT_RECIPIENT_FUNC = "users.utils.format_recipient"
-MITOL_MAIL_ENABLE_EMAIL_DEBUGGER = get_bool(  # NOTE: this will override the legacy mail debugger defined in this project
+MITOL_MAIL_ENABLE_EMAIL_DEBUGGER = get_bool(
     name="MITOL_MAIL_ENABLE_EMAIL_DEBUGGER",
     default=False,
     description="Enable the mitol-mail email debugger",
@@ -1676,45 +1669,6 @@ DISABLE_USER_REPAIR_TASK = get_bool(
     name="DISABLE_USER_REPAIR_TASK",
     default=False,
     description="Disable the task so it no-ops",
-)
-
-EDX_MIGRATION_WAREHOUSE = get_string(
-    name="EDX_MIGRATION_WAREHOUSE",
-    default="trino",
-    description=(
-        "Which data platform warehouse migrate_edx_data reads from: trino "
-        "(TRINO_* settings) or starrocks (STARROCKS_* settings)"
-    ),
-)
-
-TRINO_HOST = get_string(
-    name="TRINO_HOST",
-    default=None,
-    description="Host URL for Trino server",
-)
-
-TRINO_PORT = get_int(
-    name="TRINO_PORT",
-    default=443,
-    description="Port number for Trino server",
-)
-
-TRINO_CATALOG = get_string(
-    name="TRINO_CATALOG",
-    default=None,
-    description="Catalog name for Trino queries",
-)
-
-TRINO_USER = get_string(
-    name="TRINO_USER",
-    default=None,
-    description="Username for Trino authentication",
-)
-
-TRINO_PASSWORD = get_string(
-    name="TRINO_PASSWORD",
-    default=None,
-    description="Password for Trino authentication",
 )
 
 STARROCKS_HOST = get_string(

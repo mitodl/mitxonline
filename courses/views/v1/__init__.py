@@ -8,7 +8,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
-from django.db.models import Count, Prefetch, Q
+from django.db.models import Prefetch, Q
 from django.http import HttpResponse, HttpResponseRedirect
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
@@ -18,7 +18,6 @@ from mitol.olposthog.features import is_enabled
 from requests import ConnectionError as RequestsConnectionError
 from requests.exceptions import HTTPError
 from rest_framework import mixins, serializers, status, viewsets
-from rest_framework.decorators import permission_classes
 from rest_framework.exceptions import ValidationError
 from rest_framework.generics import GenericAPIView
 from rest_framework.permissions import IsAuthenticated
@@ -41,7 +40,6 @@ from courses.models import (
     Course,
     CourseRun,
     CourseRunEnrollment,
-    Department,
     LearnerProgramRecordShare,
     PaidCourseRun,
     PartnerSchool,
@@ -53,7 +51,6 @@ from courses.serializers.v1.courses import (
     CourseRunWithCourseSerializer,
     CourseWithCourseRunsSerializer,
 )
-from courses.serializers.v1.departments import DepartmentWithCountSerializer
 from courses.serializers.v1.programs import (
     LearnerRecordSerializer,
     PartnerSchoolSerializer,
@@ -806,28 +803,3 @@ class LearnerRecordFromUUIDView(GenericAPIView):
             record.program, context={"user": record.user, "anonymous_pull": True}
         )
         return Response(serializer.data)
-
-
-@permission_classes([])
-class DepartmentViewSet(viewsets.ReadOnlyModelViewSet):
-    """API view set for Departments"""
-
-    serializer_class = DepartmentWithCountSerializer
-
-    def get_queryset(self):
-        return Department.objects.annotate(
-            course_count=Count("courses"), program_count=Count("programs")
-        )
-
-    @extend_schema(
-        operation_id="departments_retrieve_v1",
-        description="Get department details - v1",
-    )
-    def retrieve(self, request, *args, **kwargs):
-        return super().retrieve(request, *args, **kwargs)
-
-    @extend_schema(
-        operation_id="departments_list_v1", description="List departments - v1"
-    )
-    def list(self, request, *args, **kwargs):
-        return super().list(request, *args, **kwargs)

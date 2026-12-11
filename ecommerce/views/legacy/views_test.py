@@ -216,10 +216,11 @@ def test_delete_basket_item(user_drf_client, user):
     basket_item = BasketItemFactory.create(basket__user=user)
     basket = basket_item.basket
     assert basket.basket_items.count() == 1
-    user_drf_client.delete(
+    resp = user_drf_client.delete(
         f"/api/baskets/{user.edx_username}/items/{basket_item.id}/",
         content_type="application/json",
     )
+    assert resp.status_code == 204
     assert BasketItem.objects.filter(basket=basket).count() == 0
 
 
@@ -231,7 +232,7 @@ def test_add_basket_item(user_drf_client, user):
     assert BasketItem.objects.filter(basket__user=user).count() == 1
 
     user_drf_client.post(
-        f"/api/baskets/{basket.id}/items/",
+        f"/api/baskets/{user.edx_username}/items/",
         data={"product": new_product.id},
         follow=True,
     )
@@ -2453,15 +2454,16 @@ def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):
     )
 
 
-def test_checkout_interstitial_checkout_unavailable(mocker, user_client):
-    """A learner whose earlier checkout couldn't be checked goes back to the cart."""
+@pytest.mark.parametrize("refusal", ["checkout_unavailable", "order_cancelled"])
+def test_checkout_interstitial_payment_error(mocker, user_client, refusal):
+    """
+    A learner whose earlier checkout couldn't be checked, or whose order was
+    cancelled while its payment page opened, goes back to the cart.
+    """
 
     mocker.patch(
         "ecommerce.api.generate_checkout_payload",
-        return_value={
-            "checkout_unavailable": True,
-            "error": USER_MSG_TYPE_PAYMENT_ERROR,
-        },
+        return_value={refusal: True, "error": USER_MSG_TYPE_PAYMENT_ERROR},
     )
 
     resp = user_client.get(reverse("checkout_interstitial_page"))

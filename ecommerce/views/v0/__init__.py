@@ -9,7 +9,6 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.contenttypes.prefetch import GenericPrefetch
-from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Count, Prefetch, Q
 from django.http import Http404
@@ -82,6 +81,7 @@ from ecommerce.serializers.v0 import (
     AddDiscountResponseSerializer,
     BasketItemSerializer,
     BasketWithProductSerializer,
+    CheckoutErrorSerializer,
     CheckoutPayloadSerializer,
     DiscountProductSerializer,
     DiscountRedemptionSerializer,
@@ -139,9 +139,16 @@ class BasketItemViewSet(ModelViewSet):
         if getattr(self, "swagger_fake_view", False):
             return BasketItem.objects.none()
 
+        basket_id = self.kwargs.get("parent_lookup_basket", "")
+        if not (basket_id.isascii() and basket_id.isdigit()):
+            raise Http404
+
         # BasketItem has no Meta.ordering, so without this the row order is
         # whatever Postgres hands back - it varies between requests.
-        return BasketItem.objects.filter(basket__user=self.request.user).order_by("id")
+        return BasketItem.objects.filter(
+            basket__user=self.request.user,
+            basket__id=basket_id,
+        ).order_by("id")
 
 
 @extend_schema_view(
@@ -560,19 +567,37 @@ def clear_basket(request):
 
 
 @extend_schema(
-    description=("Returns the payload necessary to start the payment process."),
-    methods=["GET"],
+    description=(
+        "Creates a pending order from the user's basket and returns the payload "
+        "necessary to start the payment process. A basket that costs nothing is "
+        "fulfilled instead, and the response sets `no_checkout`."
+    ),
+    methods=["POST"],
+    request=None,
     responses={
         200: CheckoutPayloadSerializer,
-        400: {
-            "oneOf": [
-                {"$ref": "#/components/schemas/CheckoutPayload"},
-                {"type": "string", "enum": ["No basket"]},
-            ],
-        },
+        400: OpenApiResponse(
+            CheckoutErrorSerializer,
+            description="The checkout was refused; `error` says why.",
+        ),
+        409: OpenApiResponse(
+            CheckoutErrorSerializer,
+            description=(
+                "The order was cancelled while its payment page was being "
+                "opened, by a newer checkout or by staff. Checking out again "
+                "starts a new order."
+            ),
+        ),
+        502: OpenApiResponse(
+            CheckoutErrorSerializer,
+            description=(
+                "Stripe couldn't be reached to close an earlier payment page, "
+                "so no new one was opened. Try again later."
+            ),
+        ),
     },
 )
-@api_view(["GET"])
+@api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def checkout_basket(request):
     """
@@ -582,15 +607,17 @@ def checkout_basket(request):
     into an Order, and returns the data to start the checkout process.
     """
 
-    try:
-        payload = generate_checkout_payload(request)
-        req_status = (
-            status.HTTP_400_BAD_REQUEST if "error" in payload else status.HTTP_200_OK
-        )
+    payload = generate_checkout_payload(request)
+    if "error" not in payload:
+        return Response(CheckoutPayloadSerializer(payload).data)
 
-        return Response(CheckoutPayloadSerializer(payload).data, status=req_status)
-    except ObjectDoesNotExist:
-        return Response("No basket", status=status.HTTP_400_BAD_REQUEST)
+    if "checkout_unavailable" in payload:
+        refusal_status = status.HTTP_502_BAD_GATEWAY
+    elif "order_cancelled" in payload:
+        refusal_status = status.HTTP_409_CONFLICT
+    else:
+        refusal_status = status.HTTP_400_BAD_REQUEST
+    return Response(CheckoutErrorSerializer(payload).data, status=refusal_status)
 
 
 class ProductsPagination(LimitOffsetPagination):

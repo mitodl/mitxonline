@@ -114,41 +114,6 @@ paths:
               schema:
                 $ref: '#/components/schemas/V1CourseWithCourseRuns'
           description: ''
-  /api/v1/departments/:
-    get:
-      operationId: departments_list_v1
-      description: List departments - v1
-      tags:
-      - departments
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/DepartmentWithCount'
-          description: ''
-  /api/v1/departments/{id}/:
-    get:
-      operationId: departments_retrieve_v1
-      description: Get department details - v1
-      parameters:
-      - in: path
-        name: id
-        schema:
-          type: integer
-        description: A unique integer value identifying this department.
-        required: true
-      tags:
-      - departments
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/DepartmentWithCount'
-          description: ''
   /api/v1/enrollments/:
     get:
       operationId: enrollments_list
@@ -726,22 +691,6 @@ components:
           maxLength: 128
       required:
       - name
-    DepartmentWithCount:
-      type: object
-      description: CourseRun model serializer that includes the number of courses
-        and programs associated with each departments
-      properties:
-        name:
-          type: string
-          maxLength: 128
-        courses:
-          type: integer
-        programs:
-          type: integer
-      required:
-      - courses
-      - name
-      - programs
     Discount:
       type: object
       description: Serializes a discount.

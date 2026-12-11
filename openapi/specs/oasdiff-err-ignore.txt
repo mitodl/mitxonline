@@ -91,3 +91,28 @@ POST /api/v0/baskets/create_with_products/ the `discounted_price` response's pro
 POST /api/v0/baskets/create_with_products/ the `total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
 GET /api/v0/baskets/{id}/ the `discounted_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
 GET /api/v0/baskets/{id}/ the `total_price` response's property `type/format` changed from `number/double` to `string/decimal` for status `200`
+
+# The v0 checkout is POST-only (PR #4400), since it creates an order. Nothing
+# calls the GET: MITx Online's cart goes through /checkout/to_payment, and MIT
+# Learn's only reference is a query that never runs.
+#
+# Delete this block once the change has shipped to `release`.
+GET /api/v0/baskets/checkout/ API removed without deprecation
+
+# Email changes go through Keycloak (PR #4401), so the local change-email
+# endpoints are removed outright rather than deprecated. Their only client was
+# MITx Online's own account settings and email confirmation pages, which are
+# removed in the same change.
+#
+# Delete this block once the change has shipped to `release`.
+POST /api/v0/change-emails/ api path removed without deprecation
+PATCH /api/v0/change-emails/{code}/ api path removed without deprecation
+PUT /api/v0/change-emails/{code}/ api path removed without deprecation
+
+# /api/v1/departments/ removed (hq#14768). It has returned 500 on every
+# request since PR #3001 (v0.131.3) and has no callers: MITx Online's
+# frontend uses /api/v2/departments/, which is unchanged.
+#
+# Delete this block once the change has shipped to `release`.
+GET /api/v1/departments/ API path removed without deprecation
+GET /api/v1/departments/{id}/ API path removed without deprecation

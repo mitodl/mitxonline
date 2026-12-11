@@ -59,6 +59,7 @@ def _check_basket_purchasable(basket, options) -> dict | None:
             "profile_incomplete": True,
             "error": USER_MSG_TYPE_PROFILE_INCOMPLETE,
             "missing_fields": exc.profile_fields,
+            "reason_code": exc.error_code,
         }
 
     if has_blocked_products:
