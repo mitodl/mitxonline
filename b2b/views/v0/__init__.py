@@ -47,7 +47,7 @@ from b2b.serializers.v0 import (
 from courses.models import CourseRun
 from courses.serializers.v1.base import BaseCourseRunSerializer
 from ecommerce.constants import REDEMPTION_TYPE_UNLIMITED
-from ecommerce.models import Discount, Product
+from ecommerce.models import Discount, Product, UserDiscount
 from main.authentication import CsrfExemptSessionAuthentication
 from main.constants import USER_MSG_TYPE_B2B_ENROLL_SUCCESS
 from main.versioning import V0Versioning
@@ -332,7 +332,8 @@ class AttachContractApi(APIView):
             return Response(serialized_contracts, status=status.HTTP_201_CREATED)
 
         if code_taken:
-            # Someone else redeemed the code after it was validated above.
+            # Someone else redeemed the code, or a seat cap reduction removed
+            # it, after it was validated above.
             return Response(
                 {"detail": "Invalid or expired enrollment code."},
                 status=status.HTTP_404_NOT_FOUND,
@@ -407,6 +408,14 @@ class AttachContractApi(APIView):
                 # The seat limit may have been changed while this waited for
                 # the lock; the contract passed in was loaded before it.
                 contract.refresh_from_db(fields=["max_learners"])
+                # The code may have been made unlimited while this waited.
+                try:
+                    code.refresh_from_db(fields=["redemption_type"])
+                except Discount.DoesNotExist:
+                    # A seat cap reduction removed the unused code meanwhile.
+                    code_taken = True
+                    continue
+                single_use = code.redemption_type != REDEMPTION_TYPE_UNLIMITED
 
                 if (
                     user.b2b_contracts.filter(pk=contract.pk).exists()
@@ -421,7 +430,9 @@ class AttachContractApi(APIView):
 
                 # The user's own rows don't count: one code can cover several
                 # contracts, and this loop redeems it once for each.
-                if (
+                # A code with an allow list is only for the users on it, and a
+                # single-use one is also gone once someone else has redeemed it.
+                if not code.is_user_allowed(user) or (
                     single_use
                     and code.contract_redemptions.filter(user__isnull=False)
                     .exclude(user=user)
@@ -453,6 +464,10 @@ class AttachContractApi(APIView):
                     user=None,
                     defaults={"user": user, "redeemed_on": now_in_utc()},
                 )
+                if single_use:
+                    # Reserve the code for the learner who attached with it, so
+                    # nobody else can redeem it at checkout first.
+                    UserDiscount.objects.get_or_create(discount=code, user=user)
 
             # After the commit, so the lock is not held across the Keycloak
             # call this makes.

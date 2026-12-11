@@ -26,6 +26,7 @@ from b2b.models import (
     UserB2BContract,
     UserOrganization,
 )
+from b2b.views.v0 import AttachContractApi
 from compliance.api import verify_user_with_exports
 from courses.factories import CourseRunFactory
 from courses.models import CourseRunEnrollment
@@ -35,7 +36,7 @@ from ecommerce.factories import (
     ProductFactory,
     UnlimitedUseDiscountFactory,
 )
-from ecommerce.models import DiscountProduct
+from ecommerce.models import DiscountProduct, UserDiscount
 from main.constants import (
     USER_MSG_TYPE_B2B_ENROLL_SUCCESS,
     USER_MSG_TYPE_B2B_ERROR_ALREADY_ENROLLED,
@@ -91,6 +92,54 @@ def test_b2b_contract_attachment_code_taken_during_request(mocker, user):
 
     assert resp.status_code == 404
     assert resp.json()["detail"] == "Invalid or expired enrollment code."
+
+
+def test_b2b_contract_attachment_code_deleted_during_request(user):
+    """A code deleted after it was validated is reported as taken, not a 500."""
+
+    contract = ContractPageFactory.create(
+        membership_type=CONTRACT_MEMBERSHIP_CODE, max_learners=1
+    )
+    courserun = CourseRunFactory.create(b2b_only=True)
+    courserun.b2b_contracts.add(contract)
+    ProductFactory.create(purchasable_object=courserun)
+    ensure_enrollment_codes_exist(contract)
+    code = contract.get_discounts().first()
+    type(code).objects.filter(pk=code.pk).delete()
+
+    result = AttachContractApi()._attach_user_to_contracts(user, [contract], code)  # noqa: SLF001
+
+    assert result == (False, False, True)
+    assert user.b2b_contracts.count() == 0
+
+
+@pytest.mark.parametrize("max_learners", [None, 5])
+def test_b2b_contract_attachment_honors_the_code_allow_list(max_learners):
+    """Only the users on a code's allow list can join with it, however many."""
+
+    contract = ContractPageFactory.create(
+        membership_type=CONTRACT_MEMBERSHIP_CODE, max_learners=max_learners
+    )
+    courserun = CourseRunFactory.create(b2b_only=True)
+    courserun.b2b_contracts.add(contract)
+    ProductFactory.create(purchasable_object=courserun)
+    ensure_enrollment_codes_exist(contract)
+    code = contract.get_discounts().first()
+    listed_a, listed_b, unlisted = UserFactory.create_batch(3)
+    UserDiscount.objects.create(discount=code, user=listed_a)
+    UserDiscount.objects.create(discount=code, user=listed_b)
+
+    api = AttachContractApi()
+    assert api._attach_user_to_contracts(unlisted, [contract], code) == (  # noqa: SLF001
+        False,
+        False,
+        True,
+    )
+    assert api._attach_user_to_contracts(listed_a, [contract], code)[0]  # noqa: SLF001
+    assert unlisted.b2b_contracts.count() == 0
+    assert listed_a.b2b_contracts.filter(pk=contract.pk).exists()
+    if max_learners is None:
+        assert api._attach_user_to_contracts(listed_b, [contract], code)[0]  # noqa: SLF001
 
 
 def test_b2b_contract_attachment_code_with_no_contracts(user):

@@ -26,6 +26,7 @@ from b2b.api import (
     _apply_available_discount,
     _determine_contract_for_user_product,
     _enroll_in_program_for_b2b,
+    _get_or_create_contract_discount,
     _get_source_runs_for_course,
     _handle_extra_enrollment_codes,
     _validate_b2b_enrollment_prerequisites,
@@ -67,6 +68,7 @@ from b2b.keycloak_admin_api import MEMBERSHIP_CREDENTIALS
 from b2b.models import (
     ContractPage,
     ContractProgramItem,
+    DiscountContractAttachmentRedemption,
     OrganizationIndexPage,
     OrganizationPage,
     UserOrganization,
@@ -110,6 +112,7 @@ from ecommerce.models import (
     DiscountRedemption,
     Line,
     OrderStatus,
+    UserDiscount,
 )
 from main.constants import (
     B2B_USER_LATEST_SESSION_CACHE,
@@ -4124,3 +4127,127 @@ def test_add_user_org_membership_uses_the_membership_client(mocker, user):
     org_model.associate.assert_called_once_with(
         "members", org.sso_organization_id, user.global_id
     )
+
+
+def test_get_or_create_contract_discount_reserves_single_use_codes(public_contract_run):
+    """
+    Each learner handed a single-use code gets it reserved with a UserDiscount,
+    so another learner can't be handed or redeem it first.
+    """
+
+    contract = public_contract_run["contract"]
+    contract.max_learners = 5
+    contract.save()
+    product = public_contract_run["product"]
+    code_a = _attach_bulk_discount(contract, product)
+    code_b = _attach_bulk_discount(contract, product)
+    for code in (code_a, code_b):
+        code.redemption_type = REDEMPTION_TYPE_ONE_TIME
+        code.save()
+    user_a = _make_contract_user({"c": contract}, ["c"])
+    user_b = _make_contract_user({"c": contract}, ["c"])
+
+    assert _get_or_create_contract_discount(product, contract, user_a) == code_a
+    # Asking again returns the same, reserved code; the next learner gets the next.
+    assert _get_or_create_contract_discount(product, contract, user_a) == code_a
+    assert _get_or_create_contract_discount(product, contract, user_b) == code_b
+
+    assert list(code_a.user_discount_discount.values_list("user", flat=True)) == [
+        user_a.id
+    ]
+    assert not code_a.is_redeemable_by(user_b)
+    assert code_a.is_redeemable_by(user_a)
+
+    # With every code reserved, a third learner gets a new one of their own.
+    user_c = _make_contract_user({"c": contract}, ["c"])
+    code_c = _get_or_create_contract_discount(product, contract, user_c)
+    assert code_c not in (code_a, code_b)
+    assert code_c.user_discount_discount.get().user == user_c
+
+
+def test_get_or_create_contract_discount_does_not_reserve_unlimited_codes(
+    public_contract_run,
+):
+    """An unlimited code is shared by the whole contract, so it has no allow list."""
+
+    contract = public_contract_run["contract"]
+    product = public_contract_run["product"]
+    code = _attach_bulk_discount(contract, product)
+    user = _make_contract_user({"c": contract}, ["c"])
+
+    assert _get_or_create_contract_discount(product, contract, user) == code
+    assert not UserDiscount.objects.filter(discount=code).exists()
+
+
+def test_get_or_create_contract_discount_respects_attached_codes(public_contract_run):
+    """
+    A single-use code a learner attached with before codes were reserved is
+    theirs: another learner isn't handed it, and the first learner gets it back.
+    """
+
+    contract = public_contract_run["contract"]
+    contract.max_learners = 5
+    contract.save()
+    product = public_contract_run["product"]
+    attached = _attach_bulk_discount(contract, product)
+    other = _attach_bulk_discount(contract, product)
+    for code in (attached, other):
+        code.redemption_type = REDEMPTION_TYPE_ONE_TIME
+        code.save()
+    user_a = _make_contract_user({"c": contract}, ["c"])
+    user_b = _make_contract_user({"c": contract}, ["c"])
+    DiscountContractAttachmentRedemption.objects.create(
+        discount=attached, contract=contract, user=user_a, redeemed_on=now_in_utc()
+    )
+
+    assert _get_or_create_contract_discount(product, contract, user_b) == other
+    assert _get_or_create_contract_discount(product, contract, user_a) == attached
+    assert attached.user_discount_discount.get().user == user_a
+
+
+def test_get_or_create_contract_discount_skips_attached_code_reserved_for_another(
+    public_contract_run,
+):
+    """A code two learners attached with, reserved for one, isn't given to the other."""
+
+    contract = public_contract_run["contract"]
+    contract.max_learners = 5
+    contract.save()
+    product = public_contract_run["product"]
+    shared = _attach_bulk_discount(contract, product)
+    shared.redemption_type = REDEMPTION_TYPE_ONE_TIME
+    shared.save()
+    user_a = _make_contract_user({"c": contract}, ["c"])
+    user_b = _make_contract_user({"c": contract}, ["c"])
+    for user in (user_a, user_b):
+        DiscountContractAttachmentRedemption.objects.create(
+            discount=shared, contract=contract, user=user, redeemed_on=now_in_utc()
+        )
+    UserDiscount.objects.create(discount=shared, user=user_a)
+
+    assert _get_or_create_contract_discount(product, contract, user_b) != shared
+    assert list(shared.user_discount_discount.values_list("user", flat=True)) == [
+        user_a.id
+    ]
+
+
+def test_update_discount_to_unlimited_drops_reservations(public_contract_run):
+    """Converting a reserved single-use code to unlimited makes it shared again."""
+
+    contract = public_contract_run["contract"]
+    contract.max_learners = 2
+    contract.save()
+    product = public_contract_run["product"]
+    code = _attach_bulk_discount(contract, product)
+    code.redemption_type = REDEMPTION_TYPE_ONE_TIME
+    code.save()
+    user = _make_contract_user({"c": contract}, ["c"])
+    UserDiscount.objects.create(discount=code, user=user)
+
+    contract.max_learners = None
+    contract.save()
+    ensure_enrollment_codes_exist(contract)
+
+    code.refresh_from_db()
+    assert code.redemption_type == REDEMPTION_TYPE_UNLIMITED
+    assert not code.user_discount_discount.exists()

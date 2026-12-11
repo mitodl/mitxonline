@@ -110,7 +110,6 @@ from ecommerce.models import (
     RefundRequestStatus,
     StripeEventLog,
     Transaction,
-    UserDiscount,
 )
 from ecommerce.tasks import (
     expire_cancelled_stripe_checkout,
@@ -507,11 +506,10 @@ def check_basket_discounts_for_validity(basket):
 
 def apply_user_discounts(basket):
     """
-    Applies user discounts to the basket. (If there are more than one for some
-    reason, this will just do the first one. More logic needs to be added here
-    if/when discounts apply to specific things.)
+    Applies the user's financial assistance discount to the basket. (UserDiscount
+    rows are an allow list and are not applied automatically.)
 
-    Once those are sorted out, this applies the enrollment codes for any
+    Once that is sorted out, this applies the enrollment codes for any
     contracts the user is in that cover what's in the basket - see
     b2b.api.apply_contract_discounts_to_basket.
 
@@ -528,7 +526,12 @@ def apply_user_discounts(basket):
 
 
 def _apply_user_discounts_to_basket(basket, user):
-    """Apply the user's financial assistance or user-tied discount to the basket."""
+    """
+    Apply the user's financial assistance discount to the basket.
+
+    UserDiscount rows are an allow list, not an assignment, so they are not
+    applied here; they only limit who can redeem a discount.
+    """
     discount = None
 
     BasketDiscount.objects.filter(
@@ -551,10 +554,6 @@ def _apply_user_discounts_to_basket(basket, user):
     )
     if flexible_price_discount:
         discount = flexible_price_discount
-    else:
-        user_discount = UserDiscount.objects.filter(user=user).first()
-        if user_discount:
-            discount = user_discount.discount
 
     if discount:
         basket_products = basket.get_products()
@@ -1810,12 +1809,12 @@ def _active_discounts() -> QuerySet[Discount]:
     )
 
 
-def _discounts_offered_to(user, flexible_price_discounts) -> QuerySet[Discount]:
+def _discounts_offered(flexible_price_discounts) -> QuerySet[Discount]:
     """
-    Every active discount on offer to ``user``: the automatic ones, the ones
-    tied to this learner, and ``flexible_price_discounts``, the
-    financial-assistance tier discounts already determined for the products in
-    question.
+    Every active discount that may apply to a learner on its own: the automatic
+    ones and ``flexible_price_discounts``, the financial-assistance tier
+    discounts already determined for the products in question. A UserDiscount
+    row doesn't put a discount on this list; it only limits who may redeem one.
 
     A tier discount carries no product links, so naming its id is what offers
     it for the product it was determined for and no other.
@@ -1827,7 +1826,6 @@ def _discounts_offered_to(user, flexible_price_discounts) -> QuerySet[Discount]:
     """
     return _active_discounts().filter(
         Q(automatic=True)
-        | Q(user_discount_discount__user=user)
         | Q(pk__in=[discount.id for discount in flexible_price_discounts])
     )
 
@@ -1897,7 +1895,7 @@ def quote_user_price(product, user) -> UserPriceQuote:
 
     finaid = determine_courseware_flexible_price_discount(product, user)
     candidates = (
-        _discounts_offered_to(user, [finaid] if finaid else [])
+        _discounts_offered([finaid] if finaid else [])
         .filter(
             # A discount carrying DiscountProduct rows applies only to the
             # products named by them; one carrying none applies to everything.
@@ -1907,9 +1905,9 @@ def quote_user_price(product, user) -> UserPriceQuote:
         )
         .filter(
             # A discount carrying UserDiscount rows is offered only to the
-            # users named by them. The two filters join the rows separately, so
-            # this one excludes a discount tied to another learner even where
-            # _discounts_offered_to admitted it for being automatic.
+            # users named by them. This excludes an automatic discount whose
+            # allow list leaves this learner out; eligibility_for enforces the
+            # same rule, this just keeps such discounts out of the loop.
             Q(user_discount_discount__isnull=True)
             | Q(user_discount_discount__user=user)
         )
@@ -1961,7 +1959,7 @@ def get_auto_apply_discounts_for_basket(basket_id: int) -> QuerySet[Discount]:
             )
         )
     ]
-    return _discounts_offered_to(basket.user, flexible_price_discounts)
+    return _discounts_offered(flexible_price_discounts)
 
 
 def apply_discount_to_basket(
@@ -1972,8 +1970,9 @@ def apply_discount_to_basket(
 
     Discount application is subject to rules:
     - The discount itself must be valid on its face (inside its
-      activation/expiration window, applies to products, tied to no user or to
-      this one, within its redemption limits, and -- for a
+      activation/expiration window, applies to products, open to this user
+      under its UserDiscount allow list (if it has one), within its
+      redemption limits, and -- for a
       program-child-purchase discount -- the learner still holds an unconsumed
       qualifying prior purchase among the basket's products)
     - The discount is not a discount marked as financial assistance
@@ -1990,8 +1989,8 @@ def apply_discount_to_basket(
     before adding, unless ENABLE_MULTIPLE_CART_ITEMS is on, which it is not by
     default -- the cheapest applicable discount wins whatever order the
     candidates arrive in, except that a tied contract's code stays (bullet 4):
-    otherwise no class of discount outranks another, so a user-tied discount, a
-    financial assistance tier discount, an automatic discount and a typed-in
+    otherwise no class of discount outranks another, so a financial assistance
+    tier discount, an automatic discount and a typed-in
     code all compete on price alone, and a candidate that ties the applied price
     replaces it, which is why the basket view applies the code the learner typed
     in last. Those views tie an item to a contract only after every other

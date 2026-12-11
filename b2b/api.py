@@ -100,6 +100,7 @@ from ecommerce.models import (
     Order,
     OrderStatus,
     Product,
+    UserDiscount,
 )
 from hubspot_sync.task_helpers import sync_hubspot_cart_add
 from main import constants as main_constants
@@ -1138,10 +1139,27 @@ def _update_discount(
         redemption_type=redemption_type,
         **defaults,
     )
+    if redemption_type == REDEMPTION_TYPE_UNLIMITED:
+        # An unlimited code is shared by the whole contract, so a reservation
+        # left from when it was single-use would lock everyone else out.
+        UserDiscount.objects.filter(discount=discount).delete()
 
 
 def _handle_extra_enrollment_codes(contract: ContractPage, product: Product) -> int:
-    """Remove any extra codes, so there's just enough for the given product."""
+    """
+    Remove any extra codes, so there's just enough for the given product.
+
+    Holds the contract's code assignment lock, so a learner can't be handed a
+    code that this is about to remove.
+    """
+
+    with transaction.atomic():
+        lock_contract_for_code_assignment(contract)
+        return _remove_extra_enrollment_codes(contract, product)
+
+
+def _remove_extra_enrollment_codes(contract: ContractPage, product: Product) -> int:
+    """Remove the extra codes. Run under the contract lock."""
 
     remove_count = contract.get_discounts().filter(
         products__product=product
@@ -1159,6 +1177,7 @@ def _handle_extra_enrollment_codes(contract: ContractPage, product: Product) -> 
     unused_discounts = (
         contract.get_unused_discounts()
         .filter(products__product=product)
+        .filter(user_discount_discount__isnull=True)
         .order_by("-id")
         .all()
     )
@@ -1242,9 +1261,13 @@ def _handle_unlimited_seats(
         created += 1
 
     elif len(product_discounts) == 1:
-        _update_discount(
-            product_discounts[0], discount_amount, REDEMPTION_TYPE_UNLIMITED
-        )
+        # Under the assignment lock, so a learner attaching with this code
+        # can't reserve it after the reservations are cleared.
+        with transaction.atomic():
+            lock_contract_for_code_assignment(contract)
+            _update_discount(
+                product_discounts[0], discount_amount, REDEMPTION_TYPE_UNLIMITED
+            )
         product_discounts[0].refresh_from_db()
 
         log.info(
@@ -1711,14 +1734,23 @@ def _prepare_basket_for_b2b_enrollment(
 
 
 def _get_or_create_contract_discount(
-    product: Product, contract: ContractPage
+    product: Product, contract: ContractPage, user: User
 ) -> Discount:
     """
-    Get an available enrollment code for the product, or create one.
+    Get an enrollment code for the user and product, or create one.
 
     A code is available if it hasn't been used for an order yet, or if it's
     unlimited (which it will be if the contract has unlimited seats). Codes are
     ordered by ID so the one picked matches what we send out to people.
+
+    A single-use code is reserved for the learner it's handed to, by a
+    UserDiscount row, so no other learner can redeem it before they do. A code
+    that's already reserved for this learner is returned first; a code reserved
+    for anyone else is never picked. Unlimited codes are shared by the whole
+    contract, so they're never reserved.
+
+    Callers must hold lock_contract_for_code_assignment, so two learners can't
+    be handed the same free code.
 
     Raises:
         ValueError: if the product isn't for a course run in the contract.
@@ -1748,9 +1780,46 @@ def _get_or_create_contract_discount(
         .order_by("id")
     )
 
-    if applicable_discounts_qs.exists():
+    # The user's own reservation comes first, then a single-use code they
+    # attached to the contract with before codes were reserved, then codes
+    # nobody has reserved. Codes reserved for someone else are out, as are
+    # single-use codes someone else attached with.
+    reserved_for_user = applicable_discounts_qs.filter(
+        discount__user_discount_discount__user=user
+    ).first()
+    if reserved_for_user:
+        return reserved_for_user.discount
+
+    attached_discount_ids = DiscountContractAttachmentRedemption.objects.filter(
+        contract=contract, user=user
+    ).values_list("discount_id", flat=True)
+    attached_by_user = (
+        applicable_discounts_qs.filter(
+            discount__id__in=attached_discount_ids,
+            # Our own reservation was handled above; one held by someone else
+            # (shared by two learners before the seat cap) isn't ours to take.
+            discount__user_discount_discount__isnull=True,
+        )
+        .exclude(discount__redemption_type=REDEMPTION_TYPE_UNLIMITED)
+        .first()
+    )
+    if attached_by_user:
+        return _reserve_contract_discount(attached_by_user.discount, user)
+
+    attached_to_others = DiscountContractAttachmentRedemption.objects.filter(
+        contract=contract, user__isnull=False
+    ).values_list("discount_id", flat=True)
+    unreserved = (
+        applicable_discounts_qs.filter(discount__user_discount_discount__isnull=True)
+        .exclude(
+            Q(discount__id__in=attached_to_others),
+            ~Q(discount__redemption_type=REDEMPTION_TYPE_UNLIMITED),
+        )
+        .first()
+    )
+    if unreserved:
         # We have unused codes for this product, so we should use one.
-        return applicable_discounts_qs.first().discount
+        return _reserve_contract_discount(unreserved.discount, user)
 
     # We've checked for an appropriate discount, and we couldn't find one, so
     # now we need to make one for the learner (or for the contract).
@@ -1777,6 +1846,18 @@ def _get_or_create_contract_discount(
     )
     log.error("B2B enroll: had to create a discount for %s", product)
 
+    return _reserve_contract_discount(discount, user)
+
+
+def _reserve_contract_discount(discount: Discount, user: User) -> Discount:
+    """
+    Reserve a single-use code for the user with a UserDiscount row.
+
+    Unlimited codes are returned as they are; they're shared.
+    """
+    if discount.redemption_type != REDEMPTION_TYPE_UNLIMITED:
+        UserDiscount.objects.get_or_create(discount=discount, user=user)
+
     return discount
 
 
@@ -1785,7 +1866,9 @@ def _apply_available_discount(
 ) -> None:
     """Apply available discount to the basket if one exists."""
 
-    discount = _get_or_create_contract_discount(product, contract)
+    with transaction.atomic():
+        lock_contract_for_code_assignment(contract)
+        discount = _get_or_create_contract_discount(product, contract, request.user)
 
     basket_discount = BasketDiscount.objects.create(
         redemption_date=now_in_utc(),
@@ -1851,7 +1934,7 @@ def apply_contract_discounts_to_basket(basket: Basket) -> list[BasketItem]:
 
         with transaction.atomic():
             lock_contract_for_code_assignment(contract)
-            discount = _get_or_create_contract_discount(item.product, contract)
+            discount = _get_or_create_contract_discount(item.product, contract, user)
 
         if not basket.discounts.filter(redeemed_discount=discount).exists():
             apply_discount_to_basket(basket, discount)

@@ -236,6 +236,8 @@ def _match_free_codes(
     available_discounts = list(
         contract.get_discounts()
         .filter(contract_redemptions__isnull=True)
+        # A code reserved for a learner (UserDiscount) isn't free to hand out.
+        .filter(user_discount_discount__isnull=True)
         .order_by("id")[: len(email_assignees)]
     )
 
@@ -660,7 +662,12 @@ class ManagerContractViewSet(NestedViewSetMixin, viewsets.ReadOnlyModelViewSet):
 
         with transaction.atomic():
             lock_contract_for_code_assignment(contract)
-            if discount.contract_redemptions.exists():
+            # A code reserved for a learner (UserDiscount) can't be assigned
+            # to anyone else; they couldn't redeem it.
+            if (
+                discount.contract_redemptions.exists()
+                or discount.user_discount_discount.exists()
+            ):
                 return Response(
                     {"detail": "Code has already been assigned or redeemed."},
                     status=http_status.HTTP_409_CONFLICT,
