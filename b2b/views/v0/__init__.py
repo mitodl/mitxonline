@@ -430,12 +430,13 @@ class AttachContractApi(APIView):
 
                 # The user's own rows don't count: one code can cover several
                 # contracts, and this loop redeems it once for each.
-                if single_use and (
-                    code.contract_redemptions.filter(user__isnull=False)
+                # A code with an allow list is only for the users on it, and a
+                # single-use one is also gone once someone else has redeemed it.
+                if not code.is_user_allowed(user) or (
+                    single_use
+                    and code.contract_redemptions.filter(user__isnull=False)
                     .exclude(user=user)
                     .exists()
-                    # Reserved for another learner.
-                    or code.user_discount_discount.exclude(user=user).exists()
                 ):
                     log.warning(
                         "B2B attach to contract: code %s was redeemed by someone "

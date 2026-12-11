@@ -1970,8 +1970,9 @@ def apply_discount_to_basket(
 
     Discount application is subject to rules:
     - The discount itself must be valid on its face (inside its
-      activation/expiration window, applies to products, tied to no user or to
-      this one, within its redemption limits, and -- for a
+      activation/expiration window, applies to products, open to this user
+      under its UserDiscount allow list (if it has one), within its
+      redemption limits, and -- for a
       program-child-purchase discount -- the learner still holds an unconsumed
       qualifying prior purchase among the basket's products)
     - The discount is not a discount marked as financial assistance
