@@ -408,7 +408,12 @@ class AttachContractApi(APIView):
                 # the lock; the contract passed in was loaded before it.
                 contract.refresh_from_db(fields=["max_learners"])
                 # The code may have been made unlimited while this waited.
-                code.refresh_from_db(fields=["redemption_type"])
+                try:
+                    code.refresh_from_db(fields=["redemption_type"])
+                except Discount.DoesNotExist:
+                    # A seat cap reduction removed the unused code meanwhile.
+                    code_taken = True
+                    continue
                 single_use = code.redemption_type != REDEMPTION_TYPE_UNLIMITED
 
                 if (
