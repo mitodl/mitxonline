@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import logging
-import operator
 import re
 import time
 from collections import Counter, defaultdict, namedtuple
@@ -13,10 +12,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from functools import reduce
 from traceback import format_exc
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import requests
 import reversion
@@ -94,7 +93,12 @@ from courses.utils import (
     is_letter_grade_valid,
 )
 from ecommerce.constants import REDEMPTION_TYPE_INTERNAL
-from ecommerce.models import Order, OrderStatus, Product
+from ecommerce.models import (
+    Discount,
+    Order,
+    OrderStatus,
+    Product,
+)
 from main import features
 from main.utils import get_learn_product_url
 from openedx.api import (
@@ -772,22 +776,29 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
     - its course belongs to another program (this program's tree or an
       ancestor/sibling) that the learner has a fulfilled PaidProgram for, so
       the learner is still entitled to it, or
-    - the learner has a separate PaidCourseRun for it backed by a fulfilled
-      order that isn't attributable to this program purchase - either a
-      genuine, independent purchase of that specific run (total_price_paid
-      > 0), or a $0 order redeeming some other discount not tied to this
-      program.
+    - the learner has a fulfilled order for the run that still entitles them
+      to it: a standalone purchase (paid for, or $0 through a discount that
+      isn't a program's), or a $0 order funded by a program the learner
+      still has a purchase of.
 
     Otherwise the run is downgraded, whether its verified mode came from
     upgrade_audit_run_enrollments_for_program_purchase (no order at all) or
-    from a $0 order redeeming this program's internal enrollment-code
-    discount (see create_verified_program_course_run_enrollment, which
-    creates a real but zero-value order for a program-verified learner
-    enrolling directly in one of the program's runs). That discount's code
-    is always generated as f"{program.readable_id}-{uuid}" (see
-    create_verified_program_discount), so a fulfilled $0 order is only
-    treated as program-linked when one of its redeemed discount codes
-    starts with the program's readable_id.
+    from a $0 order redeeming a program's internal enrollment-code discount
+    (see create_verified_program_course_run_enrollment, which creates a real
+    but zero-value order for a program-verified learner enrolling directly in
+    one of the program's runs). That discount is internal and its code names
+    the program (see Discount.make_program_discount_code), so the order is
+    traced back to the program that funded it. A code that merely starts
+    with a readable_id doesn't count.
+
+    The funding program needn't be this one. When two programs cover the same
+    run, refunding the one that funded the $0 order leaves the run alone,
+    because the other program still covers it, so the order outlives its
+    program. Refunding the second program then finds that order with nothing
+    behind it, and doesn't count it as an independent purchase. Orphaned
+    program-funded orders like that are refunded for the runs that are
+    downgraded or unenrolled, so the learner can buy the run on its own
+    afterwards.
 
     Args:
         user (User): The user whose program enrollment is being downgraded
@@ -836,69 +847,215 @@ def downgrade_program_enrollment_and_verified_runs(user, program):
         b2b_contract__isnull=True,
     ).select_related("run")
 
-    # Zero-value orders for runs in nested programs redeem a discount named
-    # after the nested program, so match every program in the tree.
-    program_prefix_filter = reduce(
-        operator.or_,
-        (
-            Q(
-                order__discounts__redeemed_discount__discount_code__startswith=readable_id
-            )
-            for readable_id in Program.objects.filter(
-                id__in=program_tree_ids
-            ).values_list("readable_id", flat=True)
-        ),
+    # Programs the learner still has a fulfilled purchase of. The refunded
+    # order is already out of FULFILLED state, so it isn't counted.
+    paid_programs = list(
+        PaidProgram.objects.filter(
+            user=user, order__state=OrderStatus.FULFILLED
+        ).select_related("program")
     )
-
     # Courses another fulfilled program purchase still covers, e.g. a nested
     # program bought separately or a parent program that also contains the run.
-    # The refunded order is already out of FULFILLED state, so it isn't counted.
     covered_course_ids = set()
-    for paid_program in PaidProgram.objects.filter(
-        user=user, order__state=OrderStatus.FULFILLED
-    ).select_related("program"):
+    for paid_program in paid_programs:
         covered_course_ids.update(
             paid_program.program.courses_qset_recursive.values_list("id", flat=True)
         )
+    # A program-funded $0 order is backed by a purchase of its program, or of
+    # a program it's nested in.
+    supported_program_ids = Program.expand_nested_program_ids(
+        paid_program.program_id for paid_program in paid_programs
+    )
 
-    audit_runs = []
-    for run_enrollment in verified_run_enrollments:
-        run = run_enrollment.run
-        if run.course_id in covered_course_ids:
-            continue
-        if (
-            PaidCourseRun.objects.filter(
-                user=user,
-                course_run=run,
-                order__state=OrderStatus.FULFILLED,
-            )
-            .exclude(program_prefix_filter, order__total_price_paid=0)
-            .exists()
-        ):
-            continue
-        if run.has_free_audit:
-            audit_runs.append(run)
-        else:
-            # No audit track to fall back to, so the learner is unenrolled.
-            deactivate_run_enrollment(
-                run_enrollment,
-                ENROLL_CHANGE_STATUS_REFUNDED,
-                keep_failed_enrollments=True,
-            )
-
-    if not audit_runs:
-        return downgraded_program_enrollment, []
-
-    downgraded_run_enrollments, _ = create_run_enrollments(
+    candidate_run_enrollments = [
+        run_enrollment
+        for run_enrollment in verified_run_enrollments
+        if run_enrollment.run.course_id not in covered_course_ids
+    ]
+    entitled_run_ids, orphaned_order_ids_by_run = _classify_run_orders(
         user,
-        audit_runs,
-        mode=EDX_ENROLLMENT_AUDIT_MODE,
-        change_status=ENROLL_CHANGE_STATUS_REFUNDED,
-        keep_failed_enrollments=True,
-        skip_country_block_check=True,
+        [run_enrollment.run for run_enrollment in candidate_run_enrollments],
+        supported_program_ids,
+    )
+    released_run_enrollments = [
+        run_enrollment
+        for run_enrollment in candidate_run_enrollments
+        if run_enrollment.run_id not in entitled_run_ids
+    ]
+    orphaned_order_ids = {
+        order_id
+        for run_enrollment in released_run_enrollments
+        for order_id in orphaned_order_ids_by_run[run_enrollment.run_id]
+    }
+
+    downgraded_run_enrollments = _release_program_run_enrollments(
+        user, program, released_run_enrollments, orphaned_order_ids
     )
 
     return downgraded_program_enrollment, downgraded_run_enrollments
+
+
+def _program_funding_readable_ids(order):
+    """
+    The readable_ids of the programs whose internal discount paid for this
+    order, or an empty set if it's a standalone order.
+
+    Only a $0 order is program-funded: create_verified_program_course_run_enrollment
+    makes one by redeeming the program's internal discount, whose code names
+    the program (see Discount.make_program_discount_code). Learners can't
+    redeem internal discounts, so a code of that form on one of them
+    identifies the program. The caller has to check the readable_id names a
+    real program.
+    """
+    if order.total_price_paid != 0:
+        return set()
+    readable_ids = set()
+    for redemption in order.discounts.all():
+        discount = redemption.redeemed_discount
+        if discount.redemption_type != REDEMPTION_TYPE_INTERNAL:
+            continue
+        readable_id = Discount.program_readable_id_from_code(discount.discount_code)
+        if readable_id is not None:
+            readable_ids.add(readable_id)
+    return readable_ids
+
+
+def _classify_run_orders(user, runs, supported_program_ids):
+    """
+    Sort the learner's fulfilled orders for these runs into the ones that still
+    entitle the learner to the run and the program-funded ones that don't.
+
+    An order entitles the learner if it's a standalone purchase (paid for, or
+    $0 through a discount that isn't a program's), or if it's program-funded
+    and the learner still has a purchase of its program (supported_program_ids).
+    A program-funded order whose program purchase was refunded is orphaned: it
+    no longer entitles the learner, so it's refunded along with the access it
+    gave. It can outlive its program when another program still covered the
+    run at that refund (see downgrade_program_enrollment_and_verified_runs),
+    and it would otherwise look like an independent purchase when that other
+    program is refunded too.
+
+    Args:
+        user (User): the learner
+        runs (list of CourseRun): the runs to check
+        supported_program_ids (set of int): programs the learner still has a
+            fulfilled purchase of, with the programs nested in them
+
+    Returns:
+        tuple[set of int, defaultdict[int, set of int]]: ids of the runs a
+        fulfilled order still entitles the learner to, and for each run id,
+        the ids of its orphaned program-funded orders
+    """
+    paid_runs = list(
+        PaidCourseRun.objects.filter(
+            user=user, course_run__in=runs, order__state=OrderStatus.FULFILLED
+        )
+        .select_related("order")
+        .prefetch_related("order__discounts__redeemed_discount")
+    )
+    funding_readable_ids = {
+        paid_run.pk: _program_funding_readable_ids(paid_run.order)
+        for paid_run in paid_runs
+    }
+    program_ids_by_readable_id = dict(
+        Program.objects.filter(
+            readable_id__in=set().union(*funding_readable_ids.values())
+        ).values_list("readable_id", "id")
+    )
+
+    entitled_run_ids = set()
+    orphaned_order_ids_by_run = defaultdict(set)
+    for paid_run in paid_runs:
+        funding_program_ids = {
+            program_ids_by_readable_id[readable_id]
+            for readable_id in funding_readable_ids[paid_run.pk]
+            if readable_id in program_ids_by_readable_id
+        }
+        if not funding_program_ids or funding_program_ids & supported_program_ids:
+            entitled_run_ids.add(paid_run.course_run_id)
+        else:
+            orphaned_order_ids_by_run[paid_run.course_run_id].add(paid_run.order_id)
+    return entitled_run_ids, orphaned_order_ids_by_run
+
+
+def _release_program_run_enrollments(user, program, run_enrollments, order_ids):
+    """
+    Take away the verified access a refunded program gave these enrollments.
+
+    Refunds the orphaned program-funded $0 orders that verified the user in
+    these runs (see _classify_run_orders). Left fulfilled, their PaidCourseRun rows make
+    checkout think the learner already bought the run
+    (Basket.has_user_purchased_same_courserun), so a learner whose program was
+    refunded couldn't buy one of its runs on its own.
+
+    Runs with no audit track are then unenrolled (which deletes their
+    PaidCourseRun rows); the rest are downgraded to audit.
+
+    The order refunds and the enrollment changes share one transaction.
+    Refunding the orders is what lets checkout sell the run again, so if they
+    committed first, the learner could buy and fulfill the run before the
+    enrollment changes ran, and those changes would then unenroll or downgrade
+    the newly paid enrollment and delete its PaidCourseRun row. In one
+    transaction, checkout sees the run as already purchased until the
+    enrollments are updated too.
+
+    Args:
+        user (User): the learner
+        program (Program): the refunded program
+        run_enrollments (list of CourseRunEnrollment): the verified
+            enrollments the refund takes away
+        order_ids (set of int): the orphaned program-funded orders for these
+            runs
+
+    Returns:
+        list of CourseRunEnrollment: the enrollments downgraded to audit
+    """
+    if not run_enrollments:
+        return []
+
+    reason = f"Program {program.readable_id} was refunded"
+    with transaction.atomic():
+        orders = Order.objects.filter(id__in=order_ids, state=OrderStatus.FULFILLED)
+        for order in orders:
+            # The program refund sends the learner its own email, so these $0
+            # orders don't each send one.
+            order.get_object_flow().refund(
+                api_response_data={
+                    "id": f"program-refund-{uuid4()}",
+                    "is_administrative": True,
+                    "reason": reason,
+                },
+                amount=0,
+                reason=reason,
+                send_email=False,
+            )
+
+        # After the refund: deactivate_run_enrollment deletes the PaidCourseRun
+        # rows used above to find the orders.
+        audit_runs = []
+        for enrollment in run_enrollments:
+            if enrollment.run.has_free_audit:
+                audit_runs.append(enrollment.run)
+            else:
+                # No audit track to fall back to, so the learner is unenrolled.
+                deactivate_run_enrollment(
+                    enrollment,
+                    ENROLL_CHANGE_STATUS_REFUNDED,
+                    keep_failed_enrollments=True,
+                )
+
+        if not audit_runs:
+            return []
+
+        downgraded_run_enrollments, _ = create_run_enrollments(
+            user,
+            audit_runs,
+            mode=EDX_ENROLLMENT_AUDIT_MODE,
+            change_status=ENROLL_CHANGE_STATUS_REFUNDED,
+            keep_failed_enrollments=True,
+            skip_country_block_check=True,
+        )
+    return downgraded_run_enrollments
 
 
 def _downgrade_or_deactivate_program_enrollment(user, program):

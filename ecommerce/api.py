@@ -2102,7 +2102,7 @@ def create_verified_program_discount(program):
         discount_type=DISCOUNT_TYPE_PERCENT_OFF,
         redemption_type=REDEMPTION_TYPE_INTERNAL,
         payment_type=PAYMENT_TYPE_SALES,
-        discount_code=f"{program.readable_id}-{uuid.uuid4()}",
+        discount_code=Discount.make_program_discount_code(program.readable_id),
         is_bulk=True,
     )
 

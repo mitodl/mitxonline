@@ -133,10 +133,15 @@ from courses.models import (
     ProgramRequirementNodeType,
     VerifiableCredential,
 )
-from ecommerce.constants import REDEMPTION_TYPE_INTERNAL
+from ecommerce.constants import (
+    REDEMPTION_TYPE_INTERNAL,
+    REDEMPTION_TYPE_UNLIMITED,
+    TRANSACTION_TYPE_REFUND,
+)
 from ecommerce.factories import (
     DiscountFactory,
     DiscountRedemptionFactory,
+    InternalDiscountFactory,
     LineFactory,
     OrderFactory,
     ProductFactory,
@@ -1035,12 +1040,21 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         )
 
     @staticmethod
-    def _paid_course_run(user, run, *, total_price_paid, discount_code=None):
+    def _paid_course_run(
+        user,
+        run,
+        *,
+        total_price_paid,
+        discount_code=None,
+        redemption_type=REDEMPTION_TYPE_INTERNAL,
+    ):
         """
         Create a fulfilled PaidCourseRun for run/user at the given amount.
 
         If discount_code is given, the order redeems a Discount with that
-        code (used to simulate program-linked vs. unrelated $0 orders).
+        code (used to simulate program-linked vs. unrelated $0 orders). The
+        discount is internal, like a program's, unless redemption_type says
+        otherwise.
         """
         order = OrderFactory.create(
             purchaser=user,
@@ -1048,7 +1062,9 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
             total_price_paid=total_price_paid,
         )
         if discount_code is not None:
-            discount = DiscountFactory.create(discount_code=discount_code)
+            discount = InternalDiscountFactory.create(
+                discount_code=discount_code, redemption_type=redemption_type
+            )
             DiscountRedemptionFactory.create(
                 redeemed_by=user,
                 redeemed_discount=discount,
@@ -1122,6 +1138,83 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         run_enrollment.refresh_from_db()
         assert run_enrollment.active is False
         assert run_enrollment.change_status == ENROLL_CHANGE_STATUS_REFUNDED
+
+    def test_unenrolled_run_without_audit_track_refunds_program_order(
+        self, mocker, program_setup
+    ):
+        """The $0 program order is refunded when the run is unenrolled, too."""
+        program_setup.run.enrollment_modes.filter(
+            mode_slug=EDX_ENROLLMENT_AUDIT_MODE
+        ).delete()
+        CourseRunEnrollmentFactory.create(
+            user=program_setup.user,
+            run=program_setup.run,
+            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+            active=True,
+        )
+        paid_run = self._paid_course_run(
+            program_setup.user,
+            program_setup.run,
+            total_price_paid=Decimal("0.00"),
+            discount_code=f"{program_setup.program.readable_id}-{uuid4()}",
+        )
+        mocker.patch("courses.api.unenroll_edx_course_run")
+        mocker.patch("courses.api.mail_api.send_course_run_unenrollment_email")
+
+        downgrade_program_enrollment_and_verified_runs(
+            program_setup.user, program_setup.program
+        )
+
+        paid_run.order.refresh_from_db()
+        assert paid_run.order.state == OrderStatus.REFUNDED
+
+    @pytest.mark.parametrize("has_audit_track", [True, False])
+    def test_program_order_refund_rolls_back_with_enrollment_change(
+        self, mocker, program_setup, has_audit_track
+    ):
+        """
+        The $0 program order is refunded in the same transaction as the
+        enrollment change. If it committed first, checkout could sell the run
+        again and the enrollment change would then hit the new purchase.
+        """
+        if not has_audit_track:
+            program_setup.run.enrollment_modes.filter(
+                mode_slug=EDX_ENROLLMENT_AUDIT_MODE
+            ).delete()
+        run_enrollment = CourseRunEnrollmentFactory.create(
+            user=program_setup.user,
+            run=program_setup.run,
+            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+            active=True,
+        )
+        paid_run = self._paid_course_run(
+            program_setup.user,
+            program_setup.run,
+            total_price_paid=Decimal("0.00"),
+            discount_code=f"{program_setup.program.readable_id}-{uuid4()}",
+        )
+        failing_target = (
+            "courses.api.create_run_enrollments"
+            if has_audit_track
+            else "courses.api.deactivate_run_enrollment"
+        )
+        mocker.patch(failing_target, side_effect=RuntimeError("boom"))
+
+        with pytest.raises(RuntimeError):
+            downgrade_program_enrollment_and_verified_runs(
+                program_setup.user, program_setup.program
+            )
+
+        paid_run.order.refresh_from_db()
+        assert paid_run.order.state == OrderStatus.FULFILLED
+        assert not paid_run.order.transactions.filter(
+            transaction_type=TRANSACTION_TYPE_REFUND
+        ).exists()
+        assert PaidCourseRun.fulfilled_paid_course_run_exists(
+            program_setup.user, program_setup.run
+        )
+        run_enrollment.refresh_from_db()
+        assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
 
     def test_downgrades_run_in_nested_program(self, mocker, program_setup):
         """Runs in programs nested in the purchased program are downgraded too."""
@@ -1235,7 +1328,7 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
             enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
             active=True,
         )
-        self._paid_course_run(
+        paid_run = self._paid_course_run(
             nested_setup.user,
             nested_setup.nested_run,
             total_price_paid=Decimal("0.00"),
@@ -1258,6 +1351,9 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         run_enrollment.refresh_from_db()
         assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
         assert run_enrollment.active is True
+        # The nested program still entitles the learner, so its order stays.
+        paid_run.order.refresh_from_db()
+        assert paid_run.order.state == OrderStatus.FULFILLED
 
     def test_preserves_run_covered_by_paid_parent_program(self, mocker, nested_setup):
         """Refunding a nested program leaves its runs verified while a paid parent covers them."""
@@ -1325,7 +1421,9 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
             EDX_ENROLLMENT_AUDIT_MODE
         )
 
-    def test_downgrades_zero_value_verified_run_enrollment(self, mocker, program_setup):
+    def test_downgrades_zero_value_verified_run_enrollment(
+        self, mocker, django_capture_on_commit_callbacks, program_setup
+    ):
         """
         A course-run enrollment backed by a PaidCourseRun whose order was
         fulfilled at $0 by redeeming *this program's* internal enrollment-code
@@ -1339,7 +1437,7 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
             enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
             active=True,
         )
-        self._paid_course_run(
+        paid_run = self._paid_course_run(
             program_setup.user,
             program_setup.run,
             total_price_paid=Decimal("0.00"),
@@ -1347,16 +1445,37 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         )
         mocker.patch("courses.api.enroll_in_edx_course_runs")
         mocker.patch("courses.api.mail_api.send_course_run_enrollment_email")
-
-        _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
-            program_setup.user, program_setup.program
+        mock_refund_email = mocker.patch(
+            "ecommerce.models.send_order_refund_email.delay"
         )
+
+        with django_capture_on_commit_callbacks(execute=True):
+            _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
+                program_setup.user, program_setup.program
+            )
 
         assert downgraded_runs == [run_enrollment]
         run_enrollment.refresh_from_db()
         assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
         assert run_enrollment.change_status == ENROLL_CHANGE_STATUS_REFUNDED
         assert run_enrollment.active is True
+        # The $0 program order is refunded, so the learner can buy the run,
+        # but the PaidCourseRun stays as the record of what the order paid for.
+        paid_run.order.refresh_from_db()
+        assert paid_run.order.state == OrderStatus.REFUNDED
+        refund = paid_run.order.transactions.get(
+            transaction_type=TRANSACTION_TYPE_REFUND
+        )
+        assert refund.amount == 0
+        assert (
+            refund.reason == f"Program {program_setup.program.readable_id} was refunded"
+        )
+        assert PaidCourseRun.objects.filter(pk=paid_run.pk).exists()
+        assert not PaidCourseRun.fulfilled_paid_course_run_exists(
+            program_setup.user, program_setup.run
+        )
+        # The program refund emails the learner; the $0 order doesn't too.
+        mock_refund_email.assert_not_called()
 
     def test_preserves_independently_purchased_run_enrollment(
         self, mocker, program_setup
@@ -1371,7 +1490,7 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
             enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
             active=True,
         )
-        self._paid_course_run(
+        paid_run = self._paid_course_run(
             program_setup.user, program_setup.run, total_price_paid=Decimal("100.00")
         )
         mocker.patch("courses.api.enroll_in_edx_course_runs")
@@ -1384,6 +1503,9 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         run_enrollment.refresh_from_db()
         assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
         assert run_enrollment.change_status is None
+        paid_run.order.refresh_from_db()
+        assert paid_run.order.state == OrderStatus.FULFILLED
+        assert PaidCourseRun.objects.filter(pk=paid_run.pk).exists()
 
     def test_preserves_zero_value_run_enrollment_with_unrelated_discount(
         self, mocker, program_setup
@@ -1401,7 +1523,7 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
             enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
             active=True,
         )
-        self._paid_course_run(
+        paid_run = self._paid_course_run(
             program_setup.user,
             program_setup.run,
             total_price_paid=Decimal("0.00"),
@@ -1416,6 +1538,245 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
         assert downgraded_runs == []
         run_enrollment.refresh_from_db()
         assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+        paid_run.order.refresh_from_db()
+        assert paid_run.order.state == OrderStatus.FULFILLED
+
+    @pytest.fixture
+    def shared_run_setup(self, program_setup):
+        """
+        Two unrelated programs that both cover program_setup.run. The learner
+        bought both, and enrolled in the run through a $0 order funded by the
+        first program.
+        """
+        other_program = ProgramFactory.create()
+        other_program.add_requirement(program_setup.run.course)
+        user = program_setup.user
+        program_order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+        PaidProgram.objects.create(
+            user=user, program=program_setup.program, order=program_order
+        )
+        other_program_order = OrderFactory.create(
+            purchaser=user, state=OrderStatus.FULFILLED
+        )
+        PaidProgram.objects.create(
+            user=user, program=other_program, order=other_program_order
+        )
+        ProgramEnrollmentFactory.create(
+            user=user,
+            program=other_program,
+            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        )
+        run_enrollment = CourseRunEnrollmentFactory.create(
+            user=user,
+            run=program_setup.run,
+            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+            active=True,
+        )
+        funded_run = self._paid_course_run(
+            user,
+            program_setup.run,
+            total_price_paid=Decimal("0.00"),
+            discount_code=f"{program_setup.program.readable_id}-{uuid4()}",
+        )
+        return SimpleNamespace(
+            **vars(program_setup),
+            other_program=other_program,
+            program_order=program_order,
+            other_program_order=other_program_order,
+            run_enrollment=run_enrollment,
+            funded_order=funded_run.order,
+        )
+
+    def test_refunding_both_programs_covering_run_releases_funded_order(
+        self, mocker, shared_run_setup
+    ):
+        """
+        Refunding the program that funded the $0 order leaves the run alone
+        while the other program covers it. Refunding the other program then
+        treats that order as orphaned, not as an independent purchase: the run
+        is downgraded, the order is refunded and the learner can buy the run
+        on their own.
+        """
+        setup = shared_run_setup
+        mocker.patch("courses.api.enroll_in_edx_course_runs")
+        mocker.patch("courses.api.mail_api.send_course_run_enrollment_email")
+
+        Order.objects.filter(pk=setup.program_order.pk).update(
+            state=OrderStatus.REFUNDED
+        )
+        _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
+            setup.user, setup.program
+        )
+
+        assert downgraded_runs == []
+        setup.run_enrollment.refresh_from_db()
+        assert setup.run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+        setup.funded_order.refresh_from_db()
+        assert setup.funded_order.state == OrderStatus.FULFILLED
+
+        Order.objects.filter(pk=setup.other_program_order.pk).update(
+            state=OrderStatus.REFUNDED
+        )
+        _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
+            setup.user, setup.other_program
+        )
+
+        assert downgraded_runs == [setup.run_enrollment]
+        setup.run_enrollment.refresh_from_db()
+        assert setup.run_enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+        setup.funded_order.refresh_from_db()
+        assert setup.funded_order.state == OrderStatus.REFUNDED
+        assert not PaidCourseRun.fulfilled_paid_course_run_exists(setup.user, setup.run)
+
+    def test_program_funded_order_kept_while_its_program_is_paid(
+        self, mocker, shared_run_setup
+    ):
+        """
+        Refunding the program that didn't fund the $0 order leaves the order
+        and the run alone: the funding program is still paid for.
+        """
+        setup = shared_run_setup
+        mocker.patch("courses.api.enroll_in_edx_course_runs")
+        Order.objects.filter(pk=setup.other_program_order.pk).update(
+            state=OrderStatus.REFUNDED
+        )
+
+        _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
+            setup.user, setup.other_program
+        )
+
+        assert downgraded_runs == []
+        setup.run_enrollment.refresh_from_db()
+        assert setup.run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+        setup.funded_order.refresh_from_db()
+        assert setup.funded_order.state == OrderStatus.FULFILLED
+
+    def test_program_funded_order_kept_while_parent_of_its_program_is_paid(
+        self, mocker, program_setup
+    ):
+        """
+        A $0 order funded by a program the learner didn't buy, but which is
+        nested in a program they did buy, is still backed by a purchase.
+        Refunding an unrelated program that covers the run leaves it alone,
+        even when the course has left the parent's tree.
+        """
+        user = program_setup.user
+        parent_program = ProgramFactory.create()
+        parent_program.add_program_requirement(program_setup.program)
+        PaidProgram.objects.create(
+            user=user,
+            program=parent_program,
+            order=OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED),
+        )
+        other_program = ProgramFactory.create()
+        other_program.add_requirement(program_setup.run.course)
+        # The run's course was dropped from the funding program, so no paid
+        # program covers it any more; only the order's program link remains.
+        program_setup.program.get_requirements_root().get_descendants().filter(
+            course=program_setup.run.course
+        ).delete()
+        run_enrollment = CourseRunEnrollmentFactory.create(
+            user=user,
+            run=program_setup.run,
+            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+            active=True,
+        )
+        funded_run = self._paid_course_run(
+            user,
+            program_setup.run,
+            total_price_paid=Decimal("0.00"),
+            discount_code=f"{program_setup.program.readable_id}-{uuid4()}",
+        )
+        mocker.patch("courses.api.enroll_in_edx_course_runs")
+
+        _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
+            user, other_program
+        )
+
+        assert downgraded_runs == []
+        run_enrollment.refresh_from_db()
+        assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+        funded_run.order.refresh_from_db()
+        assert funded_run.order.state == OrderStatus.FULFILLED
+
+    def test_standalone_order_keeps_run_with_orphaned_program_order(
+        self, mocker, shared_run_setup
+    ):
+        """
+        A standalone purchase of the run keeps it verified even when the
+        program-funded order beside it has lost both programs. The orphaned
+        order is left as it is, since no access is taken away.
+        """
+        setup = shared_run_setup
+        mocker.patch("courses.api.enroll_in_edx_course_runs")
+        standalone_run = self._paid_course_run(
+            setup.user, setup.run, total_price_paid=Decimal("100.00")
+        )
+        Order.objects.filter(
+            pk__in=[setup.program_order.pk, setup.other_program_order.pk]
+        ).update(state=OrderStatus.REFUNDED)
+
+        _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
+            setup.user, setup.other_program
+        )
+
+        assert downgraded_runs == []
+        setup.run_enrollment.refresh_from_db()
+        assert setup.run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+        standalone_run.order.refresh_from_db()
+        assert standalone_run.order.state == OrderStatus.FULFILLED
+
+    @pytest.mark.parametrize(
+        ("code_suffix", "redemption_type"),
+        [
+            # Bulk-generated with the readable_id and a dash as the prefix, so
+            # it has the program code's shape, but learners can redeem it.
+            ("-{uuid}", REDEMPTION_TYPE_UNLIMITED),
+            # Internal, but not a code create_verified_program_discount makes.
+            ("-SPRING", REDEMPTION_TYPE_INTERNAL),
+            ("{uuid}", REDEMPTION_TYPE_INTERNAL),
+            # Another program's code, whose readable_id starts with this one's.
+            ("-2-{uuid}", REDEMPTION_TYPE_INTERNAL),
+            ("2-{uuid}", REDEMPTION_TYPE_INTERNAL),
+            # The program's code with something after it.
+            ("-{uuid}-extra", REDEMPTION_TYPE_INTERNAL),
+        ],
+    )
+    def test_preserves_zero_value_run_enrollment_with_lookalike_program_code(
+        self, mocker, program_setup, code_suffix, redemption_type
+    ):
+        """
+        A $0 order whose discount code only starts with the program's
+        readable_id isn't the program's. Its run stays verified and the order
+        stays fulfilled.
+        """
+        run_enrollment = CourseRunEnrollmentFactory.create(
+            user=program_setup.user,
+            run=program_setup.run,
+            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+            active=True,
+        )
+        paid_run = self._paid_course_run(
+            program_setup.user,
+            program_setup.run,
+            total_price_paid=Decimal("0.00"),
+            discount_code=program_setup.program.readable_id
+            + code_suffix.format(uuid=uuid4()),
+            redemption_type=redemption_type,
+        )
+        mocker.patch("courses.api.enroll_in_edx_course_runs")
+
+        _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
+            program_setup.user, program_setup.program
+        )
+
+        assert downgraded_runs == []
+        run_enrollment.refresh_from_db()
+        assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+        assert run_enrollment.active is True
+        paid_run.order.refresh_from_db()
+        assert paid_run.order.state == OrderStatus.FULFILLED
+        assert PaidCourseRun.objects.filter(pk=paid_run.pk).exists()
 
     @pytest.mark.parametrize(
         "is_b2b_enrollment",
