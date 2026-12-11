@@ -1796,84 +1796,40 @@ def _apply_available_discount(
     basket_discount.save()
 
 
-def apply_contract_discounts_to_basket(basket: Basket) -> list[BasketItem]:
+def contract_code_for(item: BasketItem, user) -> Discount | None:
     """
-    Apply enrollment codes for the basket user's contracts to the basket.
+    The enrollment code that gives ``user`` contract pricing for ``item``, or None.
 
-    A learner can add a course run to their basket through the regular cart
-    flow when the run is also in a contract they belong to. In that case they
-    should get the contract's pricing, so this finds (or creates) the
-    contract's enrollment code for the product and applies it. If the code
-    wins - i.e. it prices the item at or below whatever the basket already
-    charges for it - the basket item is tied to the contract, so the order line
-    and enrollment are recorded against it.
+    A learner can add a course run through the regular cart when the run is also
+    in a contract they belong to, and should then get the contract's price. This
+    finds (or creates) that contract's enrollment code for the item's product;
+    ecommerce.api.reprice_basket decides whether it beats the basket's other
+    discounts.
 
-    An item that's already tied to a contract only gets that contract's code,
-    and only if the learner is in the contract - otherwise the learner has to
-    supply a code themselves, so it's left alone. Only course run products are
-    considered, since contract enrollment codes are only made for course runs.
-    If the learner is in more than one contract with the run, the cheapest
-    contract is used (lowest ID on a tie).
-
-    This should run after any other discounts are applied, so the basket ends
-    up with the contract's code whenever it's tied an item to the contract.
-
-    Args:
-        basket (Basket): the basket to check
-    Returns:
-        list of BasketItem: the items that were tied to a contract
+    An item already tied to a contract gets only that contract's code, and only
+    if the learner is in it; otherwise they have to supply a code themselves.
+    Only course runs get contract codes. Of several contracts with the run, the
+    cheapest is used (lowest id on a tie).
     """
-    from ecommerce.api import apply_discount_to_basket  # noqa: PLC0415
+    product = item.product
+    if product.content_type_id != ContentType.objects.get_for_model(CourseRun).id:
+        return None
 
-    user = basket.user
-    if not user or not user.is_authenticated:
-        return []
+    contracts_qs = ContractPage.active_objects.filter(
+        users=user, course_runs__id=product.object_id
+    )
+    if item.b2b_contract_id:
+        contracts_qs = contracts_qs.filter(pk=item.b2b_contract_id)
 
-    course_run_ct = ContentType.objects.get_for_model(CourseRun)
-    items = basket.basket_items.filter(
-        product__content_type=course_run_ct
-    ).select_related("product")
-    updated_items = []
+    contract = contracts_qs.order_by(
+        F("enrollment_fixed_price").asc(nulls_first=True), "id"
+    ).first()
+    if not contract:
+        return None
 
-    for item in items:
-        contracts_qs = ContractPage.active_objects.filter(
-            users=user, course_runs__id=item.product.object_id
-        )
-        if item.b2b_contract_id:
-            contracts_qs = contracts_qs.filter(pk=item.b2b_contract_id)
-
-        contract = contracts_qs.order_by(
-            F("enrollment_fixed_price").asc(nulls_first=True), "id"
-        ).first()
-
-        if not contract:
-            continue
-
-        with transaction.atomic():
-            lock_contract_for_code_assignment(contract)
-            discount = _get_or_create_contract_discount(item.product, contract)
-
-        if not basket.discounts.filter(redeemed_discount=discount).exists():
-            apply_discount_to_basket(basket, discount)
-
-            if not basket.discounts.filter(redeemed_discount=discount).exists():
-                # Something else in the basket is a better deal.
-                continue
-
-            log.info(
-                "Applied contract %s code %s to basket %s for %s",
-                contract,
-                discount,
-                basket,
-                item.product,
-            )
-
-        if not item.b2b_contract_id:
-            item.b2b_contract = contract
-            item.save(update_fields=["b2b_contract", "updated_on"])
-            updated_items.append(item)
-
-    return updated_items
+    with transaction.atomic():
+        lock_contract_for_code_assignment(contract)
+        return _get_or_create_contract_discount(product, contract)
 
 
 def create_b2b_enrollment(

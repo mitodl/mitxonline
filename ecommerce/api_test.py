@@ -1,6 +1,5 @@
 """Tests for Ecommerce api"""
 
-import itertools
 import logging
 import random
 import uuid
@@ -10,7 +9,6 @@ from unittest.mock import call
 from urllib.parse import parse_qs, urljoin
 from zoneinfo import ZoneInfo
 
-import freezegun
 import pytest
 import reversion
 from CyberSource.rest import ApiException
@@ -50,13 +48,11 @@ from courses.factories import (
 from courses.models import PaidCourseRun
 from ecommerce.api import (
     ANONYMOUS_BASKET_SESSION_KEY,
+    Repricing,
     _cancel_if_no_stripe_session,
     _retrieve_pending_cybersource_orders,
-    apply_discount_to_basket,
-    apply_user_discounts,
     auto_refund_request,
     check_and_process_pending_orders_for_resolution,
-    check_basket_discounts_for_validity,
     check_for_double_spent_sources,
     check_for_duplicate_discount_redemptions,
     claim_anonymous_basket,
@@ -76,7 +72,6 @@ from ecommerce.api import (
     fulfill_order_from_cybersource_transaction,
     generate_checkout_payload,
     get_anonymous_basket_id,
-    get_auto_apply_discounts_for_basket,
     get_checkout_cancel_url,
     get_checkout_success_url,
     is_checkout_cancel_signed,
@@ -87,14 +82,15 @@ from ecommerce.api import (
     process_stripe_checkout_expired,
     process_stripe_refund_updated,
     quote_user_price,
+    redeemable_prices,
     refund_order,
+    reprice_basket,
     sign_checkout_cancel,
     supersede_open_stripe_checkouts,
     unenroll_learner_from_order,
 )
 from ecommerce.constants import (
     ADMIN_FULFILLED_PAYMENT_DATA,
-    DISCOUNT_TYPE_FIXED_PRICE,
     DISCOUNT_TYPE_PERCENT_OFF,
     PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
     REDEMPTION_TYPE_INTERNAL,
@@ -155,6 +151,7 @@ from ecommerce.models import (
     Basket,
     BasketDiscount,
     BasketItem,
+    Discount,
     DiscountProduct,
     DiscountRedemption,
     FulfilledOrder,
@@ -170,12 +167,14 @@ from ecommerce.models import (
     UserDiscount,
 )
 from ecommerce.tasks import process_refund_request
+from flexiblepricing.api import determine_courseware_flexible_price_discount
 from flexiblepricing.constants import FlexiblePriceStatus
 from flexiblepricing.factories import (
     FlexiblePriceFactory,
     FlexiblePriceTierFactory,
     approve_flexible_price,
 )
+from flexiblepricing.models import FlexiblePrice
 from main.constants import (
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
@@ -2052,20 +2051,18 @@ def test_create_vpcro_bad_basket(
     ("new_amount", "is_valid", "expected"),
     [
         (60, True, DiscountApplication.APPLIED),
-        # A tie replaces the applied discount.
+        # A submitted code wins a tie.
         (50, True, DiscountApplication.APPLIED),
+        # A price of zero still competes.
+        (100, True, DiscountApplication.APPLIED),
         (10, True, DiscountApplication.NOT_BETTER),
         (60, False, DiscountApplication.NOT_VALID),
     ],
 )
-def test_apply_discount_to_basket(user, new_amount, is_valid, expected):
+def test_reprice_basket_with_a_submitted_code(user, new_amount, is_valid, expected):
     """
-    Test that applying a discount to a basket works as expected.
-
-    A new discount should only apply if it's valid (not expired, not finaid unless
-    the flag is set, applies to the user/product in the basket) and it prices the
-    item at or below what the discount that's applied already charges. The return
-    value says which of those happened.
+    A submitted code is applied when the learner can redeem it and nothing
+    they can redeem is cheaper, the basket's own discount included.
     """
 
     run = CourseRunFactory.create()
@@ -2092,177 +2089,332 @@ def test_apply_discount_to_basket(user, new_amount, is_valid, expected):
         new_discount.activation_date = now_in_utc() + timedelta(days=30)
         new_discount.save()
 
-    assert apply_discount_to_basket(basket, new_discount) == expected
+    repricing = reprice_basket(basket, code=new_discount)
 
+    assert repricing.result_for(new_discount) == expected
     applied = (
         new_discount if expected == DiscountApplication.APPLIED else existing_discount
     )
     assert basket.discounts.get().redeemed_discount == applied
 
 
-def test_apply_discount_to_basket_compares_line_totals(user):
-    """A weaker discount doesn't win on a multi-unit line."""
-    basket, _ = Basket.objects.get_or_create(user=user)
-    BasketItem.objects.create(
-        basket=basket, product=ProductFactory.create(), quantity=2
-    )
-    existing_discount = UnlimitedUseDiscountFactory.create(
-        amount=50, discount_type="percent-off"
-    )
-    BasketDiscount.objects.create(
-        redeemed_by=user,
-        redemption_date=now_in_utc(),
-        redeemed_discount=existing_discount,
-        redeemed_basket=basket,
-    )
-    weaker = UnlimitedUseDiscountFactory.create(amount=10, discount_type="percent-off")
-
-    assert apply_discount_to_basket(basket, weaker) == DiscountApplication.NOT_BETTER
-    assert basket.discounts.get().redeemed_discount == existing_discount
-
-
-def test_apply_discount_to_basket_prefers_a_full_credit_discount(user):
-    """A discount that prices the item at $0.00 must win the best-price comparison."""
-    run = CourseRunFactory.create()
-    product = ProductFactory.create(purchasable_object=run)
-    basket, _ = Basket.objects.get_or_create(user=user)
-    BasketItem.objects.create(basket=basket, product=product, quantity=1)
-
-    existing_discount = UnlimitedUseDiscountFactory.create(
-        amount=50, discount_type="percent-off"
-    )
-    BasketDiscount.objects.create(
-        redeemed_by=user,
-        redemption_date=now_in_utc(),
-        redeemed_discount=existing_discount,
-        redeemed_basket=basket,
-    )
-    full_credit = UnlimitedUseDiscountFactory.create(
-        amount=100, discount_type="percent-off"
-    )
-
-    apply_discount_to_basket(basket, full_credit)
-
-    assert basket.discounts.get().redeemed_discount == full_credit
-
-
-@pytest.mark.parametrize(
-    ("candidate_amount", "candidate_wins"),
-    [
-        (50, True),
-        (300, False),
-        (200, True),
-    ],
-)
-def test_apply_discount_to_basket_replaces_a_user_discount_only_when_cheaper(
-    user, candidate_amount, candidate_wins
-):
-    """A user-tied discount competes on price like any other: the cheaper of the
-    applied user-tied discount and the candidate ends up applied, and a candidate
-    pricing the item at exactly the applied price replaces it.
+def test_reprice_basket_refuses_financial_assistance_as_a_code(user):
     """
-
-    run = CourseRunFactory.create()
-    # A fixed-price discount never raises the price, so the product has to cost
-    # more than either amount for the two to price the item differently.
-    product = ProductFactory.create(purchasable_object=run, price=500)
-    basket, _ = Basket.objects.get_or_create(user=user)
-
-    BasketItem.objects.create(basket=basket, product=product, quantity=1)
-
-    user_discount = UnlimitedUseDiscountFactory.create(
-        amount=200, discount_type=DISCOUNT_TYPE_FIXED_PRICE
-    )
-    apply_discount = UnlimitedUseDiscountFactory.create(
-        amount=candidate_amount, discount_type=DISCOUNT_TYPE_FIXED_PRICE
-    )
-
-    UserDiscount.objects.create(user=user, discount=user_discount)
-
-    # Shortcut all the verifications for the user discount and just apply it
-    # since we expect it to be there.
-    BasketDiscount.objects.create(
-        redeemed_by=user,
-        redemption_date=now_in_utc(),
-        redeemed_discount=user_discount,
-        redeemed_basket=basket,
-    )
-
-    apply_discount_to_basket(basket, apply_discount)
-
-    assert basket.discounts.count() == 1
-    assert basket.discounts.get().redeemed_discount == (
-        apply_discount if candidate_wins else user_discount
-    )
-
-
-def test_apply_discount_to_basket_is_order_independent(user):
-    """The basket lands on the cheapest of a financial assistance, a user-tied
-    and an automatic discount whatever order they are applied in.
+    A financial assistance discount can't be submitted as a code, even by the
+    learner whose tier it is: they get it as their tier, and the code is
+    reported as not valid.
     """
-
-    run = CourseRunFactory.create()
-    product = ProductFactory.create(purchasable_object=run, price=100)
-    basket, _ = Basket.objects.get_or_create(user=user)
-    finaid_tier = FlexiblePriceTierFactory(courseware_object=run.course)
-    FlexiblePriceFactory(
-        user=user,
-        courseware_object=run.course,
-        tier=finaid_tier,
-        status=FlexiblePriceStatus.APPROVED,
-    )
-    finaid_tier.discount.discount_type = DISCOUNT_TYPE_FIXED_PRICE
-    finaid_tier.discount.amount = 80
-    finaid_tier.discount.payment_type = PAYMENT_TYPE_FINANCIAL_ASSISTANCE
-    finaid_tier.discount.save()
-
+    product = ProductFactory.create(price=Decimal("100.00"))
+    basket = Basket.objects.create(user=user)
     BasketItem.objects.create(basket=basket, product=product, quantity=1)
-
-    user_discount = UnlimitedUseDiscountFactory.create(
-        amount=90, discount_type=DISCOUNT_TYPE_FIXED_PRICE
-    )
-    UserDiscount.objects.create(user=user, discount=user_discount)
-
-    automatic_discount = UnlimitedUseDiscountFactory.create(
-        amount=40, discount_type=DISCOUNT_TYPE_FIXED_PRICE, automatic=True
-    )
-
-    for order in itertools.permutations(
-        [finaid_tier.discount, user_discount, automatic_discount]
-    ):
-        BasketDiscount.objects.filter(redeemed_basket=basket).delete()
-
-        for discount in order:
-            apply_discount_to_basket(basket, discount, allow_finaid=True)
-
-        assert basket.discounts.get().redeemed_discount == automatic_discount
-        # discounted_price is a cached_property reading the basket's discounts,
-        # so it has to be read off an item fetched after this permutation ran.
-        assert BasketItem.objects.get(basket=basket).discounted_price == Decimal(
-            "40.00"
-        )
-
-
-def test_apply_discount_to_basket_refuses_finaid_without_the_flag(user):
-    """A financial assistance discount stays unapplied unless allow_finaid is set."""
-
-    run = CourseRunFactory.create()
-    product = ProductFactory.create(purchasable_object=run)
-    basket, _ = Basket.objects.get_or_create(user=user)
-    BasketItem.objects.create(basket=basket, product=product, quantity=1)
-
-    finaid_discount = UnlimitedUseDiscountFactory.create(
+    someone_elses_tier = UnlimitedUseDiscountFactory.create(
         payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
     )
 
-    apply_discount_to_basket(basket, finaid_discount)
+    repricing = reprice_basket(basket, code=someone_elses_tier)
 
-    assert basket.discounts.count() == 0
+    assert repricing.result_for(someone_elses_tier) == DiscountApplication.NOT_VALID
+    assert not basket.discounts.exists()
+
+    own_tier = approve_flexible_price(user, product.purchasable_object.course, 20)
+
+    repricing = reprice_basket(basket, code=own_tier)
+
+    assert repricing.result_for(own_tier) == DiscountApplication.NOT_VALID
+    assert basket.discounts.get().redeemed_discount == own_tier
 
 
-def test_get_auto_apply_discounts(user):  # noqa: PLR0915
+def test_reprice_basket_follows_the_learners_financial_assistance(user):
     """
-    Test that the auto-apply discount function works as expected.
+    Aid approved after the product went into the basket is picked up, and a
+    tier the learner no longer holds is replaced by the one they do.
+    """
+    product = ProductFactory.create(price=Decimal("100.00"))
+    course = product.purchasable_object.course
+    basket = Basket.objects.create(user=user)
+    BasketItem.objects.create(basket=basket, product=product, quantity=1)
+
+    reprice_basket(basket)
+    assert not basket.discounts.exists()
+
+    generous = approve_flexible_price(user, course, 75)
+    reprice_basket(basket)
+    assert basket.discounts.get().redeemed_discount == generous
+
+    FlexiblePrice.objects.filter(user=user).delete()
+    modest = approve_flexible_price(user, course, 25)
+    repricing = reprice_basket(basket)
+
+    assert basket.discounts.get().redeemed_discount == modest
+    assert repricing.previous == generous
+    assert generous not in repricing.prices
+
+
+@pytest.mark.parametrize("automatic_is_older", [True, False])
+def test_reprice_basket_keeps_the_held_discount_on_a_tie(user, automatic_is_older):
+    """
+    On a later read, a code the learner submitted keeps its place against an
+    automatic discount at the same price, whichever has the lower id, and its
+    row isn't rewritten.
+    """
+    product = ProductFactory.create(price=Decimal("100.00"))
+    half_off = {"amount": 50, "discount_type": DISCOUNT_TYPE_PERCENT_OFF}
+    if automatic_is_older:
+        automatic = UnlimitedUseDiscountFactory.create(automatic=True, **half_off)
+    code = UnlimitedUseDiscountFactory.create(**half_off)
+    if not automatic_is_older:
+        automatic = UnlimitedUseDiscountFactory.create(automatic=True, **half_off)
+    basket = Basket.objects.create(user=user)
+    BasketItem.objects.create(basket=basket, product=product, quantity=1)
+    reprice_basket(basket, code=code)
+    held = basket.discounts.get()
+    assert held.redeemed_discount == code
+
+    repricing = reprice_basket(basket)
+
+    assert automatic in repricing.prices
+    assert basket.discounts.get() == held
+    assert basket.discounts.get().updated_on == held.updated_on
+
+
+def test_reprice_basket_drops_an_internal_discount(user):
+    """
+    An internal discount is attached by code that has checked the learner's
+    eligibility for one purchase; left on a basket, it isn't redeemable for
+    whatever the basket holds next.
+    """
+    basket = Basket.objects.create(user=user)
+    BasketItem.objects.create(
+        basket=basket, product=ProductFactory.create(), quantity=1
+    )
+    internal = UnlimitedUseDiscountFactory.create(
+        redemption_type=REDEMPTION_TYPE_INTERNAL,
+        amount=100,
+        discount_type=DISCOUNT_TYPE_PERCENT_OFF,
+    )
+    BasketDiscount.objects.create(
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+        redeemed_discount=internal,
+        redeemed_basket=basket,
+    )
+
+    repricing = reprice_basket(basket)
+
+    assert repricing.previous == internal
+    assert repricing.discount is None
+    assert not basket.discounts.exists()
+
+
+def test_reprice_basket_leaves_a_basket_with_nothing_to_price(user):
+    """
+    An empty basket keeps whatever it holds and accepts no code; a basket
+    deleted since it was read is not an error.
+    """
+    basket = Basket.objects.create(user=user)
+    held = UnlimitedUseDiscountFactory.create()
+    BasketDiscount.objects.create(
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+        redeemed_discount=held,
+        redeemed_basket=basket,
+    )
+    code = UnlimitedUseDiscountFactory.create()
+
+    repricing = reprice_basket(basket, code=code)
+
+    assert repricing.result_for(code) == DiscountApplication.NOT_VALID
+    assert basket.discounts.get().redeemed_discount == held
+
+    Basket.objects.filter(pk=basket.pk).delete()
+
+    assert reprice_basket(basket) == Repricing(None, None, {}, frozenset())
+
+
+def test_reprice_basket_keeps_a_resolvable_program_child_purchase_discount(
+    paid_amount_off_source,
+):
+    """
+    The discount that credits a prior purchase is applied to the program's
+    basket, and survives the next repricing: pricing hands the basket's product
+    to the redemption rules, without which this discount fails closed.
+    """
+    basket = Basket.objects.create(user=paid_amount_off_source.user)
+    BasketItem.objects.create(
+        basket=basket, product=paid_amount_off_source.program_product, quantity=1
+    )
+
+    reprice_basket(basket)
+    repricing = reprice_basket(basket)
+
+    assert basket.discounts.get().redeemed_discount == paid_amount_off_source.discount
+    assert repricing.previous == repricing.discount == paid_amount_off_source.discount
+
+
+def _redeem(discount, user, order_state):
+    """Record ``user`` redeeming ``discount`` on an order in ``order_state``."""
+    DiscountRedemption.objects.create(
+        redeemed_discount=discount,
+        redeemed_by=user,
+        redeemed_order=OrderFactory.create(purchaser=user, state=order_state),
+        redemption_date=now_in_utc(),
+    )
+    return discount
+
+
+def _linked_to(product):
+    discount = UnlimitedUseDiscountFactory.create()
+    DiscountProduct.objects.create(discount=discount, product=product)
+    return discount
+
+
+def _tied_to(user):
+    discount = UnlimitedUseDiscountFactory.create()
+    UserDiscount.objects.create(discount=discount, user=user)
+    return discount
+
+
+def _expired():
+    discount = UnlimitedUseDiscountFactory.create()
+    # update() because Discount.save() refuses an expiration date in the past.
+    Discount.objects.filter(pk=discount.pk).update(
+        expiration_date=now_in_utc() - timedelta(days=1)
+    )
+    return discount
+
+
+@pytest.mark.parametrize(
+    ("make_code", "redeemable"),
+    [
+        pytest.param(lambda _, product: _linked_to(product), True, id="its-product"),
+        pytest.param(
+            lambda _user, _product: _linked_to(ProductFactory.create()),
+            False,
+            id="another-product",
+        ),
+        pytest.param(lambda user, _: _tied_to(user), True, id="its-learner"),
+        pytest.param(
+            lambda _user, _product: _tied_to(UserFactory.create()),
+            False,
+            id="another-learner",
+        ),
+        pytest.param(
+            lambda _user, _product: UnlimitedUseDiscountFactory.create(
+                activation_date=now_in_utc() + timedelta(days=1)
+            ),
+            False,
+            id="not-active-yet",
+        ),
+        pytest.param(lambda _user, _product: _expired(), False, id="expired"),
+        pytest.param(
+            lambda _user, _product: UnlimitedUseDiscountFactory.create(
+                max_redemptions=None
+            ),
+            True,
+            id="no-redemption-cap",
+        ),
+        pytest.param(
+            lambda user, _: _redeem(
+                UnlimitedUseDiscountFactory.create(max_redemptions=1),
+                user,
+                OrderStatus.FULFILLED,
+            ),
+            False,
+            id="cap-reached",
+        ),
+        pytest.param(
+            lambda user, _: _redeem(
+                UnlimitedUseDiscountFactory.create(max_redemptions=1),
+                user,
+                OrderStatus.PENDING,
+            ),
+            True,
+            id="cap-ignores-a-pending-order",
+        ),
+        pytest.param(
+            lambda user, _: _redeem(
+                OneTimeDiscountFactory.create(), user, OrderStatus.FULFILLED
+            ),
+            False,
+            id="one-time-redeemed",
+        ),
+        pytest.param(
+            lambda user, _: _redeem(
+                OneTimeDiscountFactory.create(), user, OrderStatus.PENDING
+            ),
+            True,
+            id="one-time-ignores-a-pending-order",
+        ),
+        pytest.param(
+            lambda user, _: _redeem(
+                OneTimePerUserDiscountFactory.create(), user, OrderStatus.FULFILLED
+            ),
+            False,
+            id="one-per-learner-redeemed-by-them",
+        ),
+        pytest.param(
+            lambda _user, _product: _redeem(
+                OneTimePerUserDiscountFactory.create(),
+                UserFactory.create(),
+                OrderStatus.FULFILLED,
+            ),
+            True,
+            id="one-per-learner-redeemed-by-another",
+        ),
+    ],
+)
+def test_redeemable_prices_holds_a_code_to_the_redemption_rules(
+    user, make_code, redeemable
+):
+    """
+    A discount named as a code is priced only when it is in scope for the
+    product, offered to this learner, inside its window and within its
+    redemption limits.
+    """
+    product = ProductFactory.create()
+    code = make_code(user, product)
+
+    prices = redeemable_prices(
+        product, user, flexible_price_discount=None, codes=[code]
+    )
+
+    assert (code in prices) is redeemable
+
+
+def test_redeemable_prices_offers_a_purchase_credit_only_to_its_holder(
+    paid_amount_off_source,
+):
+    """
+    The discount that credits a prior purchase prices the program for the
+    learner who made that purchase, and for nobody else.
+    """
+    discount = paid_amount_off_source.discount
+    product = paid_amount_off_source.program_product
+
+    assert discount in redeemable_prices(
+        product, paid_amount_off_source.user, flexible_price_discount=None
+    )
+    assert discount not in redeemable_prices(
+        product, UserFactory.create(), flexible_price_discount=None
+    )
+
+
+def _offered_discounts(basket):
+    """The discounts on offer to the basket's user for the basket's item."""
+    product = basket.basket_items.get().product
+    prices = redeemable_prices(
+        product,
+        basket.user,
+        flexible_price_discount=determine_courseware_flexible_price_discount(
+            product, basket.user
+        ),
+    )
+    return Discount.objects.filter(id__in=[discount.id for discount in prices])
+
+
+def test_redeemable_prices_offers_automatic_user_tied_and_tier_discounts(user):  # noqa: PLR0915
+    """
+    Test which discounts a learner is offered without submitting a code.
 
     Depending on what the user's basket has in it, we should get back any of:
     - User discounts (if there's any assigned)
@@ -2277,7 +2429,7 @@ def test_get_auto_apply_discounts(user):  # noqa: PLR0915
 
     BasketItem.objects.create(basket=basket, product=product, quantity=1)
 
-    discounts = get_auto_apply_discounts_for_basket(basket.id)
+    discounts = _offered_discounts(basket)
 
     assert discounts.count() == 0
 
@@ -2294,15 +2446,15 @@ def test_get_auto_apply_discounts(user):  # noqa: PLR0915
         discount=plain_attached_product_discount, product=product
     )
 
-    discounts = get_auto_apply_discounts_for_basket(basket.id)
+    discounts = _offered_discounts(basket)
 
     assert discounts.count() == 0
 
-    # set the product discount to auto-apply, we should just see that now
+    # make the product discount automatic, we should just see that now
     plain_attached_product_discount.automatic = True
     plain_attached_product_discount.save()
 
-    discounts = get_auto_apply_discounts_for_basket(basket.id)
+    discounts = _offered_discounts(basket)
 
     assert discounts.count() == 1
     assert plain_discount.id not in discounts.all().values_list("id", flat=True)
@@ -2314,7 +2466,7 @@ def test_get_auto_apply_discounts(user):  # noqa: PLR0915
     UserDiscount.objects.create(discount=plain_attached_user_discount, user=user)
     plain_attached_user_discount.save()
 
-    discounts = get_auto_apply_discounts_for_basket(basket.id)
+    discounts = _offered_discounts(basket)
 
     assert discounts.count() == 2
     assert plain_discount.id not in discounts.all().values_list("id", flat=True)
@@ -2326,7 +2478,7 @@ def test_get_auto_apply_discounts(user):  # noqa: PLR0915
     plain_discount.automatic = True
     plain_discount.save()
 
-    discounts = get_auto_apply_discounts_for_basket(basket.id)
+    discounts = _offered_discounts(basket)
 
     assert discounts.count() == 3
     assert plain_discount.id in discounts.all().values_list("id", flat=True)
@@ -2340,29 +2492,25 @@ def test_get_auto_apply_discounts(user):  # noqa: PLR0915
         status=FlexiblePriceStatus.APPROVED,
     )
 
-    discounts = get_auto_apply_discounts_for_basket(basket.id)
+    discounts = _offered_discounts(basket)
 
     assert discounts.count() == 4
     assert finaid_tier.discount.id in discounts.all().values_list("id", flat=True)
 
     # test with a new basket and a new product, but for the same user
-    # we should get the plain discount and the user discount. we should _also_
-    # get the product discount, because the discount itself is automatic (but
-    # it won't apply, because it won't be valid)
+    # we should get the plain discount and the user discount, but not the
+    # product discount: it's automatic, but it's for another product
 
     new_product = ProductFactory.create()
     basket.delete()
     basket = Basket.objects.create(user=user)
     BasketItem.objects.create(basket=basket, product=new_product)
 
-    discounts = get_auto_apply_discounts_for_basket(basket.id)
+    discounts = _offered_discounts(basket)
 
-    assert discounts.count() == 3
+    assert discounts.count() == 2
     assert plain_discount.id in discounts.all().values_list("id", flat=True)
     assert plain_attached_user_discount.id in discounts.all().values_list(
-        "id", flat=True
-    )
-    assert plain_attached_product_discount.id in discounts.all().values_list(
         "id", flat=True
     )
 
@@ -2377,50 +2525,10 @@ def test_get_auto_apply_discounts(user):  # noqa: PLR0915
     new_basket = Basket.objects.create(user=new_user)
     BasketItem.objects.create(basket=new_basket, product=new_product)
 
-    discounts = get_auto_apply_discounts_for_basket(new_basket.id)
+    discounts = _offered_discounts(new_basket)
 
     assert discounts.count() == 1
     assert plain_discount.id in discounts.all().values_list("id", flat=True)
-
-
-def test_get_auto_apply_discounts_respects_dates(user):
-    """Test that the auto-apply discount function respects dates set on the Discount."""
-
-    run = CourseRunFactory.create()
-    product = ProductFactory.create(purchasable_object=run)
-    basket, _ = Basket.objects.get_or_create(user=user)
-
-    BasketItem.objects.create(basket=basket, product=product, quantity=1)
-
-    # no dates
-    plain_discount_1 = UnlimitedUseDiscountFactory.create(automatic=True)
-    plain_discount_2 = UnlimitedUseDiscountFactory.create(automatic=True)
-
-    discounts = get_auto_apply_discounts_for_basket(basket.id)
-    assert discounts.count() == 2
-    assert plain_discount_1.id in discounts.all().values_list("id", flat=True)
-    assert plain_discount_2.id in discounts.all().values_list("id", flat=True)
-
-    # expiration only
-    plain_discount_1.expiration_date = now_in_utc() + timedelta(days=30)
-    plain_discount_1.save()
-
-    past_expiry = now_in_utc() - timedelta(days=30)
-    with freezegun.freeze_time(past_expiry):
-        plain_discount_2.expiration_date = past_expiry + timedelta(days=1)
-        plain_discount_2.save()
-
-    discounts = get_auto_apply_discounts_for_basket(basket.id)
-    assert discounts.count() == 1
-    assert plain_discount_1.id in discounts.all().values_list("id", flat=True)
-    assert plain_discount_2.id not in discounts.all().values_list("id", flat=True)
-
-    # activation - since discount 2 expires in the past, we shouldn't get any back now
-    plain_discount_1.activation_date = now_in_utc() + timedelta(days=1)
-    plain_discount_1.save()
-
-    discounts = get_auto_apply_discounts_for_basket(basket.id)
-    assert discounts.count() == 0
 
 
 def test_quote_user_price_picks_the_cheapest_across_discount_classes(user):
@@ -2446,9 +2554,10 @@ def test_quote_user_price_picks_the_cheapest_across_discount_classes(user):
 
     basket = Basket.objects.create(user=user)
     BasketItem.objects.create(basket=basket, product=product, quantity=1)
-    for discount in (finaid, user_tied, automatic):
-        apply_discount_to_basket(basket, discount, allow_finaid=True)
+    repricing = reprice_basket(basket)
 
+    assert {finaid, user_tied, automatic} == set(repricing.prices)
+    assert basket.discounts.get().redeemed_discount == automatic
     assert basket.basket_items.first().discounted_price == quote.price
 
 
@@ -2507,8 +2616,8 @@ def test_quote_user_price_breaks_a_price_tie_on_the_lowest_discount_id(user):
 
 def test_quote_user_price_considers_every_user_tied_discount(user):
     """
-    Checkout's auto-apply queryset offers every user-tied discount the learner
-    holds, so a second, cheaper UserDiscount row beats the first.
+    Every user-tied discount the learner holds is on offer, so a second,
+    cheaper UserDiscount row beats the first.
     """
     product = ProductFactory.create(price=Decimal("100.00"))
     dearer = UnlimitedUseDiscountFactory.create(
@@ -3483,49 +3592,6 @@ def test_retrieve_pending_cs_orders(mocker, test_type):
         mocked_cs_gateway.assert_called()
         assert len(completed.keys()) == (0 if test_type == "cancelled" else 1)
         assert len(cancelled.keys()) == (0 if test_type == "completed" else 1)
-
-
-def test_apply_user_discounts_validates_against_the_whole_basket(
-    paid_amount_off_source,
-):
-    """A user discount linked to the second basket item is applied, not refused against the first."""
-    basket = Basket.objects.create(user=paid_amount_off_source.user)
-    BasketItem.objects.create(
-        basket=basket, product=ProductFactory.create(), quantity=1
-    )
-    BasketItem.objects.create(
-        basket=basket, product=paid_amount_off_source.program_product, quantity=1
-    )
-    UserDiscount.objects.create(
-        user=paid_amount_off_source.user, discount=paid_amount_off_source.discount
-    )
-
-    apply_user_discounts(basket)
-
-    assert basket.discounts.get().redeemed_discount == paid_amount_off_source.discount
-
-
-def test_revalidation_passes_a_resolvable_program_child_purchase_discount(
-    paid_amount_off_source,
-):
-    """
-    Both revalidation call sites hand the basket's products to is_redeemable_by.
-    Without them a program-child-purchase discount fails closed, and a False from
-    check_basket_discounts_for_validity wipes every basket discount and blocks
-    checkout.
-    """
-    basket = Basket.objects.create(user=paid_amount_off_source.user)
-    BasketItem.objects.create(
-        basket=basket, product=paid_amount_off_source.program_product, quantity=1
-    )
-    UserDiscount.objects.create(
-        user=paid_amount_off_source.user, discount=paid_amount_off_source.discount
-    )
-
-    apply_user_discounts(basket)
-
-    assert basket.discounts.get().redeemed_discount == paid_amount_off_source.discount
-    assert check_basket_discounts_for_validity(basket) is True
 
 
 STRIPE_TEST_PAYMENT_INTENT_ID = "pi_1GszsK2eZvKYlo2CfhZyoZLp"
