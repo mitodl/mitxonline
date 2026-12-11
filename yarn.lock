@@ -13097,7 +13097,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"lodash@npm:4.18.1, lodash@npm:^4.17.15, lodash@npm:^4.17.20, lodash@npm:^4.17.21, lodash@npm:^4.7.0":
+"lodash@npm:4.18.1, lodash@npm:^4.17.15, lodash@npm:^4.17.20, lodash@npm:^4.17.21, lodash@npm:^4.18.1, lodash@npm:^4.7.0":
   version: 4.18.1
   resolution: "lodash@npm:4.18.1"
   checksum: 10/306fea53dfd39dad1f03d45ba654a2405aebd35797b673077f401edb7df2543623dc44b9effbb98f69b32152295fff725a4cec99c684098947430600c6af0c3f
@@ -13982,7 +13982,7 @@ __metadata:
     craco-less: "npm:2.0.0"
     dayjs: "npm:^1.11.7"
     js-file-download: "npm:^0.4.12"
-    lodash: "npm:^4.17.21"
+    lodash: "npm:^4.18.1"
     oidc-client-ts: "npm:2.4.1"
     papaparse: "npm:^5.4.1"
     query-string: "npm:^7.1.1"
