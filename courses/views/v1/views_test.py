@@ -1420,6 +1420,79 @@ def test_get_learner_record(user_drf_client, user):
     ]
 
 
+def test_list_learner_records(user_drf_client, user):
+    """The v1 list endpoint should return a record per enrolled program only."""
+    enrollment = ProgramEnrollmentFactory.create(user=user)
+    ProgramEnrollmentFactory.create()  # another user's enrollment
+
+    resp = user_drf_client.get(reverse("v1:learner-records"))
+
+    assert resp.status_code == status.HTTP_200_OK
+    assert [record["program"]["title"] for record in resp.json()] == [
+        enrollment.program.title
+    ]
+
+
+def test_list_learner_records_requires_login(client):
+    """The v1 list endpoint should reject anonymous users."""
+    resp = client.get(reverse("v1:learner-records"))
+
+    assert resp.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN)
+
+
+def test_v1_learner_record_share_revoke_and_shared(user_drf_client, user, mocker):
+    """The v1 get, share, revoke and shared-by-UUID routes should chain together."""
+    mocker.patch("courses.views.v1.send_partner_school_email.delay")
+    enrollment = ProgramEnrollmentFactory.create(user=user)
+    kwargs = {"pk": enrollment.program.id}
+
+    resp = user_drf_client.get(reverse("v1:learner-record", kwargs=kwargs))
+    assert resp.status_code == status.HTTP_200_OK
+    assert resp.json()["sharing"] == []
+
+    resp = user_drf_client.post(
+        reverse("v1:learner-record-share", kwargs=kwargs), data={"partnerSchool": None}
+    )
+    assert resp.status_code == status.HTTP_200_OK
+    share_uuid = resp.json()["sharing"][0]["share_uuid"]
+
+    resp = user_drf_client.get(
+        reverse("v1:learner-record-shared", kwargs={"uuid": share_uuid})
+    )
+    assert resp.status_code == status.HTTP_200_OK
+    assert resp.json()["program"]["title"] == enrollment.program.title
+
+    resp = user_drf_client.post(reverse("v1:learner-record-revoke", kwargs=kwargs))
+    assert resp.status_code == status.HTTP_200_OK
+    assert resp.json()["sharing"] == []
+
+    resp = user_drf_client.get(
+        reverse("v1:learner-record-shared", kwargs={"uuid": share_uuid})
+    )
+    assert resp.status_code == status.HTTP_404_NOT_FOUND
+    assert resp.json() == {"detail": "Not found."}
+
+
+def test_v1_learner_record_share_partner_school(user_drf_client, user, mocker):
+    """The v1 share route should email the partner school named by its ID."""
+    patched_send_email = mocker.patch(
+        "courses.views.v1.send_partner_school_email.delay"
+    )
+    enrollment = ProgramEnrollmentFactory.create(user=user)
+    partner_school = PartnerSchoolFactory.create()
+
+    resp = user_drf_client.post(
+        reverse("v1:learner-record-share", kwargs={"pk": enrollment.program.id}),
+        data={"partnerSchool": partner_school.id},
+    )
+
+    assert resp.status_code == status.HTTP_200_OK
+    share = LearnerProgramRecordShare.objects.get(
+        user=user, program=enrollment.program, partner_school=partner_school
+    )
+    patched_send_email.assert_called_once_with(share.share_uuid)
+
+
 def test_share_learner_record_requires_program_enrollment(user_drf_client):
     """The learner record share endpoint should return 404 without a program enrollment."""
     program = ProgramFactory.create()
@@ -1559,7 +1632,7 @@ def test_get_shared_learner_record_inactive_share_returns_404(user):
     )
 
     assert resp.status_code == status.HTTP_404_NOT_FOUND
-    assert resp.json() == []
+    assert resp.json() == {"detail": "Not found."}
 
 
 def test_share_learner_record_rejects_school_from_another_program(

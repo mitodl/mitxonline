@@ -63,6 +63,12 @@ open_spectacular_settings = {
         "ProgramPurchasableObjectTypeEnum": (
             "ecommerce.constants.PROGRAM_PURCHASABLE_OBJECT_TYPES"
         ),
+        # `node_type` on program requirements. NodeTypeEnum is pinned to the
+        # published program API; the learner record also returns program_root.
+        "NodeTypeEnum": "courses.constants.PROGRAM_REQUIREMENT_NODE_TYPES",
+        "LearnerRecordNodeTypeEnum": (
+            "courses.constants.LEARNER_RECORD_REQUIREMENT_NODE_TYPES"
+        ),
     },
     "POSTPROCESSING_HOOKS": [
         "drf_spectacular.hooks.postprocess_schema_enums",
