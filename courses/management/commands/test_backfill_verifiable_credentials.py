@@ -321,19 +321,6 @@ def test_program_ids_dry_run_lists_but_does_not_change_certificates(
     assert "Backfilled" not in output
 
 
-def test_program_ids_with_no_matching_program_processes_nothing(
-    signer, program_selection
-):
-    """An unknown program readable id selects no certificates"""
-    output = _run_by_ids("program", "program-v1:does+not+exist", execute=True)
-
-    signer.assert_not_called()
-    assert output == ""
-    for certificate in program_selection["targets"] + program_selection["others"]:
-        certificate.refresh_from_db()
-        assert certificate.verifiable_credential is None
-
-
 @pytest.fixture
 def course_selection():
     """Certificates for the course run being backfilled, plus ones that must be left alone"""
@@ -407,17 +394,84 @@ def test_course_ids_dry_run_lists_but_does_not_change_certificates(
     assert "Backfilled" not in output
 
 
-def test_course_ids_with_no_matching_course_run_processes_nothing(
-    signer, course_selection
-):
-    """An unknown courseware id selects no certificates"""
-    output = _run_by_ids("course", "course-v1:does+not+exist", execute=True)
+def _known_id(courseware_type, selection):
+    if courseware_type == "program":
+        return selection["program"].readable_id
+    return selection["course_run"].courseware_id
 
+
+def _call_split(*args):
+    """Run the command and return (stdout, stderr)"""
+    out, err = StringIO(), StringIO()
+    call_command("backfill_verifiable_credentials", *args, stdout=out, stderr=err)
+    return out.getvalue(), err.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("courseware_type", "selection_fixture"),
+    [("program", "program_selection"), ("course", "course_selection")],
+)
+def test_ids_all_unknown_fails_and_names_the_ids(
+    request, signer, courseware_type, selection_fixture
+):
+    """If no id matches, the command fails and lists every unknown id on stderr"""
+    selection = request.getfixturevalue(selection_fixture)
+    err = StringIO()
+
+    with pytest.raises(CommandError, match=f"matched a {courseware_type}"):
+        call_command(
+            "backfill_verifiable_credentials",
+            "--type",
+            courseware_type,
+            "--ids",
+            "nope+1,nope+2",
+            "--execute",
+            stderr=err,
+        )
+
+    assert "nope+1, nope+2" in err.getvalue()
     signer.assert_not_called()
-    assert output == ""
-    for certificate in course_selection["targets"] + course_selection["others"]:
+    for certificate in selection["targets"] + selection["others"]:
         certificate.refresh_from_db()
         assert certificate.verifiable_credential is None
+
+
+@pytest.mark.parametrize(
+    ("courseware_type", "selection_fixture"),
+    [("program", "program_selection"), ("course", "course_selection")],
+)
+def test_ids_some_unknown_are_reported_and_the_rest_processed(
+    request, signer, courseware_type, selection_fixture
+):
+    """Unknown ids are listed once on stderr; the known id's certificates are still processed"""
+    selection = request.getfixturevalue(selection_fixture)
+    known = _known_id(courseware_type, selection)
+
+    out, err = _call_split("--type", courseware_type, "--ids", f"{known},typo,typo")
+
+    assert err.count("typo") == 1
+    assert known not in err
+    for certificate in selection["targets"]:
+        assert f"DRY RUN -- Would backfill certificate {certificate}" in out
+    for certificate in selection["others"]:
+        assert str(certificate) not in out
+
+
+@pytest.mark.parametrize("courseware_type", ["program", "course"])
+def test_ids_matching_a_record_without_certificates_is_not_an_error(
+    signer, courseware_type
+):
+    """An existing program or course run with no certificates is matched: no warning, nothing processed, exit 0"""
+    record = (
+        ProgramFactory.create().readable_id
+        if courseware_type == "program"
+        else CourseRunFactory.create().courseware_id
+    )
+
+    out, err = _call_split("--type", courseware_type, "--ids", record, "--execute")
+
+    assert (out, err) == ("", "")
+    signer.assert_not_called()
 
 
 def test_program_ids_ignore_spaces_around_ids(signer, program_selection):
