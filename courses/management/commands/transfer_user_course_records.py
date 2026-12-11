@@ -7,6 +7,7 @@ from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.models import (
     CourseRunCertificate,
     CourseRunEnrollment,
@@ -28,6 +29,14 @@ User = get_user_model()
 # Course runs whose courseware_id contains this get an edX enrollment created
 # for the destination user after their enrollment is transferred.
 EDX_SYNC_COURSEWARE_ID_MARKER = "MITxT"
+
+# Enrollment modes a merge treats as paid, by record type: the paid edX modes
+# for course run enrollments, and only "upgrade" for program enrollments (a
+# legacy "verified" program enrollment is not treated as upgraded).
+PAID_ENROLLMENT_MODES = {
+    "course_run_enrollments": tuple(EDX_ENROLLMENTS_PAID_MODES),
+    "program_enrollments": (PROGRAM_ENROLLMENT_UPGRADE_MODE,),
+}
 
 APPROVED_FLEXIBLE_PRICE_STATUSES = (
     FlexiblePriceStatus.APPROVED,
@@ -205,7 +214,7 @@ class Command(BaseCommand):
         destination user's record changed.
         """
         if label in ("course_run_enrollments", "program_enrollments"):
-            return self._merge_enrollment(source_record, destination_record)
+            return self._merge_enrollment(label, source_record, destination_record)
         if label == "course_run_grades":
             return self._merge_grade(source_record, destination_record)
         if label in ("course_run_certificates", "program_certificates"):
@@ -224,15 +233,16 @@ class Command(BaseCommand):
             source_record.delete()
         return source_is_better
 
-    def _merge_enrollment(self, source_enrollment, destination_enrollment):
+    def _merge_enrollment(self, label, source_enrollment, destination_enrollment):
         """
         Upgrade the destination's enrollment to the source's paid mode and
         reactivate it if the source's is active, then delete the source's.
         """
         changed = False
+        paid_modes = PAID_ENROLLMENT_MODES[label]
         if (
-            source_enrollment.enrollment_mode in EDX_ENROLLMENTS_PAID_MODES
-            and destination_enrollment.enrollment_mode not in EDX_ENROLLMENTS_PAID_MODES
+            source_enrollment.enrollment_mode in paid_modes
+            and destination_enrollment.enrollment_mode not in paid_modes
         ):
             destination_enrollment.enrollment_mode = source_enrollment.enrollment_mode
             changed = True

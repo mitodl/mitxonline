@@ -10,7 +10,7 @@ from django.contrib.contenttypes.admin import GenericTabularInline
 from django.core.exceptions import PermissionDenied
 from django.db import models
 from django.db.models import Prefetch
-from django.forms import TextInput
+from django.forms import ChoiceField, ModelForm, Select, TextInput
 from django.shortcuts import redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
@@ -28,6 +28,7 @@ from courses.api import (
     summarize_verifiable_credential_certificate_statuses,
     undo_program_course_run_verification,
 )
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.forms import (
     ADMIN_ENROLL_RUN_SUFFIX,
     AdminEnrollUserInRunsForm,
@@ -686,11 +687,37 @@ class ProgramEnrollmentAuditInline(admin.TabularInline):
         return False
 
 
+class ProgramEnrollmentAdminForm(ModelForm):
+    """Restrict the program enrollment mode to the modes that are in use"""
+
+    enrollment_mode = ChoiceField(
+        choices=(
+            (EDX_ENROLLMENT_AUDIT_MODE, "Audit"),
+            (PROGRAM_ENROLLMENT_UPGRADE_MODE, "Upgrade (purchased)"),
+        ),
+        widget=Select,
+    )
+
+    class Meta:
+        model = ProgramEnrollment
+        fields = "__all__"  # noqa: DJ007
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Rows written by older code may still hold another value (e.g.
+        # "verified"); keep it selectable so the row can still be edited.
+        current = self.instance.enrollment_mode if self.instance.pk else None
+        field = self.fields["enrollment_mode"]
+        if current and current not in dict(field.choices):
+            field.choices = [*field.choices, (current, f"{current} (legacy)")]
+
+
 @admin.register(ProgramEnrollment)
 class ProgramEnrollmentAdmin(AuditableModelAdmin):
     """Admin for ProgramEnrollment"""
 
     model = ProgramEnrollment
+    form = ProgramEnrollmentAdminForm
     search_fields = [
         "user__email",
         "user__username",
