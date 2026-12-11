@@ -644,12 +644,22 @@ def test_create_program_enrollments_writes_audit_on_creation(user):
         assert audit_row.data_after["active"] is True
 
 
-def test_reconcile_leaves_legacy_verified_program_enrollment_alone(mocker, user):
-    """With no upgraded enrollment, a legacy "verified" row is not rewritten to audit."""
+@pytest.mark.parametrize("active", [True, False])
+def test_reconcile_leaves_legacy_verified_program_enrollment_alone(
+    mocker, user, active
+):
+    """
+    With no upgraded enrollment, a legacy "verified" row keeps its mode rather
+    than being rewritten to audit, but is still reactivated if inactive.
+    """
     mocker.patch("courses.api._verify_exports_compliance_for_enrollment")
     legacy_program, other_program = ProgramFactory.create_batch(2)
     legacy = ProgramEnrollmentFactory.create(
-        user=user, program=legacy_program, enrollment_mode="verified"
+        user=user,
+        program=legacy_program,
+        enrollment_mode="verified",
+        active=active,
+        change_status=None if active else ENROLL_CHANGE_STATUS_UNENROLLED,
     )
 
     reconcile_verified_program_enrollments(
@@ -658,6 +668,7 @@ def test_reconcile_leaves_legacy_verified_program_enrollment_alone(mocker, user)
 
     legacy.refresh_from_db()
     assert legacy.enrollment_mode == "verified"
+    assert legacy.active
     assert (
         ProgramEnrollment.objects.get(user=user, program=other_program).enrollment_mode
         == EDX_ENROLLMENT_AUDIT_MODE
