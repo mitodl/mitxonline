@@ -122,7 +122,7 @@ class Command(BaseCommand):
         found = dict(
             model.objects.filter(**{f"{id_field}__in": ids}).values_list(id_field, "id")
         )
-        unmatched = [i for i in ids if i not in found]
+        unmatched = list(dict.fromkeys(i for i in ids if i not in found))
         if unmatched:
             self.stderr.write(
                 self.style.WARNING(
@@ -144,7 +144,6 @@ class Command(BaseCommand):
         courseware_type = options["type"]
         self.validate_options(ids, certificate_uuid, courseware_type, sleep)
 
-        certificates = []
         if certificate_uuid:
             certificate = ProgramCertificate.objects.filter(
                 uuid=certificate_uuid
