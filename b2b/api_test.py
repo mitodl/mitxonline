@@ -30,7 +30,6 @@ from b2b.api import (
     _handle_extra_enrollment_codes,
     _validate_b2b_enrollment_prerequisites,
     add_user_org_membership,
-    apply_contract_discounts_to_basket,
     create_b2b_enrollment,
     create_contract_run,
     create_contract_run_key,
@@ -85,7 +84,7 @@ from courses.factories import (
     ProgramFactory,
 )
 from courses.models import CourseRunEnrollment, ProgramEnrollment
-from ecommerce.api import apply_discount_to_basket
+from ecommerce.api import reprice_basket
 from ecommerce.api_test import create_basket
 from ecommerce.constants import (
     DISCOUNT_TYPE_FIXED_PRICE,
@@ -3843,7 +3842,7 @@ def _basket_with(user, product, contract=None):
 
 
 @pytest.mark.parametrize("code_exists", [True, False])
-def test_apply_contract_discounts_to_basket(public_contract_run, code_exists):
+def test_reprice_basket_contract_code(public_contract_run, code_exists):
     """
     A contract member with a contract's run in the basket should get the
     contract's code, creating one if there isn't one, and the item should be
@@ -3860,10 +3859,9 @@ def test_apply_contract_discounts_to_basket(public_contract_run, code_exists):
     user = _make_contract_user({"c": contract}, ["c"])
     basket = _basket_with(user, product)
 
-    updated = apply_contract_discounts_to_basket(basket)
+    reprice_basket(basket)
 
     item = basket.basket_items.get()
-    assert updated == [item]
     assert item.b2b_contract == contract
     discount = basket.discounts.get().redeemed_discount
     if code_exists:
@@ -3873,23 +3871,23 @@ def test_apply_contract_discounts_to_basket(public_contract_run, code_exists):
     assert item.discounted_price == Decimal(10)
 
     # Running it again shouldn't change anything.
-    assert apply_contract_discounts_to_basket(basket) == []
+    reprice_basket(basket)
     assert basket.discounts.get().redeemed_discount == discount
     assert Discount.objects.filter(products__product=product).count() == 1
 
 
-def test_apply_contract_discounts_to_basket_not_member(public_contract_run):
+def test_reprice_basket_contract_code_not_member(public_contract_run):
     """A learner who isn't in the contract pays the regular price."""
 
     basket = _basket_with(UserFactory.create(), public_contract_run["product"])
 
-    assert apply_contract_discounts_to_basket(basket) == []
+    reprice_basket(basket)
     assert basket.basket_items.get().b2b_contract is None
     assert not basket.discounts.exists()
     assert not Discount.objects.exists()
 
 
-def test_apply_contract_discounts_to_basket_anonymous(public_contract_run):
+def test_reprice_basket_contract_code_anonymous(public_contract_run):
     """Anonymous baskets get nothing."""
 
     basket = BasketFactory.create(user=None, anonymous_id=uuid4())
@@ -3897,11 +3895,11 @@ def test_apply_contract_discounts_to_basket_anonymous(public_contract_run):
         basket=basket, product=public_contract_run["product"], quantity=1
     )
 
-    assert apply_contract_discounts_to_basket(basket) == []
+    reprice_basket(basket)
     assert not basket.discounts.exists()
 
 
-def test_apply_contract_discounts_to_basket_better_discount(public_contract_run):
+def test_reprice_basket_contract_code_better_discount(public_contract_run):
     """If the basket already has a better deal, it's kept."""
 
     contract = public_contract_run["contract"]
@@ -3918,12 +3916,12 @@ def test_apply_contract_discounts_to_basket_better_discount(public_contract_run)
         redeemed_basket=basket,
     )
 
-    assert apply_contract_discounts_to_basket(basket) == []
+    reprice_basket(basket)
     assert basket.basket_items.get().b2b_contract is None
     assert basket.discounts.get().redeemed_discount == better
 
 
-def test_apply_contract_discounts_to_basket_cheapest_contract(public_contract_run):
+def test_reprice_basket_contract_code_cheapest_contract(public_contract_run):
     """A learner in several contracts with the run gets the cheapest one."""
 
     contract = public_contract_run["contract"]
@@ -3938,7 +3936,7 @@ def test_apply_contract_discounts_to_basket_cheapest_contract(public_contract_ru
     user = _make_contract_user({"c": contract, "d": cheaper}, ["c", "d"])
     basket = _basket_with(user, product)
 
-    apply_contract_discounts_to_basket(basket)
+    reprice_basket(basket)
 
     item = basket.basket_items.get()
     assert item.b2b_contract == cheaper
@@ -3947,12 +3945,10 @@ def test_apply_contract_discounts_to_basket_cheapest_contract(public_contract_ru
 
 
 @pytest.mark.parametrize("user_in_contract", [True, False])
-def test_apply_contract_discounts_to_basket_tied_item(
-    public_contract_run, user_in_contract
-):
+def test_reprice_basket_contract_code_tied_item(public_contract_run, user_in_contract):
     """
     An item already tied to a contract only gets that contract's code, and only
-    if the learner is in it.
+    if the learner is in it. Any other code is refused either way.
     """
 
     contract = public_contract_run["contract"]
@@ -3961,16 +3957,47 @@ def test_apply_contract_discounts_to_basket_tied_item(
     if user_in_contract:
         user.b2b_contracts.add(contract)
     basket = _basket_with(user, product, contract)
+    other_code = UnlimitedUseDiscountFactory.create()
 
-    assert apply_contract_discounts_to_basket(basket) == []
+    repricing = reprice_basket(basket, code=other_code)
+
+    assert repricing.result_for(other_code) == DiscountApplication.CONTRACT_CODE_KEPT
     assert basket.basket_items.get().b2b_contract == contract
     assert basket.discounts.exists() is user_in_contract
 
 
 @pytest.mark.parametrize("same_contract", [True, False])
-def test_apply_discount_to_basket_keeps_contract_code(
-    public_contract_run, same_contract
-):
+def test_reprice_basket_contract_code_wins_a_tie(public_contract_run, same_contract):
+    """
+    At the same price, a code of the learner's contract beats a submitted code
+    that isn't one, so the purchase is recorded against the contract. A
+    submitted code of that contract is the one the basket takes.
+    """
+
+    contract = public_contract_run["contract"]
+    product = public_contract_run["product"]
+    user = _make_contract_user({"c": contract}, ["c"])
+    basket = _basket_with(user, product)
+    _attach_bulk_discount(contract, product, amount=Decimal(10))
+    submitted = (
+        _attach_bulk_discount(contract, product, amount=Decimal(10))
+        if same_contract
+        else UnlimitedUseDiscountFactory.create(
+            discount_type=DISCOUNT_TYPE_FIXED_PRICE, amount=Decimal(10)
+        )
+    )
+
+    result = reprice_basket(basket, code=submitted).result_for(submitted)
+
+    assert result == (
+        DiscountApplication.APPLIED if same_contract else DiscountApplication.NOT_BETTER
+    )
+    assert basket.basket_items.get().b2b_contract == contract
+    assert (basket.discounts.get().redeemed_discount == submitted) is same_contract
+
+
+@pytest.mark.parametrize("same_contract", [True, False])
+def test_reprice_basket_keeps_contract_code(public_contract_run, same_contract):
     """
     A cheaper code replaces the code of a contract an item is tied to only if
     it's for the same contract, so the basket stays valid for checkout.
@@ -3984,7 +4011,7 @@ def test_apply_discount_to_basket_keeps_contract_code(
     product = public_contract_run["product"]
     user = _make_contract_user({"c": contract}, ["c"])
     basket = _basket_with(user, product)
-    apply_contract_discounts_to_basket(basket)
+    reprice_basket(basket)
     contract_code = basket.discounts.get().redeemed_discount
     cheaper = (
         _attach_bulk_discount(contract, product, amount=Decimal(5))
@@ -3994,7 +4021,7 @@ def test_apply_discount_to_basket_keeps_contract_code(
         )
     )
 
-    result = apply_discount_to_basket(basket, cheaper)
+    result = reprice_basket(basket, code=cheaper).result_for(cheaper)
 
     assert result == (
         DiscountApplication.APPLIED
@@ -4007,23 +4034,6 @@ def test_apply_discount_to_basket_keeps_contract_code(
     assert validate_basket_for_b2b_purchase(
         basket, get_active_contracts_from_basket_items(basket)
     )
-
-
-def test_apply_user_discounts_applies_contract_code(public_contract_run):
-    """The cart page's discount step should pick up contract pricing."""
-
-    from ecommerce.api import apply_user_discounts  # noqa: PLC0415
-
-    contract = public_contract_run["contract"]
-    product = public_contract_run["product"]
-    user = _make_contract_user({"c": contract}, ["c"])
-    basket = _basket_with(user, product)
-
-    apply_user_discounts(basket)
-
-    item = basket.basket_items.get()
-    assert item.b2b_contract == contract
-    assert item.discounted_price == Decimal(10)
 
 
 def test_checkout_swaps_in_unused_contract_code(public_contract_run):

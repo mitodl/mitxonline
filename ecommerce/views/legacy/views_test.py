@@ -368,6 +368,25 @@ def test_redeem_discount_refuses_a_program_child_purchase_code(
     assert basket.discounts.get().redeemed_discount == standing_discount
 
 
+def test_redeem_discount_for_an_item_tied_to_a_contract_the_learner_left(
+    user, user_drf_client, products, discounts
+):
+    """
+    An item tied to a contract takes only that contract's codes, so a learner
+    who isn't in the contract gets no discount, and the code isn't found.
+    """
+    basket = create_basket(user, products)
+    basket.basket_items.update(b2b_contract=ContractPageFactory.create())
+
+    resp = user_drf_client.post(
+        reverse("checkout_api-redeem_discount"),
+        {"discount": discounts[0].discount_code},
+    )
+
+    assert resp.status_code == 404
+    assert not basket.discounts.exists()
+
+
 @pytest.mark.parametrize("try_product_discount", [True, False])
 def test_redeem_product_discount(
     user, user_drf_client, products, discounts, try_product_discount

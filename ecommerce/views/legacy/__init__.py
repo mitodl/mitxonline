@@ -57,8 +57,7 @@ from courses.models import (
 )
 from courses.utils import is_uai_course_run, is_uai_program, is_xpro_course_run
 from ecommerce import api
-from ecommerce.constants import PAYMENT_TYPE_FINANCIAL_ASSISTANCE
-from ecommerce.discounts import DiscountType
+from ecommerce.constants import DiscountApplication
 from ecommerce.exceptions import (
     VerifiedProgramCourseNotInProgramError,
     VerifiedProgramInvalidBasketError,
@@ -95,7 +94,6 @@ from ecommerce.serializers import (
 )
 from ecommerce.tasks import expire_cancelled_stripe_checkout
 from ecommerce.views.utils import AttachDiscountProductMixin
-from flexiblepricing.api import determine_courseware_flexible_price_discount
 from flexiblepricing.models import FlexiblePriceTier
 from flexiblepricing.serializers import FlexiblePriceTierSerializer
 from hubspot_sync.task_helpers import sync_hubspot_cart_add
@@ -586,10 +584,9 @@ class CheckoutApiViewSet(ViewSet):
         they'll be converted to attach to the resulting Order (as Baskets are
         ephemeral).
 
-        Discount application is subject to these rules:
-        - The discount can't be flagged for use with flexible pricing.
-        - If the discount is tied to a product, the product must already be in
-          the basket.
+        The basket takes the cheapest discount the learner can redeem for its
+        item, the submitted one included (see ecommerce.api.reprice_basket), so
+        the code in the response may not be the one submitted.
 
         POST Args:
             - discount (str): Discount Code to apply
@@ -604,53 +601,25 @@ class CheckoutApiViewSet(ViewSet):
         except ObjectDoesNotExist:
             return Response("No basket", status=status.HTTP_406_NOT_ACCEPTABLE)
 
-        try:
-            discount = Discount.objects.exclude(
-                payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE
-            ).get(discount_code=request.data["discount"].strip())
-
-            if not api.check_discount_for_products(discount, basket):
-                raise ObjectDoesNotExist()  # noqa: RSE102, TRY301
-
-            if not discount.is_redeemable_by(request.user):
-                log.error(
-                    f"Discount code {request.data['discount']} has already been redeemed"  # noqa: G004
-                )
-                raise ObjectDoesNotExist()  # noqa: RSE102, TRY301
-        except ObjectDoesNotExist:
+        discount = Discount.objects.filter(
+            discount_code=request.data["discount"].strip()
+        ).first()
+        repricing = api.reprice_basket(basket, code=discount) if discount else None
+        if (
+            repricing is None
+            or repricing.result_for(discount) == DiscountApplication.NOT_VALID
+            # An item tied to a contract the learner has left takes no discount.
+            or repricing.discount is None
+        ):
             return Response(
                 f"Discount '{request.data['discount']}' not found.",
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # If you try to redeem a second code, clear out the discounts that
-        # have been redeemed.
-        BasketDiscount.objects.filter(redeemed_basket=basket).delete()
-
-        product = BasketItem.objects.get(basket=basket).product
-        flexible_price_discount = determine_courseware_flexible_price_discount(
-            product, request.user
-        )
-        if flexible_price_discount:
-            flexible_price = DiscountType.get_discounted_price(
-                [flexible_price_discount], product
-            )
-            discounted_price = DiscountType.get_discounted_price([discount], product)
-            if flexible_price < discounted_price:
-                discount = flexible_price_discount
-
-        basket_discount = BasketDiscount(
-            redemption_date=now_in_utc(),
-            redeemed_by=request.user,
-            redeemed_discount=discount,
-            redeemed_basket=basket,
-        )
-        basket_discount.save()
-
         return Response(
             {
                 "message": "Discount applied",
-                "code": basket_discount.redeemed_discount.discount_code,
+                "code": repricing.discount.discount_code,
             }
         )
 
@@ -774,7 +743,7 @@ class CheckoutApiViewSet(ViewSet):
             )
 
         if request.user.is_authenticated:
-            api.apply_user_discounts(basket)
+            api.reprice_basket(basket)
 
         return Response(BasketWithProductSerializer(basket).data)
 

@@ -1,5 +1,7 @@
 """Tests for the checkout pre-flight hookimpls."""
 
+from datetime import timedelta
+
 import pluggy
 import pytest
 from django.test import RequestFactory
@@ -8,6 +10,7 @@ from mitol.common.utils import now_in_utc
 from compliance.exceptions import ExportComplianceError
 from ecommerce import hookspecs
 from ecommerce.api import _run_checkout_preflight
+from ecommerce.constants import DISCOUNT_TYPE_PERCENT_OFF
 from ecommerce.factories import (
     BasketFactory,
     BasketItemFactory,
@@ -20,7 +23,7 @@ from ecommerce.hooks.checkout_preflight import (
     _check_basket_purchasable,
     hookimpl,
 )
-from ecommerce.models import BasketDiscount
+from ecommerce.models import BasketDiscount, Discount
 from main.constants import (
     USER_MSG_TYPE_BASKET_EMPTY,
     USER_MSG_TYPE_COURSE_NON_UPGRADABLE,
@@ -111,36 +114,65 @@ def test_check_basket_purchasable_compliance_declined(
         }
 
 
-@pytest.mark.parametrize("discounts_valid", [True, False])
-def test_check_basket_discounts(mocker, basket_request, discounts_valid):
-    """Invalid discounts get cleared and the user's discounts reapplied."""
+def _hold_discount(basket, **discount_kwargs):
+    """Put a 10%-off discount on the basket, as if the learner had submitted it."""
 
-    request, basket = basket_request
-    mocker.patch(
-        "ecommerce.api.check_basket_discounts_for_validity",
-        return_value=discounts_valid,
+    discount = UnlimitedUseDiscountFactory.create(
+        amount=10, discount_type=DISCOUNT_TYPE_PERCENT_OFF, **discount_kwargs
     )
-    mocked_apply = mocker.patch("ecommerce.api.apply_user_discounts")
     BasketDiscount.objects.create(
         redemption_date=now_in_utc(),
-        redeemed_by=request.user,
-        redeemed_discount=UnlimitedUseDiscountFactory.create(),
+        redeemed_by=basket.user,
+        redeemed_discount=discount,
         redeemed_basket=basket,
     )
+    return discount
 
-    result = _check_basket_discounts(request, basket)
 
-    if discounts_valid:
-        assert result is None
-        mocked_apply.assert_not_called()
-        assert basket.discounts.count() == 1
-    else:
-        assert result == {
-            "invalid_discounts": True,
-            "error": USER_MSG_TYPE_DISCOUNT_INVALID,
-        }
-        assert basket.discounts.count() == 0
-        mocked_apply.assert_called_once_with(basket)
+def test_check_basket_discounts_passes_a_redeemable_discount(basket_request):
+    """A discount the learner can still redeem stays, and checkout goes on."""
+
+    request, basket = basket_request
+    discount = _hold_discount(basket)
+
+    assert _check_basket_discounts(request, basket) is None
+    assert basket.discounts.get().redeemed_discount == discount
+
+
+def test_check_basket_discounts_stops_for_a_lost_discount(basket_request):
+    """
+    A discount the learner can no longer redeem is replaced by what they can,
+    and checkout stops so they see the new price.
+    """
+
+    request, basket = basket_request
+    lost = _hold_discount(basket)
+    # update() because Discount.save() refuses an expiration date in the past.
+    Discount.objects.filter(pk=lost.pk).update(
+        expiration_date=now_in_utc() - timedelta(days=1)
+    )
+    weaker = UnlimitedUseDiscountFactory.create(
+        automatic=True, amount=5, discount_type=DISCOUNT_TYPE_PERCENT_OFF
+    )
+
+    assert _check_basket_discounts(request, basket) == {
+        "invalid_discounts": True,
+        "error": USER_MSG_TYPE_DISCOUNT_INVALID,
+    }
+    assert basket.discounts.get().redeemed_discount == weaker
+
+
+def test_check_basket_discounts_takes_a_cheaper_discount_silently(basket_request):
+    """A cheaper discount that turned up since the basket was read is applied."""
+
+    request, basket = basket_request
+    _hold_discount(basket)
+    cheaper = UnlimitedUseDiscountFactory.create(
+        automatic=True, amount=50, discount_type=DISCOUNT_TYPE_PERCENT_OFF
+    )
+
+    assert _check_basket_discounts(request, basket) is None
+    assert basket.discounts.get().redeemed_discount == cheaper
 
 
 @pytest.mark.parametrize("b2b_error", [{}, {"invalid_discounts": True, "error": "x"}])

@@ -28,6 +28,7 @@ from mitol.payment_gateway.constants import (
 )
 
 from b2b.api import (
+    contract_code_for,
     get_active_contracts_from_basket_items,
     is_discount_supplied_for_b2b_purchase,
 )
@@ -110,7 +111,6 @@ from ecommerce.models import (
     RefundRequestStatus,
     StripeEventLog,
     Transaction,
-    UserDiscount,
 )
 from ecommerce.tasks import (
     expire_cancelled_stripe_checkout,
@@ -262,8 +262,6 @@ def _run_checkout_preflight(
     Returns:
     - dict|None: the error payload from the first check that failed, or None
     """
-    from b2b.api import apply_contract_discounts_to_basket  # noqa: PLC0415
-
     pm = get_plugin_manager()
 
     if result := pm.hook.checkout_validate_basket(
@@ -275,9 +273,6 @@ def _run_checkout_preflight(
         },
     ):
         return result
-
-    if not skip_discount_check:
-        apply_contract_discounts_to_basket(basket)
 
     if not skip_discount_check and (
         result := pm.hook.checkout_validate_discounts(request=request, basket=basket)
@@ -459,120 +454,6 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
 
     payload["order_id"] = order.id
     return payload
-
-
-def check_discount_for_products(discount, basket, products=None):
-    """
-    Checks the validity of the discount against what's in the basket.
-
-    If the discount either has no products associated with it, or the products
-    in the basket are applicable to the discount, this returns True.
-    Otherwise, returns False.
-
-    Args:
-        - basket (Basket): the current basket
-        - discount (Discount|string: the discount to apply (if a string, loads the discount code specified)
-        - products (list or None): basket.get_products(), for a caller that already has it
-    Returns:
-        boolean
-    """
-    if not isinstance(discount, Discount):
-        discount = Discount.objects.filter(discount_code=discount).first()
-
-    basket_products = basket.get_products() if products is None else products
-
-    return discount.check_validity_with_products(basket_products)
-
-
-def check_basket_discounts_for_validity(basket):
-    """
-    Checks the validity of the discounts in the basket against the user and
-    the products in the basket.
-
-    Returns:
-        boolean: True if all discounts are valid, False otherwise.
-    """
-    basket_products = basket.get_products()
-
-    for basket_discount in basket.discounts.all():
-        if not basket_discount.redeemed_discount.is_redeemable_by(
-            basket.user, basket_products
-        ) or not check_discount_for_products(
-            basket_discount.redeemed_discount, basket, basket_products
-        ):
-            return False
-
-    return True
-
-
-def apply_user_discounts(basket):
-    """
-    Applies user discounts to the basket. (If there are more than one for some
-    reason, this will just do the first one. More logic needs to be added here
-    if/when discounts apply to specific things.)
-
-    Once those are sorted out, this applies the enrollment codes for any
-    contracts the user is in that cover what's in the basket - see
-    b2b.api.apply_contract_discounts_to_basket.
-
-    Args:
-        - basket (Basket): The basket of the user the discounts belong to.
-
-    Returns:
-        None
-    """
-    from b2b.api import apply_contract_discounts_to_basket  # noqa: PLC0415
-
-    _apply_user_discounts_to_basket(basket, basket.user)
-    apply_contract_discounts_to_basket(basket)
-
-
-def _apply_user_discounts_to_basket(basket, user):
-    """Apply the user's financial assistance or user-tied discount to the basket."""
-    discount = None
-
-    BasketDiscount.objects.filter(
-        redeemed_basket=basket,
-        redeemed_discount__payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
-    ).delete()
-    if BasketDiscount.objects.filter(redeemed_basket=basket).count() > 0:
-        return
-
-    # For multiple items, check each item for flexible pricing discounts
-    basket_items = BasketItem.objects.filter(basket=basket)
-    if basket_items.count() == 0:
-        return
-
-    # Use the first item's product for flexible pricing determination
-    # This maintains backward compatibility while supporting multiple items
-    product = basket_items.first().product
-    flexible_price_discount = determine_courseware_flexible_price_discount(
-        product, user
-    )
-    if flexible_price_discount:
-        discount = flexible_price_discount
-    else:
-        user_discount = UserDiscount.objects.filter(user=user).first()
-        if user_discount:
-            discount = user_discount.discount
-
-    if discount:
-        basket_products = basket.get_products()
-        # check for product specificity in the discount
-        if not check_discount_for_products(
-            discount, basket, basket_products
-        ) or not discount.is_redeemable_by(user, basket_products):
-            return
-
-        bd = BasketDiscount(
-            redeemed_basket=basket,
-            redemption_date=now_in_utc(),
-            redeemed_by=user,
-            redeemed_discount=discount,
-        )
-        bd.save()
-
-    return
 
 
 def fulfill_completed_order(
@@ -802,7 +683,7 @@ def claim_anonymous_basket(request):
         anon_basket.save(update_fields=["user", "anonymous_id"])
 
     del request.session[ANONYMOUS_BASKET_SESSION_KEY]
-    apply_user_discounts(anon_basket)
+    reprice_basket(anon_basket)
 
     return anon_basket
 
@@ -1810,25 +1691,77 @@ def _active_discounts() -> QuerySet[Discount]:
     )
 
 
-def _discounts_offered_to(user, flexible_price_discounts) -> QuerySet[Discount]:
+def redeemable_prices(
+    product, user, *, flexible_price_discount, codes=()
+) -> dict[Discount, Decimal]:
     """
-    Every active discount on offer to ``user``: the automatic ones, the ones
-    tied to this learner, and ``flexible_price_discounts``, the
-    financial-assistance tier discounts already determined for the products in
-    question.
+    Every discount ``user`` may redeem for ``product`` now, and the price each gives.
 
-    A tier discount carries no product links, so naming its id is what offers
-    it for the product it was determined for and no other.
+    Candidates: the automatic discounts, the ones tied to ``user``,
+    ``flexible_price_discount`` (the learner's financial assistance tier for
+    this product, from determine_courseware_flexible_price_discount), and
+    ``codes``, discounts the caller holds for another reason: a typed-in code,
+    the basket's current discount, a contract's enrollment code.
 
-    Offered is not the same as applicable: an automatic discount may also carry
-    UserDiscount rows naming other learners, and product scope, redemption
-    limits and the program-child-purchase source are all still open. Callers
-    narrow from here.
+    Codes get no pass: every candidate must be inside its window, in scope for
+    the product, not tied to another learner, and pass Discount.eligibility_for.
+    A financial assistance discount in ``codes`` is dropped: tier discounts carry
+    no product links, so only the learner's own tier may price the product.
+
+    ``user`` must be authenticated.
     """
-    return _active_discounts().filter(
-        Q(automatic=True)
-        | Q(user_discount_discount__user=user)
-        | Q(pk__in=[discount.id for discount in flexible_price_discounts])
+    named_ids = [
+        discount.id
+        for discount in codes
+        if discount.payment_type != PAYMENT_TYPE_FINANCIAL_ASSISTANCE
+    ]
+    if flexible_price_discount:
+        named_ids.append(flexible_price_discount.id)
+
+    candidates = (
+        _active_discounts()
+        .filter(
+            Q(automatic=True)
+            | Q(user_discount_discount__user=user)
+            | Q(pk__in=named_ids)
+        )
+        .filter(
+            # A discount carrying DiscountProduct rows applies only to the
+            # products named by them; one carrying none applies to everything.
+            # Scoping in SQL rather than per candidate is what keeps the cost
+            # independent of how many discounts are live for other products.
+            Q(products__isnull=True) | Q(products__product=product)
+        )
+        .filter(
+            # A discount carrying UserDiscount rows is offered only to the
+            # users they name. This filter joins those rows separately from the
+            # first, so it drops a discount tied to another learner even when
+            # the first admitted it as automatic or named.
+            Q(user_discount_discount__isnull=True)
+            | Q(user_discount_discount__user=user)
+        )
+        .distinct()
+    )
+    return {
+        discount: price
+        for discount in candidates
+        if (price := discount.discount_product(product, user)) is not None
+    }
+
+
+def _cheapest(prices, preferred=()) -> Discount | None:
+    """
+    The discount in ``prices`` with the lowest price. On a tie the earliest of
+    ``preferred`` wins, then the lowest id.
+    """
+    return min(
+        prices,
+        key=lambda discount: (
+            prices[discount],
+            preferred.index(discount) if discount in preferred else len(preferred),
+            discount.id,
+        ),
+        default=None,
     )
 
 
@@ -1855,31 +1788,13 @@ class UserPriceQuote:
 
 def quote_user_price(product, user) -> UserPriceQuote:
     """
-    What checkout charges ``user`` for ``product``.
+    What checkout charges ``user`` for ``product`` when they bring no code.
 
-    The cheapest applicable discount wins, which is the rule
-    apply_discount_to_basket applies: it keeps a candidate only when the
-    candidate prices an item at or below the applied price, so no class of
-    discount outranks another.
-
-    The price therefore agrees with what the basket charges for the
-    single-item baskets checkout builds; only the discount named can differ,
-    in two ways. On an exact tie the basket keeps whichever discount it applied
-    last while this names the lowest id. And a discount that beats no other
-    candidate but still quotes the list price is recorded on the basket, while
-    this reports no discount, because the basket's price is the discount's
-    price capped at the list price.
-
-    Applicability restates is_valid_for_basket for a single product: the
-    discount is inside its window, in scope for the product, offered to this
-    learner rather than tied to another, inside its redemption limits, and --
-    for a program-child-purchase discount -- backed by an unconsumed
-    qualifying prior purchase. The first three are the candidate query;
-    discount_product enforces the rest.
-
-    The work is bounded by the discounts that can price this product, not by
-    anything about the request. Checkout's own bound is looser: it checks every
-    discount on offer to the learner, in scope for the basket or not.
+    The cheapest of redeemable_prices wins, lowest id on a tie; no class of
+    discount outranks another. reprice_basket picks from the same prices, so a
+    basket holding this product charges the same unless the learner submitted a
+    code or a contract of theirs covers it. A discount that leaves the price at
+    list is not named here, though a basket records one.
 
     Args:
         product (Product): the product to price
@@ -1896,37 +1811,13 @@ def quote_user_price(product, user) -> UserPriceQuote:
         )
 
     finaid = determine_courseware_flexible_price_discount(product, user)
-    candidates = (
-        _discounts_offered_to(user, [finaid] if finaid else [])
-        .filter(
-            # A discount carrying DiscountProduct rows applies only to the
-            # products named by them; one carrying none applies to everything.
-            # Scoping in SQL rather than per candidate is what keeps the cost
-            # independent of how many discounts are live for other products.
-            Q(products__isnull=True) | Q(products__product=product)
-        )
-        .filter(
-            # A discount carrying UserDiscount rows is offered only to the
-            # users named by them. The two filters join the rows separately, so
-            # this one excludes a discount tied to another learner even where
-            # _discounts_offered_to admitted it for being automatic.
-            Q(user_discount_discount__isnull=True)
-            | Q(user_discount_discount__user=user)
-        )
-        .distinct()
-        # Ordering is what makes a price tie resolve on the lowest id rather
-        # than on however the database returned the rows.
-        .order_by("id")
-    )
-
-    best, best_price = None, product.price
-    for discount in candidates:
-        price = discount.discount_product(product, user)
-        if price is not None and price < best_price:
-            best, best_price = discount, price
+    prices = redeemable_prices(product, user, flexible_price_discount=finaid)
+    best = _cheapest(prices)
+    if best is not None and prices[best] >= product.price:
+        best = None
     return UserPriceQuote(
         discount=best,
-        price=best_price,
+        price=prices[best] if best else product.price,
         flexible_price_discount=finaid,
         # discount_product resolves a paid-amount-off winner's source to price
         # it and discards the line; resolving that one discount a second time
@@ -1935,126 +1826,145 @@ def quote_user_price(product, user) -> UserPriceQuote:
     )
 
 
-def get_auto_apply_discounts_for_basket(basket_id: int) -> QuerySet[Discount]:
-    """
-    Get the auto-apply discounts that can be applied to a basket.
+@dataclass(frozen=True)
+class Repricing:
+    """What reprice_basket found and did."""
 
-    This includes the financial assistant discounts for the user and products,
-    if there are any, since those are also automatically applied regardless of
-    the flag on the discount. This does not include B2B discounts because those
-    are applied in a different manner - either through a separate API, or by the
-    learner via the cart interface.
+    # The discount the basket held before, and the one it holds now.
+    previous: Discount | None
+    discount: Discount | None
+    # redeemable_prices for the basket's item; empty when there is nothing to
+    # price.
+    prices: dict[Discount, Decimal]
+    # The ``prices`` that could win: all, unless the item was already tied to a
+    # contract (BasketItem.b2b_contract), which limits it to that contract's
+    # codes.
+    contenders: frozenset[Discount]
 
-    Args:
-        basket_id (int): The ID of the basket to get the auto-apply discounts for.
-
-    Returns:
-        QuerySet: The auto-apply discounts that can be applied to the basket.
-    """
-    basket = Basket.objects.get(pk=basket_id)
-    flexible_price_discounts = [
-        discount
-        for product in basket.get_products()
+    def result_for(self, code: Discount) -> DiscountApplication:
+        """What became of ``code``, the discount submitted to reprice_basket."""
         if (
-            discount := determine_courseware_flexible_price_discount(
-                product, basket.user
-            )
+            code.payment_type == PAYMENT_TYPE_FINANCIAL_ASSISTANCE
+            or code not in self.prices
+        ):
+            return DiscountApplication.NOT_VALID
+        if code == self.discount:
+            return DiscountApplication.APPLIED
+        if code not in self.contenders:
+            return DiscountApplication.CONTRACT_CODE_KEPT
+        return DiscountApplication.NOT_BETTER
+
+    @property
+    def lost_discount(self) -> bool:
+        """
+        Whether the basket held a discount its learner can no longer use, so the
+        price may have gone up.
+
+        Not when a discount that beat it took its place, nor when another code
+        of the same contract replaced a contract code: codes aren't reserved, so
+        another learner may redeem the held one, and the replacement charges the
+        same.
+        """
+        previous = self.previous
+        if previous is None or previous == self.discount:
+            return False
+        if previous in self.contenders:
+            return False
+        return not (
+            self.discount
+            and previous.b2b_contract_id
+            and previous.b2b_contract_id == self.discount.b2b_contract_id
         )
-    ]
-    return _discounts_offered_to(basket.user, flexible_price_discounts)
 
 
-def apply_discount_to_basket(
-    basket: Basket, discount: Discount, *, allow_finaid=False
-) -> DiscountApplication:
+def reprice_basket(basket: Basket, *, code: Discount | None = None) -> Repricing:
     """
-    Apply a discount to a basket.
+    Set ``basket``'s discount to the cheapest one its learner may redeem.
 
-    Discount application is subject to rules:
-    - The discount itself must be valid on its face (inside its
-      activation/expiration window, applies to products, tied to no user or to
-      this one, within its redemption limits, and -- for a
-      program-child-purchase discount -- the learner still holds an unconsumed
-      qualifying prior purchase among the basket's products)
-    - The discount is not a discount marked as financial assistance
-      (``payment_type``), unless allow_finaid is set
-    - The discount prices some basket item at or below that item's current
-      discounted price (comparing line totals, so quantity counts)
-    - The discount doesn't replace a contract's code while a basket item is
-      tied to that contract, unless it's a code for the same contract: checkout
-      rejects an item tied to a paid contract without its code
-      (``b2b.api.validate_basket_for_b2b_purchase``)
+    Candidates: redeemable_prices for the basket's item, naming as codes
+    ``code`` (submitted by the learner), the basket's current discount, and the
+    enrollment code of a contract of the learner's that covers the item
+    (b2b.api.contract_code_for).
 
-    For the single-item baskets checkout builds -- ``_create_basket_from_product``
-    and ``create_basket_with_products`` in ecommerce/views/v0 empty the basket
-    before adding, unless ENABLE_MULTIPLE_CART_ITEMS is on, which it is not by
-    default -- the cheapest applicable discount wins whatever order the
-    candidates arrive in, except that a tied contract's code stays (bullet 4):
-    otherwise no class of discount outranks another, so a user-tied discount, a
-    financial assistance tier discount, an automatic discount and a typed-in
-    code all compete on price alone, and a candidate that ties the applied price
-    replaces it, which is why the basket view applies the code the learner typed
-    in last. Those views tie an item to a contract only after every other
-    discount is applied. With several items bullet 3 applies as written: a
-    candidate is kept when it prices *some* item at or below the applied price,
-    so which candidates survive, and the basket total, depend on the order they
-    arrive in.
+    On a tie: that contract's codes, then ``code``, then the held discount, then
+    the lowest id. The held discount must beat unnamed ones because ``code``
+    lasts one request; otherwise an automatic discount at the same price would
+    replace a submitted code on the next read.
 
-    This function is not for use with B2B or verified program enrollment code
-    redemption. Those use cases have their own redemption code paths because
-    they need different verification steps.
+    If a code of the contract wins, the item is tied to the contract, so the
+    order line and enrollment are recorded against it. A tied item takes only
+    that contract's codes, because checkout rejects an item tied to a paid
+    contract without its code (b2b.api.validate_basket_for_b2b_purchase).
 
-    Args:
-        discount (Discount): The Discount to apply to the basket.
-    Keyword Args:
-        allow_finaid (bool): Allow a financial assistance discount through.
-    Returns:
-        DiscountApplication: APPLIED if the basket now carries the discount,
-        NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3,
-        CONTRACT_CODE_KEPT if it failed bullet 4.
+    The basket row is locked so concurrent repricings take turns replacing its
+    one BasketDiscount, and that row is rewritten only when the winner changes.
+    A basket with no user or no item is left as it is; one with several items
+    (ENABLE_MULTIPLE_CART_ITEMS, off by default) is priced by its first.
     """
-    if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
-        return DiscountApplication.NOT_VALID
-
-    if (
-        basket.discounts.filter(
-            redeemed_discount__b2b_contract__in=basket.basket_items.values(
-                "b2b_contract"
-            )
+    with transaction.atomic():
+        # filter() rather than get(): the basket may have been deleted since
+        # the caller read it, by a completed checkout or by clearing the cart.
+        if not Basket.objects.select_for_update().filter(pk=basket.pk).first():
+            return Repricing(None, None, {}, frozenset())
+        held = (
+            BasketDiscount.objects.filter(redeemed_basket=basket)
+            .select_related("redeemed_discount")
+            .first()
         )
-        .exclude(redeemed_discount__b2b_contract=discount.b2b_contract_id)
-        .exists()
-    ):
-        return DiscountApplication.CONTRACT_CODE_KEPT
+        previous = held.redeemed_discount if held else None
+        item = (
+            basket.basket_items.select_related("product").order_by("id").first()
+            if basket.user_id
+            else None
+        )
+        if item is None:
+            return Repricing(previous, previous, {}, frozenset())
 
-    defaults = {
-        "redeemed_discount": discount,
-        "redemption_date": now_in_utc(),
-    }
+        user = basket.user
+        tied_to = item.b2b_contract_id
+        contract_code = contract_code_for(item, user)
+        named = [discount for discount in (code, previous, contract_code) if discount]
+        if contract_code:
+            # The sort is stable, so the contract's codes come first and
+            # otherwise keep the order they were named in.
+            named.sort(
+                key=lambda discount: (
+                    discount.b2b_contract_id != contract_code.b2b_contract_id
+                )
+            )
+        prices = redeemable_prices(
+            item.product,
+            user,
+            flexible_price_discount=determine_courseware_flexible_price_discount(
+                item.product, user
+            ),
+            codes=named,
+        )
+        contenders = {
+            discount: price
+            for discount, price in prices.items()
+            if not tied_to or discount.b2b_contract_id == tied_to
+        }
+        winner = _cheapest(contenders, preferred=named)
 
-    if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
-        found_better = False
-
-        for item in basket.basket_items.all():
-            test_price = discount.discount_product(item.product, basket.user)
-            # test_price is a unit price; discounted_price is the line total.
-            if (
-                test_price is not None
-                and item.discounted_price >= test_price * item.quantity
-            ):
-                found_better = True
-                break
-
-        if not found_better:
-            return DiscountApplication.NOT_BETTER
-
-    BasketDiscount.objects.update_or_create(
-        redeemed_by=basket.user,
-        redeemed_basket=basket,
-        defaults=defaults,
-        create_defaults=defaults,
-    )
-    return DiscountApplication.APPLIED
+        if (
+            winner
+            and contract_code
+            and not tied_to
+            and winner.b2b_contract_id == contract_code.b2b_contract_id
+        ):
+            item.b2b_contract_id = contract_code.b2b_contract_id
+            item.save(update_fields=["b2b_contract", "updated_on"])
+        if winner != previous:
+            BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+            if winner:
+                BasketDiscount.objects.create(
+                    redeemed_basket=basket,
+                    redeemed_by=user,
+                    redeemed_discount=winner,
+                    redemption_date=now_in_utc(),
+                )
+        return Repricing(previous, winner, prices, frozenset(contenders))
 
 
 def create_verified_program_discount(program):
