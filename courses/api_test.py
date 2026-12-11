@@ -79,6 +79,7 @@ from courses.api import (
     partner_schools_for_program,
     process_course_run_grade_certificate,
     pull_course_modes,
+    reconcile_verified_program_enrollments,
     rerun_course_run,
     revoke_program_certificates_if_requirements_unmet,
     summarize_verifiable_credential_certificate_statuses,
@@ -641,6 +642,26 @@ def test_create_program_enrollments_writes_audit_on_creation(user):
         assert audit_row.acting_user is None
         assert audit_row.data_after["id"] == enrollment.id
         assert audit_row.data_after["active"] is True
+
+
+def test_reconcile_leaves_legacy_verified_program_enrollment_alone(mocker, user):
+    """With no upgraded enrollment, a legacy "verified" row is not rewritten to audit."""
+    mocker.patch("courses.api._verify_exports_compliance_for_enrollment")
+    legacy_program, other_program = ProgramFactory.create_batch(2)
+    legacy = ProgramEnrollmentFactory.create(
+        user=user, program=legacy_program, enrollment_mode="verified"
+    )
+
+    reconcile_verified_program_enrollments(
+        user, "course-v1:a+b+c", legacy_program, [], [legacy_program, other_program]
+    )
+
+    legacy.refresh_from_db()
+    assert legacy.enrollment_mode == "verified"
+    assert (
+        ProgramEnrollment.objects.get(user=user, program=other_program).enrollment_mode
+        == EDX_ENROLLMENT_AUDIT_MODE
+    )
 
 
 @pytest.mark.parametrize("active", [True, False])

@@ -39,6 +39,11 @@ def _transfer(source_user, destination_user):
             EDX_ENROLLMENT_AUDIT_MODE,
             EDX_ENROLLMENT_AUDIT_MODE,
         ),
+        (
+            PROGRAM_ENROLLMENT_UPGRADE_MODE,
+            "verified",
+            PROGRAM_ENROLLMENT_UPGRADE_MODE,
+        ),
     ],
 )
 def test_merge_program_enrollment_mode(source_mode, destination_mode, expected_mode):

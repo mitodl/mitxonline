@@ -458,9 +458,19 @@ def reconcile_verified_program_enrollments(
     if len(verified_program_enrollments) == 0:
         # No upgraded enrollments, so it doesn't matter - the user will get an
         # audit one. (But make the audit enrollment to not confuse the course run
-        # process later.)
+        # process later.) Rows still holding the legacy "verified" mode are left
+        # alone rather than rewritten to audit, which would erase the paid marker.
+        legacy_program_ids = set(
+            ProgramEnrollment.all_objects.filter(
+                user=user,
+                program__in=programs,
+                enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+            ).values_list("program_id", flat=True)
+        )
         create_program_enrollments(
-            user, programs, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+            user,
+            [program for program in programs if program.id not in legacy_program_ids],
+            enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE,
         )
     elif (
         len(verified_program_enrollments) == 1

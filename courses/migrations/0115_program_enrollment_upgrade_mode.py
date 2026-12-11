@@ -6,6 +6,12 @@ Every verified program enrollment is converted, including those the removed
 nightly auto-upgrade created without a purchase behind them, so no learner
 loses access here. report_unpurchased_upgraded_program_enrollments lists the
 ones with no purchase or B2B contract behind them for review.
+
+Deploy note: old web and worker processes still running after this commits can
+rewrite a converted "upgrade" row back to "audit" (their nested enrollment
+reconciliation only knows "verified"), and a later verified-to-upgrade sweep
+cannot recover it. Drain old web requests and stop old workers and celery beat
+before running this migration, and start the new processes only after it commits.
 """
 
 from django.db import migrations
