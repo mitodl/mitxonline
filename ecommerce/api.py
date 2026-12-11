@@ -44,11 +44,11 @@ from ecommerce.constants import (
     ALL_DISCOUNT_TYPES,
     ALL_PAYMENT_TYPES,
     ALL_REDEMPTION_TYPES,
-    CHECKOUT_CANCEL_RETURN_LEARN,
-    CHECKOUT_CANCEL_RETURN_PARAM,
     CHECKOUT_CANCEL_ROUTE_MAP,
     CHECKOUT_CANCEL_SIGNING_SALT,
     CHECKOUT_RESULT_ROUTES_WITH_REFERENCE,
+    CHECKOUT_RETURN_LEARN,
+    CHECKOUT_RETURN_PARAM,
     CHECKOUT_SUCCESS_ROUTE_MAP,
     DISCOUNT_TYPE_PERCENT_OFF,
     LEARN_API_MITXONLINE_PATH_PREFIX,
@@ -199,12 +199,17 @@ def get_checkout_success_url(
         msg = f"Gateway {gateway_type} has no success route mapped"
         raise ValidationError(msg)
 
-    return _get_checkout_return_url(
+    url = _get_checkout_return_url(
         CHECKOUT_SUCCESS_ROUTE_MAP,
         gateway_type,
         reference_number,
         return_to_learn=return_to_learn,
     )
+
+    if _returns_through_learn(gateway_type, return_to_learn):
+        url = f"{url}?{urlencode({CHECKOUT_RETURN_PARAM: CHECKOUT_RETURN_LEARN})}"
+
+    return url
 
 
 def get_checkout_cancel_url(
@@ -233,7 +238,7 @@ def get_checkout_cancel_url(
         # do it, not a link to the (guessable) reference number.
         params = {"token": sign_checkout_cancel(reference_number)}
         if _returns_through_learn(gateway_type, return_to_learn):
-            params[CHECKOUT_CANCEL_RETURN_PARAM] = CHECKOUT_CANCEL_RETURN_LEARN
+            params[CHECKOUT_RETURN_PARAM] = CHECKOUT_RETURN_LEARN
         url = f"{url}?{urlencode(params)}"
 
     return url

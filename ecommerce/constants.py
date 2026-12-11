@@ -240,10 +240,12 @@ CHECKOUT_CANCEL_SIGNING_SALT = "ecommerce.stripe-checkout-cancel"
 # leaves off the leading slash.
 LEARN_API_MITXONLINE_PATH_PREFIX = "/mitxonline"
 
-# Query parameter on the Stripe cancel URL of a checkout started from Learn's
-# cart, telling the cancel view to send the learner back there.
-CHECKOUT_CANCEL_RETURN_PARAM = "return"
-CHECKOUT_CANCEL_RETURN_LEARN = "learn"
+# Query parameter on the Stripe return URLs of a checkout started from Learn's
+# cart, which go through Learn's API host. It sends the learner back to Learn's
+# cart on cancel, and a logged-out learner to log in on Learn rather than on
+# this app.
+CHECKOUT_RETURN_PARAM = "return"
+CHECKOUT_RETURN_LEARN = "learn"
 
 STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION = "Initial CheckoutSession"
 

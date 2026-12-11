@@ -1929,7 +1929,10 @@ def test_start_checkout_stripe(mocker, settings, user, user_drf_client, products
     order = Order.objects.get(purchaser=user)
     success_url, cancel_url = mock_start_payment.call_args.args[2:4]
     learn_result_url = "https://api.learn.example.com/mitxonline/checkout/result"
-    assert success_url == f"{learn_result_url}/success/{order.reference_number}/"
+    assert (
+        success_url
+        == f"{learn_result_url}/success/{order.reference_number}/?return=learn"
+    )
     assert cancel_url.startswith(
         f"{learn_result_url}/cancel/{order.reference_number}/?"
     )

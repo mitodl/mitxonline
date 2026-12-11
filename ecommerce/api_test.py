@@ -3964,8 +3964,8 @@ def test_get_checkout_return_url_stripe_for_learn(
 ):
     """
     A checkout started from Learn's cart returns through this app's prefix on
-    Learn's API host, with its cancel URL marked to go back to Learn's cart.
-    Without that host it returns to this app's host, unmarked.
+    Learn's API host, with both return URLs marked as Learn's. Without that
+    host it returns to this app's host, unmarked.
     """
 
     settings.SITE_BASE_URL = "https://mitxonline.example.com"
@@ -3981,8 +3981,8 @@ def test_get_checkout_return_url_stripe_for_learn(
 
     assert url == f"{expected_base_url}/checkout/result/{path_part}/{reference_number}/"
     params = parse_qs(query)
+    assert params.pop("return", []) == expected_return
     if path_part == "cancel":
-        assert params.pop("return", []) == expected_return
         assert is_checkout_cancel_signed(reference_number, params.pop("token")[0])
     assert params == {}
 

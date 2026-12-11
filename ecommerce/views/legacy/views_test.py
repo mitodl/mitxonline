@@ -2320,9 +2320,10 @@ def test_checkout_result_routes_resolve_to_new_views(route):
     assert match.func.view_class is not CheckoutCallbackView
 
 
-def test_checkout_result_success_redirects_to_dashboard(user, client):
+def test_checkout_result_success_redirects_to_dashboard(settings, user, client):
     """Hitting the success endpoint redirects to the dashboard if unauthenticated."""
 
+    settings.MIT_LEARN_DASHBOARD_URL = "https://learn.example.com/dashboard"
     order = OrderFactory.create(purchaser=user, state=OrderStatus.PENDING)
 
     resp = client.get(
@@ -2333,10 +2334,7 @@ def test_checkout_result_success_redirects_to_dashboard(user, client):
     )
 
     assert resp.status_code == 302
-    assert resp.url == reverse("user-dashboard")
-    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
-        {"type": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING}
-    )
+    assert resp.url == "https://learn.example.com/dashboard"
     order.refresh_from_db()
     assert order.state == OrderStatus.PENDING
     assert not order.transactions.exists()
@@ -2373,10 +2371,11 @@ def test_checkout_result_success_redirects_to_learn(
 
 @pytest.mark.parametrize("is_anonymous", [True, False])
 def test_checkout_result_success_ignores_other_users_orders(
-    caplog, user, user_client, is_anonymous
+    settings, caplog, user, user_client, is_anonymous
 ):
     """Another user's reference number (or no login) gets the plain dashboard redirect."""
 
+    settings.MIT_LEARN_DASHBOARD_URL = "https://learn.example.com/dashboard"
     order = OrderFactory.create(state=OrderStatus.PENDING)
     client = Client() if is_anonymous else user_client
 
@@ -2389,10 +2388,7 @@ def test_checkout_result_success_ignores_other_users_orders(
         )
 
     assert resp.status_code == 302
-    assert resp.url == reverse("user-dashboard")
-    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
-        {"type": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING}
-    )
+    assert resp.url == "https://learn.example.com/dashboard"
     assert (
         f"CheckoutResultSuccessView: no matching order: order={order.reference_number} "
         f"user={None if is_anonymous else user.id}"
@@ -2499,6 +2495,48 @@ def test_checkout_result_cancel_return_marker(  # noqa: PLR0913
     assert resp.status_code == 302
     assert resp.url == expected_url
     mock_expire.assert_called_once_with(order.id)
+
+
+@pytest.mark.parametrize("route", ["checkout-result-success", "checkout-result-cancel"])
+def test_checkout_result_logged_out_learn_return_logs_in_on_learn(
+    settings, client, route
+):
+    """
+    A logged-out learner returning from a Learn-cart checkout logs in on Learn,
+    which sends them back to this page through this app's prefix.
+    """
+
+    settings.MIT_LEARN_API_BASE_URL = "https://api.learn.example.com/"
+    path = reverse(route, kwargs={"reference_number": "mitxonline-test-1"})
+
+    resp = client.get(path, {"return": "learn"})
+
+    assert resp.status_code == 302
+    login_url = urlparse(resp.url)
+    assert f"{login_url.scheme}://{login_url.netloc}{login_url.path}" == (
+        "https://api.learn.example.com/login"
+    )
+    assert parse_qs(login_url.query)["next"] == [f"/mitxonline{path}?return=learn"]
+
+
+def test_checkout_result_cancel_logged_out_logs_in(client):
+    """
+    A logged-out learner cancelling a checkout from this app's cart logs in
+    first, then comes back to the same cancel URL.
+    """
+
+    order = OrderFactory.create()
+    cancel_url = reverse(
+        "checkout-result-cancel",
+        kwargs={"reference_number": order.reference_number},
+    )
+
+    resp = client.get(cancel_url, {"token": "x"})
+
+    assert resp.status_code == 302
+    login_url = urlparse(resp.url)
+    assert login_url.path == reverse("gateway-login")
+    assert parse_qs(login_url.query)["next"] == [f"{cancel_url}?token=x"]
 
 
 def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):
