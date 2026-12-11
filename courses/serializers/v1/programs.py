@@ -76,6 +76,18 @@ class PartnerSchoolSerializer(serializers.ModelSerializer):
         fields = ["id", "name"]
 
 
+@extend_schema_serializer(component_name="V1LearnerRecordShare")
+class LearnerRecordShareRequestSerializer(serializers.Serializer):
+    """Body of the learner record share request"""
+
+    partnerSchool = serializers.IntegerField(  # noqa: N815
+        required=False,
+        allow_null=True,
+        help_text="ID of the partner school to send the record to. "
+        "Leave empty to create the anonymous share link.",
+    )
+
+
 class LearnerProgramRecordShareSerializer(serializers.ModelSerializer):
     class Meta:
         model = models.LearnerProgramRecordShare

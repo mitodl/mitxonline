@@ -53,6 +53,7 @@ from courses.serializers.v1.courses import (
 )
 from courses.serializers.v1.programs import (
     LearnerRecordSerializer,
+    LearnerRecordShareRequestSerializer,
     PartnerSchoolSerializer,
     ProgramSerializer,
     UserProgramEnrollmentDetailSerializer,
@@ -710,7 +711,7 @@ class LearnerRecordShareView(APIView):
 
     @extend_schema(
         operation_id="learner_record_share",
-        request=PartnerSchoolSerializer,
+        request=LearnerRecordShareRequestSerializer,
         responses={200: LearnerRecordSerializer},
     )
     def post(self, request, pk):

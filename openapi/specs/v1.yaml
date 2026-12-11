@@ -421,14 +421,13 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/PartnerSchoolRequest'
+              $ref: '#/components/schemas/V1LearnerRecordShareRequest'
           application/x-www-form-urlencoded:
             schema:
-              $ref: '#/components/schemas/PartnerSchoolRequest'
+              $ref: '#/components/schemas/V1LearnerRecordShareRequest'
           multipart/form-data:
             schema:
-              $ref: '#/components/schemas/PartnerSchoolRequest'
-        required: true
+              $ref: '#/components/schemas/V1LearnerRecordShareRequest'
       responses:
         '200':
           content:
@@ -1031,15 +1030,6 @@ components:
           maxLength: 255
       required:
       - id
-      - name
-    PartnerSchoolRequest:
-      type: object
-      properties:
-        name:
-          type: string
-          minLength: 1
-          maxLength: 255
-      required:
       - name
     PatchedUpdateCourseRunEnrollmentRequest:
       type: object
@@ -1924,6 +1914,15 @@ components:
       - readable_id
       - requirements
       - title
+    V1LearnerRecordShareRequest:
+      type: object
+      description: Body of the learner record share request
+      properties:
+        partnerSchool:
+          type: integer
+          nullable: true
+          description: ID of the partner school to send the record to. Leave empty
+            to create the anonymous share link.
     V1LearnerRecordUser:
       type: object
       description: Learner details shown on a program record

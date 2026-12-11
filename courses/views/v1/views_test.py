@@ -1472,6 +1472,26 @@ def test_v1_learner_record_share_revoke_and_shared(user_drf_client, user, mocker
     assert resp.status_code == status.HTTP_404_NOT_FOUND
 
 
+def test_v1_learner_record_share_partner_school(user_drf_client, user, mocker):
+    """The v1 share route should email the partner school named by its ID."""
+    patched_send_email = mocker.patch(
+        "courses.views.v1.send_partner_school_email.delay"
+    )
+    enrollment = ProgramEnrollmentFactory.create(user=user)
+    partner_school = PartnerSchoolFactory.create()
+
+    resp = user_drf_client.post(
+        reverse("v1:learner-record-share", kwargs={"pk": enrollment.program.id}),
+        data={"partnerSchool": partner_school.id},
+    )
+
+    assert resp.status_code == status.HTTP_200_OK
+    share = LearnerProgramRecordShare.objects.get(
+        user=user, program=enrollment.program, partner_school=partner_school
+    )
+    patched_send_email.assert_called_once_with(share.share_uuid)
+
+
 def test_share_learner_record_requires_program_enrollment(user_drf_client):
     """The learner record share endpoint should return 404 without a program enrollment."""
     program = ProgramFactory.create()
