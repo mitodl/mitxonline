@@ -332,7 +332,8 @@ class AttachContractApi(APIView):
             return Response(serialized_contracts, status=status.HTTP_201_CREATED)
 
         if code_taken:
-            # Someone else redeemed the code after it was validated above.
+            # Someone else redeemed the code, or a seat cap reduction removed
+            # it, after it was validated above.
             return Response(
                 {"detail": "Invalid or expired enrollment code."},
                 status=status.HTTP_404_NOT_FOUND,
