@@ -1470,6 +1470,7 @@ def test_v1_learner_record_share_revoke_and_shared(user_drf_client, user, mocker
         reverse("v1:learner-record-shared", kwargs={"uuid": share_uuid})
     )
     assert resp.status_code == status.HTTP_404_NOT_FOUND
+    assert resp.json() == {"detail": "Not found."}
 
 
 def test_v1_learner_record_share_partner_school(user_drf_client, user, mocker):
@@ -1631,7 +1632,7 @@ def test_get_shared_learner_record_inactive_share_returns_404(user):
     )
 
     assert resp.status_code == status.HTTP_404_NOT_FOUND
-    assert resp.json() == []
+    assert resp.json() == {"detail": "Not found."}
 
 
 def test_share_learner_record_rejects_school_from_another_program(

@@ -9,6 +9,7 @@ from rest_framework.exceptions import ValidationError
 from cms.serializers import ProgramPageSerializer
 from courses import models
 from courses.api import partner_schools_for_program
+from courses.constants import LEARNER_RECORD_REQUIREMENT_NODE_TYPES
 from courses.serializers.base import (
     BaseProgramRequirementTreeSerializer,
     get_thumbnail_url,
@@ -201,6 +202,44 @@ class UserProgramEnrollmentDetailSerializer(serializers.Serializer):
         return ProgramCertificateSerializer(certificate).data if certificate else None
 
 
+@extend_schema_serializer(component_name="V1LearnerRecordRequirementData")
+class LearnerRecordRequirementDataSerializer(serializers.Serializer):
+    """A requirement node as the learner record returns it, including the root"""
+
+    node_type = serializers.ChoiceField(choices=LEARNER_RECORD_REQUIREMENT_NODE_TYPES)
+    course = serializers.IntegerField(allow_null=True)
+    required_program = serializers.IntegerField(allow_null=True)
+    program = serializers.IntegerField()
+    title = serializers.CharField(allow_blank=True)
+    operator = serializers.CharField(allow_null=True)
+    operator_value = serializers.CharField(allow_null=True)
+    elective_flag = serializers.BooleanField()
+    description = serializers.CharField(allow_blank=True)
+
+
+@extend_schema_serializer(component_name="V1LearnerRecordRequirement")
+class LearnerRecordRequirementSerializer(serializers.Serializer):
+    """A node of the requirement tree. Leaf nodes have no children."""
+
+    id = serializers.IntegerField()
+    data = LearnerRecordRequirementDataSerializer()
+
+    def get_fields(self):
+        """Override because 'children' is a recursive structure"""
+        fields = super().get_fields()
+        fields["children"] = LearnerRecordRequirementSerializer(
+            many=True, required=False
+        )
+        return fields
+
+
+@extend_schema_serializer(component_name="V1LearnerRecordNotFound")
+class LearnerRecordNotFoundSerializer(serializers.Serializer):
+    """Error body for a record that does not exist or is no longer shared"""
+
+    detail = serializers.CharField()
+
+
 @extend_schema_serializer(component_name="V1LearnerRecordUser")
 class LearnerRecordUserSerializer(serializers.Serializer):
     """Learner details shown on a program record"""
@@ -229,7 +268,7 @@ class LearnerRecordProgramSerializer(serializers.Serializer):
     title = serializers.CharField()
     readable_id = serializers.CharField()
     courses = LearnerRecordCourseSerializer(many=True)
-    requirements = ProgramRequirementSerializer(many=True)
+    requirements = LearnerRecordRequirementSerializer(many=True)
 
 
 @extend_schema_serializer(component_name="V1LearnerRecord")

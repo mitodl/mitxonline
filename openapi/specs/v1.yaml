@@ -455,6 +455,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/V1LearnerRecord'
           description: ''
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1LearnerRecordNotFound'
+          description: ''
 components:
   schemas:
     BlankEnum:
@@ -953,6 +959,26 @@ components:
       - share_uuid
       - updated_on
       - user
+    LearnerRecordNodeTypeEnum:
+      enum:
+      - program_root
+      - operator
+      - course
+      - program
+      - track
+      type: string
+      description: |-
+        * `program_root` - program_root
+        * `operator` - operator
+        * `course` - course
+        * `program` - program
+        * `track` - track
+      x-enum-descriptions:
+      - program_root
+      - operator
+      - course
+      - program
+      - track
     NodeTypeEnum:
       enum:
       - operator
@@ -1893,6 +1919,14 @@ components:
       - readable_id
       - reqtype
       - title
+    V1LearnerRecordNotFound:
+      type: object
+      description: Error body for a record that does not exist or is no longer shared
+      properties:
+        detail:
+          type: string
+      required:
+      - detail
     V1LearnerRecordProgram:
       type: object
       description: Program details shown on a program record
@@ -1908,11 +1942,63 @@ components:
         requirements:
           type: array
           items:
-            $ref: '#/components/schemas/V1ProgramRequirement'
+            $ref: '#/components/schemas/V1LearnerRecordRequirement'
       required:
       - courses
       - readable_id
       - requirements
+      - title
+    V1LearnerRecordRequirement:
+      type: object
+      description: A node of the requirement tree. Leaf nodes have no children.
+      properties:
+        id:
+          type: integer
+        data:
+          $ref: '#/components/schemas/V1LearnerRecordRequirementData'
+        children:
+          type: array
+          items:
+            $ref: '#/components/schemas/V1LearnerRecordRequirement'
+      required:
+      - data
+      - id
+    V1LearnerRecordRequirementData:
+      type: object
+      description: A requirement node as the learner record returns it, including
+        the root
+      properties:
+        node_type:
+          $ref: '#/components/schemas/LearnerRecordNodeTypeEnum'
+        course:
+          type: integer
+          nullable: true
+        required_program:
+          type: integer
+          nullable: true
+        program:
+          type: integer
+        title:
+          type: string
+        operator:
+          type: string
+          nullable: true
+        operator_value:
+          type: string
+          nullable: true
+        elective_flag:
+          type: boolean
+        description:
+          type: string
+      required:
+      - course
+      - description
+      - elective_flag
+      - node_type
+      - operator
+      - operator_value
+      - program
+      - required_program
       - title
     V1LearnerRecordShareRequest:
       type: object

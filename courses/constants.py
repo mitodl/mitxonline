@@ -264,3 +264,11 @@ COURSE_VARIANT_LANGUAGE_OVERRIDE = {
     "zh_HANS": "Chinese - Simplified",
     "zh_HK": "Chinese - Hong Kong",
 }
+
+# `node_type` of a program requirement. The program API leaves out the root node;
+# the learner record returns the whole tree, root included.
+PROGRAM_REQUIREMENT_NODE_TYPES = ("operator", "course", "program", "track")
+LEARNER_RECORD_REQUIREMENT_NODE_TYPES = (
+    "program_root",
+    *PROGRAM_REQUIREMENT_NODE_TYPES,
+)

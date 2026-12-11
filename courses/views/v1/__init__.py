@@ -52,6 +52,7 @@ from courses.serializers.v1.courses import (
     CourseWithCourseRunsSerializer,
 )
 from courses.serializers.v1.programs import (
+    LearnerRecordNotFoundSerializer,
     LearnerRecordSerializer,
     LearnerRecordShareRequestSerializer,
     PartnerSchoolSerializer,
@@ -787,6 +788,10 @@ class LearnerRecordFromUUIDView(GenericAPIView):
     @extend_schema(
         operation_id="learner_record_retrieve_by_uuid",
         description="Get learner record using share UUID",
+        responses={
+            200: LearnerRecordSerializer,
+            404: LearnerRecordNotFoundSerializer,
+        },
     )
     def get(self, _, uuid):
         """
@@ -798,7 +803,7 @@ class LearnerRecordFromUUIDView(GenericAPIView):
         ).first()
 
         if record is None:
-            return Response([], status=status.HTTP_404_NOT_FOUND)
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
 
         serializer = self.get_serializer(
             record.program, context={"user": record.user, "anonymous_pull": True}
