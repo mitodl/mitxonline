@@ -3115,7 +3115,9 @@ def upgrade_program_enrollment_if_eligible(program_enrollment):
     """
     Upgrade a program enrollment to verified when the learner holds an active
     verified enrollment in enough of the program's courses to satisfy its
-    requirement tree.
+    requirement tree. Only verified run enrollments backed by a fulfilled
+    order (a PaidCourseRun) count, so a verified mode that was never paid
+    for cannot lead to a verified program enrollment.
 
     Returns:
         (ProgramEnrollment, bool): A tuple containing a
@@ -3127,6 +3129,13 @@ def upgrade_program_enrollment_if_eligible(program_enrollment):
 
     verified_course_ids = set(
         CourseRunEnrollment.objects.filter(
+            Exists(
+                PaidCourseRun.objects.filter(
+                    user=OuterRef("user"),
+                    course_run=OuterRef("run"),
+                    order__state=OrderStatus.FULFILLED,
+                )
+            ),
             user=program_enrollment.user,
             enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
             active=True,

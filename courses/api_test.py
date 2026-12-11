@@ -6088,6 +6088,23 @@ def test_pull_course_modes(mocker, no_initial_modes):
     assert len(expected_modes) == 3
 
 
+def _verified_run_enrollment(user, course, *, paid=True):
+    """Give the user an active verified enrollment in a run of the course."""
+    run = CourseRunFactory.create(course=course)
+    enrollment = CourseRunEnrollmentFactory.create(
+        user=user,
+        run=run,
+        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        active=True,
+    )
+    if paid:
+        order = OrderFactory.create(
+            purchaser=user, state=OrderStatus.FULFILLED, total_price_paid=100
+        )
+        PaidCourseRun.objects.create(user=user, course_run=run, order=order)
+    return enrollment
+
+
 def test_upgrade_program_enrollment_if_eligible_upgrades_when_requirements_met(
     user,
     program_with_requirements,  # noqa: F811
@@ -6101,22 +6118,10 @@ def test_upgrade_program_enrollment_if_eligible_upgrades_when_requirements_met(
     )
 
     for course in program.required_courses:
-        run = CourseRunFactory.create(course=course)
-        CourseRunEnrollmentFactory.create(
-            user=user,
-            run=run,
-            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
-            active=True,
-        )
+        _verified_run_enrollment(user, course)
 
     for course in program_with_requirements.elective_courses[:2]:
-        run = CourseRunFactory.create(course=course)
-        CourseRunEnrollmentFactory.create(
-            user=user,
-            run=run,
-            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
-            active=True,
-        )
+        _verified_run_enrollment(user, course)
 
     _, upgraded = upgrade_program_enrollment_if_eligible(program_enrollment)
 
@@ -6128,12 +6133,7 @@ def test_upgrade_program_enrollment_if_eligible_upgrades_when_requirements_met(
 def _verify_courses(user, courses):
     """Give the user an active verified run enrollment in each course."""
     for course in courses:
-        CourseRunEnrollmentFactory.create(
-            user=user,
-            run=CourseRunFactory.create(course=course),
-            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
-            active=True,
-        )
+        _verified_run_enrollment(user, course)
 
 
 @pytest.mark.parametrize("with_required_program", [False, True])
@@ -6289,22 +6289,32 @@ def test_upgrade_program_enrollment_if_eligible_returns_false_when_electives_mis
     )
 
     for course in program.required_courses:
-        run = CourseRunFactory.create(course=course)
-        CourseRunEnrollmentFactory.create(
-            user=user,
-            run=run,
-            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
-            active=True,
-        )
+        _verified_run_enrollment(user, course)
 
     if program.elective_courses:
-        run = CourseRunFactory.create(course=program.elective_courses[0])
-        CourseRunEnrollmentFactory.create(
-            user=user,
-            run=run,
-            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
-            active=True,
-        )
+        _verified_run_enrollment(user, program.elective_courses[0])
+
+    _, upgraded = upgrade_program_enrollment_if_eligible(program_enrollment)
+
+    program_enrollment.refresh_from_db()
+    assert upgraded is False
+    assert program_enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+
+
+def test_upgrade_program_enrollment_if_eligible_ignores_unpaid_verified_runs(
+    user,
+    program_with_requirements,  # noqa: F811
+):
+    """Verified run enrollments with no fulfilled order do not satisfy the tree."""
+    program = program_with_requirements.program
+    program_enrollment = ProgramEnrollmentFactory.create(
+        user=user, program=program, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+    )
+    for course in [
+        *program_with_requirements.required_courses,
+        *program_with_requirements.elective_courses[:2],
+    ]:
+        _verified_run_enrollment(user, course, paid=False)
 
     _, upgraded = upgrade_program_enrollment_if_eligible(program_enrollment)
 
