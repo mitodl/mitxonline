@@ -6,9 +6,6 @@
   "pre-commit": {
     "enabled": true
   },
-  "npm": {
-    "enabled": false
-  },
   "packageRules": [
     {
       "description": "Keep updating the mitol-drf-lint additional_dependencies pin on the local hook as well as hook revs.",
