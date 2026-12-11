@@ -4205,6 +4205,32 @@ def test_get_or_create_contract_discount_respects_attached_codes(public_contract
     assert attached.user_discount_discount.get().user == user_a
 
 
+def test_get_or_create_contract_discount_skips_attached_code_reserved_for_another(
+    public_contract_run,
+):
+    """A code two learners attached with, reserved for one, isn't given to the other."""
+
+    contract = public_contract_run["contract"]
+    contract.max_learners = 5
+    contract.save()
+    product = public_contract_run["product"]
+    shared = _attach_bulk_discount(contract, product)
+    shared.redemption_type = REDEMPTION_TYPE_ONE_TIME
+    shared.save()
+    user_a = _make_contract_user({"c": contract}, ["c"])
+    user_b = _make_contract_user({"c": contract}, ["c"])
+    for user in (user_a, user_b):
+        DiscountContractAttachmentRedemption.objects.create(
+            discount=shared, contract=contract, user=user, redeemed_on=now_in_utc()
+        )
+    UserDiscount.objects.create(discount=shared, user=user_a)
+
+    assert _get_or_create_contract_discount(product, contract, user_b) != shared
+    assert list(shared.user_discount_discount.values_list("user", flat=True)) == [
+        user_a.id
+    ]
+
+
 def test_update_discount_to_unlimited_drops_reservations(public_contract_run):
     """Converting a reserved single-use code to unlimited makes it shared again."""
 

@@ -1261,9 +1261,13 @@ def _handle_unlimited_seats(
         created += 1
 
     elif len(product_discounts) == 1:
-        _update_discount(
-            product_discounts[0], discount_amount, REDEMPTION_TYPE_UNLIMITED
-        )
+        # Under the assignment lock, so a learner attaching with this code
+        # can't reserve it after the reservations are cleared.
+        with transaction.atomic():
+            lock_contract_for_code_assignment(contract)
+            _update_discount(
+                product_discounts[0], discount_amount, REDEMPTION_TYPE_UNLIMITED
+            )
         product_discounts[0].refresh_from_db()
 
         log.info(
@@ -1790,7 +1794,12 @@ def _get_or_create_contract_discount(
         contract=contract, user=user
     ).values_list("discount_id", flat=True)
     attached_by_user = (
-        applicable_discounts_qs.filter(discount__id__in=attached_discount_ids)
+        applicable_discounts_qs.filter(
+            discount__id__in=attached_discount_ids,
+            # Our own reservation was handled above; one held by someone else
+            # (shared by two learners before the seat cap) isn't ours to take.
+            discount__user_discount_discount__isnull=True,
+        )
         .exclude(discount__redemption_type=REDEMPTION_TYPE_UNLIMITED)
         .first()
     )
