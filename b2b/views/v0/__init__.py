@@ -407,6 +407,9 @@ class AttachContractApi(APIView):
                 # The seat limit may have been changed while this waited for
                 # the lock; the contract passed in was loaded before it.
                 contract.refresh_from_db(fields=["max_learners"])
+                # The code may have been made unlimited while this waited.
+                code.refresh_from_db(fields=["redemption_type"])
+                single_use = code.redemption_type != REDEMPTION_TYPE_UNLIMITED
 
                 if (
                     user.b2b_contracts.filter(pk=contract.pk).exists()
