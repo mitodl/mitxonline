@@ -2126,7 +2126,7 @@ wheels = [
 
 [[package]]
 name = "mitol-django-scim"
-version = "2026.12.2"
+version = "2026.12.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
@@ -2138,9 +2138,9 @@ dependencies = [
     { name = "requests" },
     { name = "strenum" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a4/21/6f9ba5280f7ca6e99c1937af68ab091bc86ca3e56438b7c0b7c219786843/mitol_django_scim-2026.12.2.tar.gz", hash = "sha256:8e700506864afab152dfdb23b15b37da6735f252f0285a7c06f5cd1643159f12", size = 27795, upload-time = "2026-12-03T16:37:21.459Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3d/82/86be0c5f4d2fda01ca964ac9a132da3c29b22d8a598600b78f6215db002e/mitol_django_scim-2026.12.8.tar.gz", hash = "sha256:c42dacf3ea04682122c43f722b97e411421f60b7c03d04db6bb9c83cbf70a1a5", size = 29135, upload-time = "2026-12-09T15:29:38.346Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1c/73/d3df2c70db249edfa3c617d6f9ce94fd74a34dd3cb15e933e3b9d131468b/mitol_django_scim-2026.12.2-py3-none-any.whl", hash = "sha256:e6a2044fd4d45b6c91c7eb9177768b2bed8e91a96037297eeb8ee24eaf095683", size = 35759, upload-time = "2026-12-03T16:37:20.314Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/a7/e476bde74ff99080a98c338eb673956e3596d226f75a05e692fda421b80c/mitol_django_scim-2026.12.8-py3-none-any.whl", hash = "sha256:a83495891b3051ecd163f2bb7219b2637fe975202be5a5b09ecad59cbc30529c", size = 37191, upload-time = "2026-12-09T15:29:37.189Z" },
 ]
 
 [[package]]
@@ -2330,7 +2330,7 @@ requires-dist = [
     { name = "mitol-django-olposthog", specifier = ">=2026.10.30,<2027" },
     { name = "mitol-django-openedx", specifier = "==2026.4.29" },
     { name = "mitol-django-payment-gateway", specifier = "==2026.11.23" },
-    { name = "mitol-django-scim", specifier = "==2026.12.2" },
+    { name = "mitol-django-scim", specifier = "==2026.12.8" },
     { name = "opentelemetry-instrumentation-celery", specifier = ">=0.52b0" },
     { name = "opentelemetry-instrumentation-django", specifier = ">=0.52b0" },
     { name = "opentelemetry-instrumentation-psycopg", specifier = ">=0.52b0" },
