@@ -3898,13 +3898,19 @@ def test_generate_checkout_payload_compliance_data_error(
 
 @pytest.mark.parametrize("get_url", [get_checkout_success_url, get_checkout_cancel_url])
 def test_get_checkout_return_url_cybersource(settings, get_url):
-    """CyberSource keeps returning to the callback route with no reference number."""
+    """
+    CyberSource keeps returning to the callback route on this app's host, with
+    no reference number, even for a checkout started from Learn.
+    """
 
     settings.SITE_BASE_URL = "https://mitxonline.example.com"
+    settings.MIT_LEARN_API_BASE_URL = "https://api.learn.example.com"
 
-    assert get_url(MITOL_PAYMENT_GATEWAY_CYBERSOURCE, "mitxonline-test-1") == urljoin(
-        settings.SITE_BASE_URL, reverse("checkout-result-callback")
-    )
+    assert get_url(
+        MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
+        "mitxonline-test-1",
+        return_to_learn=True,
+    ) == urljoin(settings.SITE_BASE_URL, reverse("checkout-result-callback"))
 
 
 @pytest.mark.parametrize(
@@ -3930,12 +3936,55 @@ def test_get_checkout_return_url_stripe(settings, get_url, route, path_part):
     )
     assert url.endswith(f"/checkout/result/{path_part}/{reference_number}/")
     # Only the cancel URL is signed, since only it changes anything.
-    tokens = parse_qs(query).get("token", [])
+    params = parse_qs(query)
+    tokens = params.get("token", [])
     if path_part == "cancel":
         assert len(tokens) == 1
         assert is_checkout_cancel_signed(reference_number, tokens[0])
     else:
         assert tokens == []
+    assert "return" not in params
+
+
+@pytest.mark.parametrize(
+    ("learn_api_base_url", "expected_base_url", "expected_return"),
+    [
+        (
+            "https://api.learn.example.com/",
+            "https://api.learn.example.com/mitxonline",
+            ["learn"],
+        ),
+        # Unset, the checkout returns like one from this app's own cart.
+        ("", "https://mitxonline.example.com", []),
+    ],
+)
+@pytest.mark.parametrize("path_part", ["success", "cancel"])
+def test_get_checkout_return_url_stripe_for_learn(
+    settings, learn_api_base_url, expected_base_url, expected_return, path_part
+):
+    """
+    A checkout started from Learn's cart returns through this app's prefix on
+    Learn's API host, with both return URLs marked as Learn's. Without that
+    host it returns to this app's host, unmarked.
+    """
+
+    settings.SITE_BASE_URL = "https://mitxonline.example.com"
+    settings.MIT_LEARN_API_BASE_URL = learn_api_base_url
+    reference_number = "mitxonline-test-1"
+    get_url = (
+        get_checkout_success_url if path_part == "success" else get_checkout_cancel_url
+    )
+
+    url, _, query = get_url(
+        MITOL_PAYMENT_GATEWAY_STRIPE, reference_number, return_to_learn=True
+    ).partition("?")
+
+    assert url == f"{expected_base_url}/checkout/result/{path_part}/{reference_number}/"
+    params = parse_qs(query)
+    assert params.pop("return", []) == expected_return
+    if path_part == "cancel":
+        assert is_checkout_cancel_signed(reference_number, params.pop("token")[0])
+    assert params == {}
 
 
 @pytest.mark.parametrize(

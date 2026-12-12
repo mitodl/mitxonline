@@ -47,8 +47,11 @@ from ecommerce.constants import (
     CHECKOUT_CANCEL_ROUTE_MAP,
     CHECKOUT_CANCEL_SIGNING_SALT,
     CHECKOUT_RESULT_ROUTES_WITH_REFERENCE,
+    CHECKOUT_RETURN_LEARN,
+    CHECKOUT_RETURN_PARAM,
     CHECKOUT_SUCCESS_ROUTE_MAP,
     DISCOUNT_TYPE_PERCENT_OFF,
+    LEARN_API_MITXONLINE_PATH_PREFIX,
     PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
     PAYMENT_TYPE_SALES,
     REDEMPTION_TYPE_INTERNAL,
@@ -134,12 +137,35 @@ from openedx.tasks import create_user_from_id
 log = logging.getLogger(__name__)
 
 
-def _get_checkout_return_url(route_map, gateway_type, reference_number):
+def _returns_through_learn(gateway_type, return_to_learn):
+    """
+    Whether a checkout's return URLs go through MIT Learn and are marked as
+    Learn's.
+
+    That takes a Stripe checkout started from Learn's cart and Learn's API host
+    being set. Any other checkout returns like one from this app's own cart: to
+    this app's host, unmarked.
+    """
+
+    return bool(
+        return_to_learn
+        and gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE
+        and settings.MIT_LEARN_API_BASE_URL
+    )
+
+
+def _get_checkout_return_url(
+    route_map, gateway_type, reference_number, *, return_to_learn=False
+):
     """
     Build an absolute return URL for the gateway from the given route map.
 
     Routes that identify the order in the URL get the reference number built
     in; the others (CyberSource's callback) are returned as-is.
+
+    A return through MIT Learn (see _returns_through_learn) uses this app's
+    prefix on Learn's API host, where the learner has Learn's session rather
+    than this app's own.
     """
 
     route = route_map[gateway_type]
@@ -153,36 +179,67 @@ def _get_checkout_return_url(route_map, gateway_type, reference_number):
     else:
         path = reverse(route)
 
+    if _returns_through_learn(gateway_type, return_to_learn):
+        learn_api_base_url = settings.MIT_LEARN_API_BASE_URL.rstrip("/")
+        return f"{learn_api_base_url}{LEARN_API_MITXONLINE_PATH_PREFIX}{path}"
+
     return urljoin(settings.SITE_BASE_URL, path)
 
 
-def get_checkout_success_url(gateway_type, reference_number=None):
-    """Get the success endpoint for the gateway type."""
+def get_checkout_success_url(
+    gateway_type, reference_number=None, *, return_to_learn=False
+):
+    """
+    Get the success endpoint for the gateway type.
+
+    Set return_to_learn for a checkout started from MIT Learn's cart.
+    """
 
     if gateway_type not in CHECKOUT_SUCCESS_ROUTE_MAP:
         msg = f"Gateway {gateway_type} has no success route mapped"
         raise ValidationError(msg)
 
-    return _get_checkout_return_url(
-        CHECKOUT_SUCCESS_ROUTE_MAP, gateway_type, reference_number
+    url = _get_checkout_return_url(
+        CHECKOUT_SUCCESS_ROUTE_MAP,
+        gateway_type,
+        reference_number,
+        return_to_learn=return_to_learn,
     )
 
+    if _returns_through_learn(gateway_type, return_to_learn):
+        url = f"{url}?{urlencode({CHECKOUT_RETURN_PARAM: CHECKOUT_RETURN_LEARN})}"
 
-def get_checkout_cancel_url(gateway_type, reference_number=None):
-    """Get the cancel endpoint for the gateway type."""
+    return url
+
+
+def get_checkout_cancel_url(
+    gateway_type, reference_number=None, *, return_to_learn=False
+):
+    """
+    Get the cancel endpoint for the gateway type.
+
+    Set return_to_learn for a checkout started from MIT Learn's cart, so a
+    cancelled Stripe checkout sends the learner back to that cart.
+    """
 
     if gateway_type not in CHECKOUT_CANCEL_ROUTE_MAP:
         msg = f"Gateway {gateway_type} has no cancel route mapped"
         raise ValidationError(msg)
 
     url = _get_checkout_return_url(
-        CHECKOUT_CANCEL_ROUTE_MAP, gateway_type, reference_number
+        CHECKOUT_CANCEL_ROUTE_MAP,
+        gateway_type,
+        reference_number,
+        return_to_learn=return_to_learn,
     )
 
     if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
         # Cancelling expires the session, so only the URL Stripe was given can
         # do it, not a link to the (guessable) reference number.
-        url = f"{url}?{urlencode({'token': sign_checkout_cancel(reference_number)})}"
+        params = {"token": sign_checkout_cancel(reference_number)}
+        if _returns_through_learn(gateway_type, return_to_learn):
+            params[CHECKOUT_RETURN_PARAM] = CHECKOUT_RETURN_LEARN
+        url = f"{url}?{urlencode(params)}"
 
     return url
 
@@ -296,6 +353,7 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     gateway_type=None,
     raise_compliance_data_errors=False,
     raise_compliance_declines=False,
+    return_to_learn=False,
 ):
     """
     Generate the checkout payload for the current basket.
@@ -321,6 +379,8 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
       returning a profile_incomplete payload (default False)
     - raise_compliance_declines: raise ExportComplianceError rather than
       returning a compliance_declined payload (default False)
+    - return_to_learn: the checkout was started from MIT Learn's cart, so
+      Stripe returns the learner through Learn (default False)
     """
     if basket is None:
         basket = establish_basket(request)
@@ -407,8 +467,12 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     start_payment_args = (
         gateway_type,
         gateway_order,
-        get_checkout_success_url(gateway_type, order.reference_number),
-        get_checkout_cancel_url(gateway_type, order.reference_number),
+        get_checkout_success_url(
+            gateway_type, order.reference_number, return_to_learn=return_to_learn
+        ),
+        get_checkout_cancel_url(
+            gateway_type, order.reference_number, return_to_learn=return_to_learn
+        ),
     )
     try:
         payload = PaymentGateway.start_payment(
