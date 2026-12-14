@@ -255,8 +255,11 @@ def create_run_enrollments(  # noqa: C901, PLR0913
             If None, defaults to the value of the IGNORE_EDX_FAILURES feature flag.
         mode (str): The course mode
         skip_compliance_check (bool): If True, bypass the export compliance
-            check. Operator-run management commands and support-initiated
-            flows such as defer_enrollment only.
+            check. Operator-run management commands, support-initiated flows
+            such as the Google Sheets deferrals (defer_enrollment) and refunds
+            (refund downgrades), and other downgrades only. Skipping records
+            no ExportComplianceLog, so nothing is cached for the user and run:
+            the learner's next self-service enrollment is screened as usual.
         skip_country_block_check (bool): If True, bypass the country block check.
             Refund downgrade callers and support-initiated deferrals only —
             never bypass for new enrollments.
@@ -286,9 +289,9 @@ def create_run_enrollments(  # noqa: C901, PLR0913
     if len(runs) == 0:
         return (successful_enrollments, edx_request_success)
 
-    # Pre-existing: only runs[0] is screened, so runs[1:] go unscreened for the
-    # two multi-run callers (upgrade_audit_run_enrollments_for_program_purchase,
-    # ecommerce.api.downgrade_learner_from_order).
+    # Pre-existing: only runs[0] is screened, so runs[1:] go unscreened for
+    # upgrade_audit_run_enrollments_for_program_purchase, the multi-run caller
+    # that doesn't skip the check.
     if skip_compliance_check:
         log.warning(
             "Skipping export compliance check for user=%s run=%s",
@@ -1062,12 +1065,15 @@ def _release_program_run_enrollments(user, program, run_enrollments, order_ids):
         if not audit_runs:
             return []
 
+        # A downgrade only takes access away, so export compliance doesn't
+        # apply (as for the ProgramEnrollment downgrade).
         downgraded_run_enrollments, _ = create_run_enrollments(
             user,
             audit_runs,
             mode=EDX_ENROLLMENT_AUDIT_MODE,
             change_status=ENROLL_CHANGE_STATUS_REFUNDED,
             keep_failed_enrollments=True,
+            skip_compliance_check=True,
             skip_country_block_check=True,
         )
     return downgraded_run_enrollments
