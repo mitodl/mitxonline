@@ -11,7 +11,7 @@ Both courses are live and have CMS pages. Their runs are open now (dates are set
 
 The program and each course are created only if nothing has their readable ID, so running the command again creates nothing. An existing program or course is skipped whole: its page, financial assistance form, run and product aren't checked or repaired. ``configure_tiers`` runs every time; it works on the current year's discounts, so in a new year it creates that year's discounts and expires the old ones.
 
-An instance seeded before the Demonstration Course moved to ``course-v1:OpenedX+DemoX`` still has the old ``course-v1:edX+DemoX``. Running the command there adds the new course as a second required course of DEDP, and the old one stays, still pointing at courseware the LMS doesn't have. Remove the old course by hand, or start from an empty database, to have only the new one.
+An instance seeded before the Demonstration Course moved to ``course-v1:OpenedX+DemoX`` still has the old ``course-v1:edX+DemoX``. Running the command there adds the new course as a second required course of DEDP, and the old one stays, still pointing at courseware the LMS doesn't have. Start from an empty database to have only the new one.
 
 The command only runs when ``MITX_ONLINE_ENVIRONMENT`` is ``local`` (ol-infrastructure local-dev) or ``dev`` (the default, e.g. docker compose). Deployed environments have the real DEDP program, and ``configure_tiers`` would replace its tiers.
 
