@@ -5914,12 +5914,19 @@ def test_add_product_to_basket_uses_the_saved_location(mocker, settings, user):
         [UserCalculatedLocation("IN", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
     )
     moved.save()
-    spy = mocker.spy(api_module, "locate_basket")
+    seen = []
+    real_locate = api_module.locate_basket
+
+    def locate_spy(request, basket):
+        seen.append(basket.location_country_code)
+        return real_locate(request, basket)
+
+    mocker.patch.object(api_module, "locate_basket", side_effect=locate_spy)
 
     add_product_to_basket(authed_request(user), stale, product)
 
-    # locate_basket saw the saved IN location, found US, and reported a move.
-    assert spy.spy_return is True
+    # locate_basket saw the saved IN location, not the stale instance's US.
+    assert seen == ["IN"]
 
 
 def test_tax_determination_cites_the_flag_version_it_evaluated(user):
@@ -5989,7 +5996,7 @@ def test_locate_basket_lookup_error(mocker, user, caplog):
     )
     basket = BasketFactory.create(user=user, located=False)
 
-    assert locate_basket(authed_request(user), basket) is False
+    locate_basket(authed_request(user), basket)
 
     basket.refresh_from_db()
     assert basket.location_source == GEOLOCATION_TYPE_NONE
@@ -6005,7 +6012,7 @@ def test_locate_basket_lookup_error_keeps_the_last_location(mocker, user):
         "location.api.determine_user_location", side_effect=RuntimeError("boom")
     )
 
-    assert locate_basket(authed_request(user), basket) is False
+    locate_basket(authed_request(user), basket)
 
     basket.refresh_from_db()
     assert basket.location_country_code == "IN"
@@ -6601,6 +6608,21 @@ def test_tax_records_keep_the_location_flag_version(user):
     assert basket.tax_location_flag_version == flag_version
 
 
+def test_assess_basket_tax_reads_the_shown_tax_under_the_lock(user, taxed_locale):
+    """
+    The tax a stale basket instance remembers isn't the tax that was shown: the
+    version saved while this request waited for the lock is.
+    """
+
+    basket = _located_basket(user)
+    BasketItemFactory.create(basket=basket)
+    stale = Basket.objects.get(pk=basket.pk)
+    assert _assess_tax(basket) is None
+    assert stale.tax_rate_version_id is None
+
+    assert _assess_tax(stale) == taxed_locale.current_version.pk
+
+
 def test_assess_basket_tax_rejects_unversioned_rate(user, taxed_locale):
     """A rate changed without a revision raises, as calculate_tax does."""
 
@@ -6612,3 +6634,23 @@ def test_assess_basket_tax_rejects_unversioned_rate(user, taxed_locale):
 
     with pytest.raises(TaxRateVersionError):
         _assess_tax(basket)
+
+
+def test_generate_checkout_payload_unversioned_rate_is_unavailable(
+    mocker, user, taxed_locale
+):
+    """A rate that can't be assessed refuses checkout, and creates no order."""
+
+    basket = _located_basket(user)
+    BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    TaxRate.objects.filter(pk=taxed_locale.pk).update(tax_rate=Decimal("20"))
+
+    payload = _checkout(mocker, user)
+
+    assert payload == {
+        "checkout_unavailable": True,
+        "error": USER_MSG_TYPE_PAYMENT_ERROR,
+    }
+    assert not PendingOrder.objects.filter(purchaser=user).exists()

@@ -25,7 +25,6 @@ from courses.constants import (
 )
 from courses.models import Course, CourseRun, Program, ProgramRun
 from ecommerce import models
-from ecommerce.api import establish_basket_for_request
 from ecommerce.constants import (
     CYBERSOURCE_CARD_TYPES,
     DISCOUNT_SOURCE_TYPES,
@@ -326,21 +325,6 @@ class ProductSerializer(BaseProductSerializer):
 
 class BasketItemSerializer(serializers.ModelSerializer):
     """BasketItem model serializer"""
-
-    def create(self, validated_data):
-        """Always add the item to the requester's own basket."""
-
-        request = self.context["request"]
-        product = validated_data.get("product")
-
-        # Lock the basket row so concurrent identical POSTs can't both insert.
-        with transaction.atomic():
-            basket = establish_basket_for_request(request, for_update=True)
-            item = BasketItem.objects.filter(basket=basket, product=product).first()
-            if item is None:
-                item = BasketItem.objects.create(basket=basket, product=product)
-
-        return item
 
     def update(self, instance, validated_data):
         """Change the item's product, under the basket lock to avoid duplicates."""

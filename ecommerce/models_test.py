@@ -702,8 +702,8 @@ def test_pending_order_from_same_product_is_fresh():
     assert first_order.reference_number != second_order.reference_number
 
 
-def test_pending_order_from_product_is_not_taxed():
-    """create_from_product doesn't tax the order: no location and no tax records."""
+def test_pending_order_from_product_is_not_taxed(taxed_locale):
+    """create_from_product doesn't tax the order, even where the user would be taxed."""
     user = UserFactory.create()
     with reversion.create_revision():
         product = ProductFactory.create(price=Decimal("100.00"))

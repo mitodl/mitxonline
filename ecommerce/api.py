@@ -136,6 +136,7 @@ from ecommerce.tasks import (
     perform_downgrade_from_order,
 )
 from ecommerce.tax import (
+    TaxRateVersionError,
     calculate_tax_from_version,
     current_version_for_rate,
     get_tax_determination_for_locations,
@@ -422,13 +423,6 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     # Anything fulfilled from here on got past the preflight duplicate checks.
     checkout_started_on = now_in_utc()
 
-    # Look the user up again, so the pre-flight checks (blocked countries) use
-    # where they are now.
-    _locate_basket_for_checkout(request, basket)
-
-    # Anything fulfilled from here on got past the preflight duplicate checks.
-    checkout_started_on = now_in_utc()
-
     preflight_error = _run_checkout_preflight(
         request,
         basket,
@@ -446,12 +440,9 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     # copied into the order. If the tax is not what the cart last showed, the
     # user goes back to the cart to see it: the new tax is saved as what they
     # were shown, so their next try goes through.
-    with transaction.atomic():
-        shown_tax = assess_basket_tax(request, basket)
-        if tax_error := _checkout_tax_error(basket, shown_tax):
-            return tax_error
-
-        order = PendingOrder.create_from_basket(basket, gateway_type=gateway_type)
+    order, error_payload = _assess_and_create_order(request, basket, gateway_type)
+    if error_payload:
+        return error_payload
     total_price = 0
 
     ip = get_client_ip(request)[0]
@@ -894,7 +885,7 @@ def _request_user_locations(request, basket: Basket):
     return cache[key]
 
 
-def locate_basket(request, basket: Basket) -> bool:
+def locate_basket(request, basket: Basket) -> None:
     """
     Determine where the user is and record it on their basket.
 
@@ -906,20 +897,14 @@ def locate_basket(request, basket: Basket) -> bool:
     Args:
     - request (HttpRequest): the current request
     - basket (Basket): the basket to locate
-
-    Returns:
-    - bool: whether the user was found somewhere else than the basket had them
-      (see basket_location_key)
     """
-
-    previous_location = basket_location_key(basket)
 
     locations = _request_user_locations(request, basket)
     if locations is None:
         if basket.location_determined_on is not None:
             # Keep where the user was last found, rather than flip to
             # "nowhere" (and to a different tax) because of a failed lookup.
-            return False
+            return
         locations = []
 
     basket.set_location(locations)
@@ -934,8 +919,6 @@ def locate_basket(request, basket: Basket) -> bool:
         basket.location_country_code or "unknown",
         basket.location_source,
     )
-
-    return basket_location_key(basket) != previous_location
 
 
 def basket_location_key(basket: Basket) -> tuple:
@@ -968,19 +951,35 @@ def basket_charges_user(basket: Basket) -> bool:
     return any(item.discounted_price > 0 for item in items)
 
 
-def _locate_basket_for_checkout(request, basket: Basket):
+def _assess_and_create_order(request, basket: Basket, gateway_type):
     """
-    Look the user up again at checkout, and record where they are.
+    Assess the basket's tax and create the pending order, under the basket lock.
 
-    Tax isn't worked out here: assess_basket_tax does that once the pre-flight
-    checks, which use the location, have run.
+    Returns:
+    - tuple[PendingOrder|None, dict|None]: the order, or None and the checkout
+      error payload when checkout can't go ahead
     """
 
-    # Hold the basket lock while the location is saved, so a concurrent cart
-    # read never sees a half-written location.
-    with transaction.atomic():
-        lock_basket(basket, refresh_location=True)
-        locate_basket(request, basket)
+    try:
+        with transaction.atomic():
+            shown_tax = assess_basket_tax(request, basket)
+            if tax_error := _checkout_tax_error(basket, shown_tax):
+                return None, tax_error
+
+            return (
+                PendingOrder.create_from_basket(basket, gateway_type=gateway_type),
+                None,
+            )
+    except TaxRateVersionError:
+        # A rate we can't tax on must stop the sale, with the same "try again
+        # later" answer as any other checkout we can't offer.
+        log.exception(
+            "Checkout refused for basket %s: couldn't assess its tax", basket.id
+        )
+        return None, {
+            "checkout_unavailable": True,
+            "error": USER_MSG_TYPE_PAYMENT_ERROR,
+        }
 
 
 def _checkout_tax_error(basket: Basket, expected_tax_version_id: int | None):
@@ -1054,8 +1053,9 @@ def add_product_to_basket(
 
     # Concurrent adds to the same basket take turns, hooks and all.
     with transaction.atomic():
-        # Another request may have moved the basket since it was loaded; the
-        # location hook compares with what's saved, not what this instance had.
+        # Another request may have moved the basket since it was loaded. Reload
+        # the saved location, so that if the lookup fails the location hook
+        # keeps the saved one rather than this instance's stale copy.
         lock_basket(basket, refresh_location=True)
 
         run_basket_pre_update_hooks(
@@ -1194,6 +1194,25 @@ def assess_basket_tax(request, basket: Basket) -> int | None:
                 )
 
     return shown_tax
+
+
+def assess_basket_tax_for_display(request, basket: Basket) -> None:
+    """
+    Assess the basket's tax where the user is only looking at the cart.
+
+    A rate that can't be taxed on (no version, or changed without a revision)
+    must stop checkout, but it shouldn't break every cart read in that
+    country. Here the failure is logged and the cart shows what was last
+    assessed; checkout calls assess_basket_tax itself and still refuses.
+    """
+
+    try:
+        assess_basket_tax(request, basket)
+    except TaxRateVersionError:
+        log.exception(
+            "Couldn't assess the tax on basket %s; showing the last assessment",
+            basket.id,
+        )
 
 
 ANONYMOUS_BASKET_SESSION_KEY = "anonymous_basket_id"

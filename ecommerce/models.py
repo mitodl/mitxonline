@@ -303,6 +303,8 @@ class Basket(TimestampedModel, UserLocationModel):
     )
     # What the user was last shown about their tax (see assess_basket_tax).
     # Kept here, not just on the items' tax records, so it outlasts the items.
+    # Only tax_rate_version feeds the checkout comparison. tax_assessed_on and
+    # tax_location_flag_version are kept as an audit trail of what was assessed.
     tax_assessed_on = models.DateTimeField(
         null=True,
         blank=True,

@@ -53,7 +53,7 @@ from courses.utils import is_uai_course_run, is_uai_program, is_xpro_course_run
 from ecommerce.api import (
     add_product_to_basket,
     apply_discount_to_basket,
-    assess_basket_tax,
+    assess_basket_tax_for_display,
     establish_basket,
     establish_basket_for_request,
     generate_checkout_payload,
@@ -220,7 +220,7 @@ class BasketViewSet(ReadOnlyModelViewSet):
         """Return the basket, taxed as the user is now."""
 
         basket = super().get_object()
-        assess_basket_tax(self.request, basket)
+        assess_basket_tax_for_display(self.request, basket)
         return basket
 
     def list(self, request, *args, **kwargs):
@@ -228,7 +228,7 @@ class BasketViewSet(ReadOnlyModelViewSet):
 
         queryset = self.filter_queryset(self.get_queryset())
         for basket in queryset:
-            assess_basket_tax(request, basket)
+            assess_basket_tax_for_display(request, basket)
         return super().list(request, *args, **kwargs)
 
 
@@ -301,7 +301,7 @@ def add_discount_to_basket(request):
         result = apply_discount_to_basket(basket, discount)
         if result == DiscountApplication.NOT_VALID:
             return not_found
-        assess_basket_tax(request, basket)
+        assess_basket_tax_for_display(request, basket)
         data = AddDiscountResponseSerializer(
             basket, context={"discount_result": result}
         ).data
@@ -411,14 +411,14 @@ def _create_basket_from_product(
 
     basket.refresh_from_db()
 
+    assess_basket_tax_for_display(request, basket)
+
     if checkout:
         return redirect(
             "checkout_interstitial_page"
             if request.user.is_authenticated
             else "checkout-anonymous"
         )
-
-    assess_basket_tax(request, basket)
 
     return Response(
         BasketWithProductSerializer(basket).data,
@@ -595,10 +595,10 @@ def create_basket_with_products(request):
 
     basket.refresh_from_db()
 
+    assess_basket_tax_for_display(request, basket)
+
     if checkout:
         return redirect("checkout_interstitial_page")
-
-    assess_basket_tax(request, basket)
 
     return Response(
         BasketWithProductSerializer(basket).data,

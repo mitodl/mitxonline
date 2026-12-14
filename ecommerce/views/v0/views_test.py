@@ -83,6 +83,7 @@ from ecommerce.models import (
     OrderStatus,
     RefundRequest,
     RefundRequestStatus,
+    TaxRate,
     UserDiscount,
 )
 from ecommerce.serializers import (
@@ -447,6 +448,84 @@ def test_get_basket_taxes_the_basket_as_the_user_is_now(
 
     assert resp.json()["tax_amount"] == "20.00"
     assert resp.json()["grand_total"] == "120.00"
+
+
+def test_get_basket_survives_an_unversioned_rate(user_drf_client, user, taxed_locale):
+    """
+    A rate changed without a revision doesn't break reading the cart: it shows
+    what was last assessed. Checkout is where it's refused.
+    """
+    basket = BasketFactory.create(user=user)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    url = reverse("v0:baskets_api-detail", args=[basket.id])
+    assert user_drf_client.get(url).json()["tax_amount"] == "18.00"
+    TaxRate.objects.filter(pk=taxed_locale.pk).update(tax_rate=Decimal(20))
+
+    resp = user_drf_client.get(url)
+
+    assert resp.status_code == 200
+    assert resp.json()["tax_amount"] == "18.00"
+
+
+def test_create_basket_from_product_survives_an_unversioned_rate(
+    user_drf_client, user, taxed_locale
+):
+    """The item is added, and the answer is a cart, when the rate can't be assessed."""
+    TaxRate.objects.filter(pk=taxed_locale.pk).update(tax_rate=Decimal(20))
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+
+    resp = user_drf_client.post(
+        reverse("v0:baskets_api-create_from_product", args=[product.id])
+    )
+
+    assert resp.status_code == 201
+    assert BasketItem.objects.filter(basket__user=user, product=product).exists()
+
+
+def test_create_basket_with_products_taxes_the_basket(user_drf_client, taxed_locale):
+    """Creating a basket from several products answers with it taxed."""
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+
+    resp = user_drf_client.post(
+        reverse("v0:baskets_api-create_with_products"),
+        data={"product_ids": [{"product_id": product.id, "quantity": 1}]},
+        format="json",
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["tax_amount"] == "18.00"
+    assert resp.json()["grand_total"] == "118.00"
+
+
+@pytest.mark.parametrize("endpoint", ["create_from_product", "create_with_products"])
+def test_basket_checkout_redirect_assesses_the_tax_first(
+    user_client, user, taxed_locale, endpoint
+):
+    """
+    Going straight to checkout records the tax the user is charged as the one
+    they were shown, so the first checkout isn't sent back to the cart.
+    """
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    if endpoint == "create_from_product":
+        url = reverse("v0:baskets_api-create_from_product", args=[product.id])
+        data = {"checkout": True}
+    else:
+        url = reverse("v0:baskets_api-create_with_products")
+        data = {
+            "product_ids": [{"product_id": product.id, "quantity": 1}],
+            "checkout": True,
+        }
+
+    resp = user_client.post(url, data=data, content_type="application/json")
+
+    assert resp.status_code == 302
+    basket = Basket.objects.get(user=user)
+    assert basket.tax_rate_version_id == taxed_locale.current_version.pk
 
 
 @pytest.mark.skip_nplusone_check

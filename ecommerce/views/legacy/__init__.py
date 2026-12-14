@@ -1410,8 +1410,8 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
                 {"type": USER_MSG_TYPE_DISCOUNT_INVALID},
             )
         if "location_changed" in checkout_payload:
-            # The basket was re-taxed for where the user is now; show them the
-            # new total before they pay it.
+            # The tax changed since the cart was shown (the user moved, or the
+            # rate changed); show them the new total before they pay it.
             return redirect_with_user_message(
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_LOCATION_CHANGED},
