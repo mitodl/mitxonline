@@ -7,7 +7,7 @@ from courses.serializers.v1.base import BaseCourseSerializer, BaseProgramSeriali
 from ecommerce.models import Discount
 from ecommerce.serializers import DiscountSerializer
 from flexiblepricing import models
-from flexiblepricing.api import discount_is_valid_q
+from flexiblepricing.api import discount_is_valid_q, is_discount_valid
 from users.serializers import UserSerializer
 
 
@@ -30,9 +30,7 @@ class FlexiblePriceTierSerializer(serializers.ModelSerializer):
         """
         Kept for API compatibility: a tier is current while its discount is valid.
         """
-        return models.FlexiblePriceTier.objects.filter(
-            discount_is_valid_q(), pk=instance.pk
-        ).exists()
+        return is_discount_valid(instance.discount)
 
     @extend_schema_field(BaseCourseSerializer)
     def get_courseware_object(self, instance):

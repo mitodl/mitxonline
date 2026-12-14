@@ -146,6 +146,16 @@ def discount_is_valid_q(prefix="discount__"):
     )
 
 
+def is_discount_valid(discount):
+    """
+    Python equivalent of discount_is_valid_q() for an already-loaded Discount.
+    """
+    now = datetime.now(ZoneInfo(TIME_ZONE))
+    return (discount.activation_date is None or discount.activation_date <= now) and (
+        discount.expiration_date is None or discount.expiration_date >= now
+    )
+
+
 def determine_tier_courseware(courseware, income):
     """
     Determines and returns the FlexiblePriceTier for a given income.
