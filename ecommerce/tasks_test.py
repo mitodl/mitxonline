@@ -1,18 +1,21 @@
+import logging
+
 import pytest
 import reversion
 import stripe
 from celery.exceptions import Retry
 from celery.utils.time import get_exponential_backoff_interval
 from django.conf import settings as django_settings
+from django.db import DatabaseError
 
 from ecommerce.factories import OrderFactory, ProductFactory
 from ecommerce.models import OrderStatus
 from ecommerce.serializers.serializers_test import create_order_receipt
 from ecommerce.tasks import (
     expire_cancelled_stripe_checkout,
-    perform_check_for_duplicate_discount_redemptions,
     perform_cull_anonymous_baskets,
     perform_cull_stale_pending_orders,
+    perform_discount_redemption_checks,
     perform_downgrade_from_order,
     perform_unenrollment_from_order,
 )
@@ -43,26 +46,53 @@ def test_perform_cull_stale_pending_orders_calls_api(mocker):
     mock_cull.assert_called_once()
 
 
-def test_perform_check_for_duplicate_discount_redemptions_runs_both_checks(mocker):
+def test_perform_discount_redemption_checks_runs_both_checks(mocker):
     """The task should run the duplicate-discount and double-spent-source checks"""
     mock_discounts = mocker.patch(
         "ecommerce.api.check_for_duplicate_discount_redemptions"
     )
     mock_sources = mocker.patch("ecommerce.api.check_for_double_spent_sources")
 
-    perform_check_for_duplicate_discount_redemptions()
+    perform_discount_redemption_checks()
 
     mock_discounts.assert_called_once_with()
     mock_sources.assert_called_once_with()
 
 
+@pytest.mark.parametrize(
+    "failing_check",
+    ["check_for_duplicate_discount_redemptions", "check_for_double_spent_sources"],
+)
+def test_perform_discount_redemption_checks_isolates_failures(
+    mocker, caplog, failing_check
+):
+    """A check that raises is logged, and the other check still runs"""
+    mocks = {
+        name: mocker.patch(f"ecommerce.api.{name}")
+        for name in (
+            "check_for_duplicate_discount_redemptions",
+            "check_for_double_spent_sources",
+        )
+    }
+    mocks[failing_check].side_effect = DatabaseError("connection lost")
+    mocks[failing_check].__name__ = failing_check
+
+    with caplog.at_level(logging.ERROR, logger="ecommerce.tasks"):
+        perform_discount_redemption_checks()
+
+    for mock in mocks.values():
+        mock.assert_called_once_with()
+    assert f"Discount redemption check {failing_check} failed" in caplog.text
+    assert "connection lost" in caplog.text
+
+
 def test_duplicate_redemption_check_is_scheduled():
     """Celery beat should queue the redemption checks, under a registered task name"""
-    task_name = django_settings.CELERY_BEAT_SCHEDULE[
-        "check-for-duplicate-discount-redemptions"
-    ]["task"]
+    task_name = django_settings.CELERY_BEAT_SCHEDULE["check-discount-redemptions"][
+        "task"
+    ]
 
-    assert task_name == perform_check_for_duplicate_discount_redemptions.name
+    assert task_name == perform_discount_redemption_checks.name
     assert task_name in app.tasks
 
 
