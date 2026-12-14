@@ -46,6 +46,7 @@ from rest_framework.viewsets import (
 from rest_framework_extensions.mixins import NestedViewSetMixin
 
 from b2b.api import is_product_courserun, is_product_program
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.models import (
     Course,
     CourseRun,
@@ -1140,20 +1141,21 @@ class CheckoutProductView(RedirectView):
             return None
         run = runs[0]
 
-        # Only a program the learner actually paid for counts - a verified
+        # Only a program the learner actually paid for counts - an upgraded
         # enrollment can also be set without a purchase (e.g. by staff), and
         # that shouldn't make the program's courses free.
         # order_by keeps this deterministic if the learner somehow holds more
-        # than one matching verified program enrollment (e.g. the course is
+        # than one matching upgraded program enrollment (e.g. the course is
         # in multiple programs) -- prefer the most recently created one.
         program_enrollment = (
             ProgramEnrollment.objects.filter(
                 user=self.request.user,
-                enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+                enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
                 active=True,
                 program__all_requirements__course=run.course,
                 program__id__in=PaidProgram.objects.filter(
-                    user=self.request.user
+                    user=self.request.user,
+                    order__state=OrderStatus.FULFILLED,
                 ).values_list("program__id", flat=True),
             )
             .distinct()

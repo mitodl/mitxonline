@@ -36,7 +36,10 @@ from courses.api import (
     deactivate_run_enrollment,
     downgrade_program_enrollment_and_verified_runs,
 )
-from courses.constants import ENROLL_CHANGE_STATUS_REFUNDED
+from courses.constants import (
+    ENROLL_CHANGE_STATUS_REFUNDED,
+    PROGRAM_ENROLLMENT_UPGRADE_MODE,
+)
 from courses.models import CourseRunEnrollment, Program
 from courses.utils import is_uai_course_run, is_xpro_course_run
 from ecommerce.constants import (
@@ -128,7 +131,7 @@ from main.constants import (
 from main.plugin_manager import get_plugin_manager
 from main.utils import parse_supplied_date
 from openedx.api import create_user
-from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
+from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE
 from openedx.tasks import create_user_from_id
 
 log = logging.getLogger(__name__)
@@ -2113,13 +2116,13 @@ def create_verified_program_discount(program):
 
 def _get_verified_program_course_run_product_and_discount(user, courserun, program):
     """
-    Validate a program-verified course run enrollment and return what's needed
+    Validate an upgraded-program course run enrollment and return what's needed
     to make its zero-value order.
 
     Args:
     - user: The learner.
     - courserun: The course run to purchase.
-    - program: The program the learner has a verified enrollment in.
+    - program: The program the learner has an upgraded enrollment in.
     Returns:
     - tuple of (Product, Discount): the run's active product and the program's
       internal discount
@@ -2132,9 +2135,9 @@ def _get_verified_program_course_run_product_and_discount(user, courserun, progr
     """
 
     if not program.enrollments.filter(
-        user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE, active=True
+        user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE, active=True
     ).exists():
-        msg = f"No verified enrollment for {user} for program {program}"
+        msg = f"No upgraded enrollment for {user} for program {program}"
         raise VerifiedProgramNoEnrollmentError(msg)
 
     # The program's internal discount prices whatever it is attached to, so
@@ -2164,7 +2167,7 @@ def _get_verified_program_course_run_product_and_discount(user, courserun, progr
 def create_verified_program_course_run_order(user, courserun, program):
     """
     Create a verified course run enrollment, backed by a zero-value order, for
-    a learner with a verified enrollment in the program.
+    a learner with an upgraded enrollment in the program.
 
     This is the same order create_verified_program_course_run_enrollment makes,
     but built straight from the run's product rather than through the user's
@@ -2223,7 +2226,7 @@ def create_verified_program_course_run_enrollment(request, courserun, program):
     Create a verified course run enrollment in a course that is associated with
     a program for the specified learner.
 
-    If the learner has a verified enrollment in the program, and they're enrolling
+    If the learner has an upgraded enrollment in the program, and they're enrolling
     in a course run that's for a course within the program, they'll need a
     matching verified enrollment in the course run too. We want verified
     enrollments to have corresponding orders within the system. So, this takes
