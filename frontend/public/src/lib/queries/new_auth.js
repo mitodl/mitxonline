@@ -28,23 +28,5 @@ export default {
       legal_address: legalAddress,
       user_profile:  userProfile
     }
-  }),
-
-  registerAdditionalDetailsMutation: (
-    name: string,
-    username: string,
-    legalAddress: LegalAddress,
-    userProfile: ?UserProfile,
-    next: ?string
-  ) => ({
-    ...DEFAULT_OPTIONS,
-    url:  "/api/profile/extra/",
-    body: {
-      name,
-      username,
-      legal_address: legalAddress,
-      user_profile:  userProfile,
-      next
-    }
   })
 }

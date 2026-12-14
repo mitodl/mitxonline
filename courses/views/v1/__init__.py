@@ -8,7 +8,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
-from django.db.models import Count, Prefetch, Q
+from django.db.models import Prefetch, Q
 from django.http import HttpResponse, HttpResponseRedirect
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
@@ -18,7 +18,6 @@ from mitol.olposthog.features import is_enabled
 from requests import ConnectionError as RequestsConnectionError
 from requests.exceptions import HTTPError
 from rest_framework import mixins, serializers, status, viewsets
-from rest_framework.decorators import permission_classes
 from rest_framework.exceptions import ValidationError
 from rest_framework.generics import GenericAPIView
 from rest_framework.permissions import IsAuthenticated
@@ -41,7 +40,6 @@ from courses.models import (
     Course,
     CourseRun,
     CourseRunEnrollment,
-    Department,
     LearnerProgramRecordShare,
     PaidCourseRun,
     PartnerSchool,
@@ -53,9 +51,10 @@ from courses.serializers.v1.courses import (
     CourseRunWithCourseSerializer,
     CourseWithCourseRunsSerializer,
 )
-from courses.serializers.v1.departments import DepartmentWithCountSerializer
 from courses.serializers.v1.programs import (
+    LearnerRecordNotFoundSerializer,
     LearnerRecordSerializer,
+    LearnerRecordShareRequestSerializer,
     PartnerSchoolSerializer,
     ProgramSerializer,
     UserProgramEnrollmentDetailSerializer,
@@ -663,6 +662,32 @@ def get_enrolled_program_or_404(user, program_id: int) -> Program:
     return enrollment.program
 
 
+class ListLearnerRecordsView(APIView):
+    """View to list the learner records for every program the user is enrolled in"""
+
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="learner_records_list",
+        description="List the user's learner records, one per enrolled program",
+        responses={200: LearnerRecordSerializer(many=True)},
+    )
+    def get(self, request):
+        """
+        Retrieve the learner record for each program the user is enrolled in.
+        """
+        programs = [
+            enrollment.program
+            for enrollment in ProgramEnrollment.objects.filter(
+                user=request.user
+            ).select_related("program")
+        ]
+        serializer = LearnerRecordSerializer(
+            programs, many=True, context={"request": request}
+        )
+        return Response(serializer.data)
+
+
 class GetLearnerRecordView(APIView):
     """View to get learner record by program ID"""
 
@@ -686,7 +711,8 @@ class LearnerRecordShareView(APIView):
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
-        request=PartnerSchoolSerializer,
+        operation_id="learner_record_share",
+        request=LearnerRecordShareRequestSerializer,
         responses={200: LearnerRecordSerializer},
     )
     def post(self, request, pk):
@@ -732,6 +758,7 @@ class RevokeLearnerRecordShareView(APIView):
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
+        operation_id="learner_record_revoke",
         request=None,  # No request body for this view
         responses={200: LearnerRecordSerializer},  # Specify the response serializer
     )
@@ -761,6 +788,10 @@ class LearnerRecordFromUUIDView(GenericAPIView):
     @extend_schema(
         operation_id="learner_record_retrieve_by_uuid",
         description="Get learner record using share UUID",
+        responses={
+            200: LearnerRecordSerializer,
+            404: LearnerRecordNotFoundSerializer,
+        },
     )
     def get(self, _, uuid):
         """
@@ -772,34 +803,9 @@ class LearnerRecordFromUUIDView(GenericAPIView):
         ).first()
 
         if record is None:
-            return Response([], status=status.HTTP_404_NOT_FOUND)
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
 
         serializer = self.get_serializer(
             record.program, context={"user": record.user, "anonymous_pull": True}
         )
         return Response(serializer.data)
-
-
-@permission_classes([])
-class DepartmentViewSet(viewsets.ReadOnlyModelViewSet):
-    """API view set for Departments"""
-
-    serializer_class = DepartmentWithCountSerializer
-
-    def get_queryset(self):
-        return Department.objects.annotate(
-            course_count=Count("courses"), program_count=Count("programs")
-        )
-
-    @extend_schema(
-        operation_id="departments_retrieve_v1",
-        description="Get department details - v1",
-    )
-    def retrieve(self, request, *args, **kwargs):
-        return super().retrieve(request, *args, **kwargs)
-
-    @extend_schema(
-        operation_id="departments_list_v1", description="List departments - v1"
-    )
-    def list(self, request, *args, **kwargs):
-        return super().list(request, *args, **kwargs)

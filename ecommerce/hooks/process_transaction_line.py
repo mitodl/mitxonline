@@ -31,7 +31,7 @@ def _create_courserun_enrollment(line) -> str | None:
         log.debug("Item purchased %s is not a course run, skipping", purchased_run)
         return None
 
-    create_run_enrollments(
+    enrollments, edx_enrolled = create_run_enrollments(
         line.order.purchaser,
         [purchased_run],
         mode=EDX_ENROLLMENT_VERIFIED_MODE,
@@ -42,7 +42,19 @@ def _create_courserun_enrollment(line) -> str | None:
         user=line.order.purchaser, course_run=purchased_run, order=line.order
     )
 
-    log.debug("Created course run enrollment for %s", purchased_run)
+    # With keep_failed_enrollments, an edX failure still returns the local
+    # enrollment (with edx_enrolled=False); only a failure to save the local
+    # record leaves it out of the list.
+    if enrollments:
+        log.info(
+            "Created course run enrollment: order=%s user=%s run=%s "
+            "mode=%s edx_enrolled=%s",
+            line.order.reference_number,
+            line.order.purchaser_id,
+            purchased_run.courseware_id,
+            EDX_ENROLLMENT_VERIFIED_MODE,
+            edx_enrolled,
+        )
 
 
 def _link_b2b_course_run_contracts(line) -> str | None:
@@ -114,7 +126,7 @@ def _create_program_enrollment(line) -> str | None:
         log.debug("Item purchased %s is not a program, skipping", purchased_program)
         return None
 
-    create_program_enrollments(
+    enrollments = create_program_enrollments(
         line.order.purchaser,
         [purchased_program],
         enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
@@ -124,11 +136,22 @@ def _create_program_enrollment(line) -> str | None:
         user=line.order.purchaser, program=purchased_program, order=line.order
     )
 
-    upgrade_audit_run_enrollments_for_program_purchase(
+    upgraded = upgrade_audit_run_enrollments_for_program_purchase(
         line.order.purchaser, purchased_program
     )
 
-    log.debug("Created program enrollment for %s", purchased_program)
+    # create_program_enrollments logs its own failures and leaves them out of
+    # the list it returns.
+    if enrollments:
+        log.info(
+            "Created program enrollment: order=%s user=%s program=%s mode=%s "
+            "upgraded_course_runs=%s",
+            line.order.reference_number,
+            line.order.purchaser_id,
+            purchased_program.readable_id,
+            EDX_ENROLLMENT_VERIFIED_MODE,
+            [enrollment.run.courseware_id for enrollment in upgraded],
+        )
 
 
 class CreateEnrollments:

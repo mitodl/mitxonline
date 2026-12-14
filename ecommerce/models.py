@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Iterable  # noqa: TC003
 from dataclasses import dataclass
@@ -28,7 +29,6 @@ from reversion.models import Version
 from viewflow import this
 from viewflow.fsm import State
 
-from compliance.exceptions import ExportComplianceError
 from courses.models import CourseRun, PaidCourseRun, Program
 from courses.utils import is_contract_order, is_uai_order, is_xpro_order
 from ecommerce.constants import (
@@ -154,10 +154,13 @@ class Basket(TimestampedModel):
 
     def has_user_blocked_products(self, user):
         """
-        Return true if any of the courses in the basket block user's country,
-        or the user failed the export compliance check.
+        Return true if any of the courses in the basket block user's country.
+
+        The export compliance check runs first, and its failures are raised
+        rather than reported as a country block, so callers can tell them apart.
 
         Raises:
+            ExportComplianceError: if the user failed the export compliance check
             ExportComplianceDataError: if the user's profile can't be checked
         """
         basket_items = self.basket_items.prefetch_related("product")
@@ -174,12 +177,9 @@ class Basket(TimestampedModel):
                 _verify_exports_compliance_for_enrollment,
             )
 
-            try:
-                _verify_exports_compliance_for_enrollment(
-                    user, basket_items[0].product.purchasable_object
-                )
-            except ExportComplianceError:
-                return True
+            _verify_exports_compliance_for_enrollment(
+                user, basket_items[0].product.purchasable_object
+            )
 
         return any(
             [  # noqa: C419
@@ -454,6 +454,37 @@ class Discount(TimestampedModel):
         blank=True,
         help_text="The B2B contract this enrollment code belongs to, if it is one.",
     )
+
+    PROGRAM_DISCOUNT_CODE_PATTERN = re.compile(
+        r"(?P<readable_id>.+)-"
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    )
+
+    @staticmethod
+    def make_program_discount_code(program_readable_id: str) -> str:
+        """
+        Make the code for a program's internal 100%-off discount (see
+        ecommerce.api.create_verified_program_discount).
+
+        The code is the program's readable_id, a dash and a UUID, so
+        program_readable_id_from_code can tell which program it belongs to.
+        """
+        return f"{program_readable_id}-{uuid.uuid4()}"
+
+    @classmethod
+    def program_readable_id_from_code(cls, discount_code: str) -> str | None:
+        """
+        The readable_id in a code make_program_discount_code made, or None
+        if the code doesn't have that form.
+
+        The whole code has to match (the readable_id, then a dash and a UUID,
+        and nothing else), so a hand-made "program-v1:MITx+DEDP-SPRING" code
+        isn't read as belonging to "program-v1:MITx+DEDP". Callers still have
+        to check the readable_id names a real program, and that the discount
+        is internal.
+        """
+        match = cls.PROGRAM_DISCOUNT_CODE_PATTERN.fullmatch(discount_code)
+        return match["readable_id"] if match else None
 
     class Meta:
         # A storage-layer backstop for the row-local clauses of
@@ -921,13 +952,22 @@ class OrderFlow:
         target=OrderStatus.REFUNDED,
         permission=this.is_approver,
     )
-    def refund(self, *, api_response_data: dict | None = None, **kwargs):
+    def refund(
+        self,
+        *,
+        api_response_data: dict | None = None,
+        send_email: bool = True,
+        **kwargs,
+    ):
         """
         Records the refund, and optionally attempts to unenroll the learner from
         the things they bought.
 
         Args:
             api_response_data (dict): In case of API response we will have the response data dictionary
+            send_email (bool): email the learner about the refund. Off when the
+                refund is a side effect of refunding another order, which sends
+                its own email.
             kwargs: Ideally it should have named parameters such as
             1- amount: that was refunded
             2- reason: for refunding the order
@@ -954,8 +994,9 @@ class OrderFlow:
             reason=reason,
         )
 
-        # Queue after commit so the worker can see the refund transaction.
-        transaction.on_commit(lambda: send_order_refund_email.delay(self.order.id))
+        if send_email:
+            # Queue after commit so the worker can see the refund transaction.
+            transaction.on_commit(lambda: send_order_refund_email.delay(self.order.id))
 
         return refund_transaction
 
@@ -1290,6 +1331,30 @@ class Order(TimestampedModel):
             for line in self.lines.all()
             if isinstance(line.purchased_object, CourseRun)
         ]
+
+    @property
+    def enrolled_paid_runs(self):
+        """
+        Return the CourseRuns whose enrollments this order's payment covers.
+
+        The order line stays fixed to the run bought at checkout, but the
+        PaidCourseRun moves to the new run on deferral, so both are included.
+        Runs also paid for by another fulfilled order are excluded so a refund
+        doesn't revoke a separately purchased seat.
+        """
+        runs = {run.id: run for run in self.purchased_runs}
+        for paid_run in self.paid_course_runs.select_related("course_run"):
+            runs.setdefault(paid_run.course_run_id, paid_run.course_run)
+        still_paid_run_ids = set(
+            PaidCourseRun.objects.filter(
+                user_id=self.purchaser_id,
+                course_run_id__in=runs,
+                order__state=OrderStatus.FULFILLED,
+            )
+            .exclude(order_id=self.pk)
+            .values_list("course_run_id", flat=True)
+        )
+        return [run for run_id, run in runs.items() if run_id not in still_paid_run_ids]
 
     @property
     def purchased_programs(self):
@@ -1682,17 +1747,6 @@ class Line(TimestampedModel):
         This is a price, not a receipt: an unpaid order still carries a value.
         """
         return self.discounted_unit_price.quantize(Decimal("0.01"))
-
-    def record_b2b_contract(self, contract):
-        """
-        Record the contract this line is bought under and save it.
-
-        Skips the write when the contract is unchanged.
-        """
-        contract_id = contract.id if contract else None
-        if self.b2b_contract_id != contract_id:
-            self.b2b_contract_id = contract_id
-            self.save(update_fields=["b2b_contract", "updated_on"])
 
     def record_discounted_unit_price(self):
         """

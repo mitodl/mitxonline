@@ -4,6 +4,7 @@ USER_MSG_COOKIE_MAX_AGE = 20
 USER_MSG_TYPE_ENROLLED = "enrolled"
 USER_MSG_TYPE_ENROLL_FAILED = "enroll-failed"
 USER_MSG_TYPE_ENROLL_BLOCKED = "enroll-blocked"
+USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED = "enroll-compliance-declined"
 USER_MSG_TYPE_ENROLL_DUPLICATED = "enroll-duplicated"
 USER_MSG_TYPE_COMPLETED_AUTH = "completed-auth"
 USER_MSG_TYPE_COURSE_NON_UPGRADABLE = "course-non-upgradable"
@@ -61,8 +62,6 @@ DISALLOWED_CURRENCY_TYPES = [
     DISALLOWED_CURRENCY_SYRIAN_POUND,
     DISALLOWED_CURRENCY_NORTH_KOREAN_WON,
 ]
-
-USER_REGISTRATION_FAILED_MSG = "Unable to register at this time, please try again later"
 
 # Maps the value of settings.ENVIRONMENT to the hostname for that environment's Learn instance
 ENV_TO_LEARN_HOSTNAME_MAP = {

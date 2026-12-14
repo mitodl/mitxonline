@@ -13,9 +13,12 @@ import pytest
 import requests
 import responses
 from django.contrib.auth import get_user_model
+from django.core.cache import cache, caches
 from django.core.exceptions import ImproperlyConfigured
 from edx_api.course_detail.models import CourseMode
 from edx_api.course_runs.exceptions import CourseRunAPIError
+from edx_api.enrollments import CourseEnrollmentsV2
+from edx_api.enrollments.models import Enrollments
 from freezegun import freeze_time
 from mitol.common.utils.datetime import now_in_utc
 from mitol.common.utils.user import _reformat_for_username, usernameify
@@ -34,7 +37,8 @@ from openedx.api import (
     ACCESS_TOKEN_HEADER_NAME,
     OPENEDX_AUTH_DEFAULT_TTL_IN_SECONDS,
     OPENEDX_NOTIFICATION_PREFERENCES_PATH,
-    OPENEDX_REGISTRATION_VALIDATION_PATH,
+    OPENEDX_OAUTH2_ACCESS_TOKEN_PATH,
+    _is_permanent_enrollment_failure,
     bulk_retire_edx_users,
     create_edx_auth_token,
     create_edx_user,
@@ -44,6 +48,7 @@ from openedx.api import (
     generate_unique_username,
     get_edx_api_client,
     get_edx_api_course_list_client,
+    get_edx_api_enrollments_client,
     get_edx_course_outline,
     get_edx_retirement_service_client,
     get_notification_preferences,
@@ -64,13 +69,14 @@ from openedx.api import (
     update_edx_user_name,
     update_edx_user_profile,
     update_notification_preference,
-    validate_username_email_with_edx,
 )
 from openedx.constants import (
     EDX_DEFAULT_ENROLLMENT_MODE,
     EDX_ENROLLMENT_AUDIT_MODE,
     EDX_ENROLLMENT_VERIFIED_MODE,
+    OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS,
     OPENEDX_ENROLLMENT_REPAIR_MAX_RETRIES,
+    OPENEDX_JWT_EXPIRY_MARGIN_SECONDS,
     OPENEDX_REPAIR_GRACE_PERIOD_MINS,
     OPENEDX_USERNAME_MAX_LEN,
     PLATFORM_EDX,
@@ -81,8 +87,8 @@ from openedx.exceptions import (
     EdxApiEmailSettingsErrorException,
     EdxApiEnrollErrorException,
     EdxApiNotificationPreferencesError,
-    EdxApiRegistrationValidationException,
     EdxApiUserUpdateError,
+    EdxEnrollmentsJwtError,
     NoEdxApiAuthError,
     OpenEdXOAuth2Error,
     OpenEdxUserMissingError,
@@ -192,30 +198,6 @@ def test_create_user_ignore_edx_failures_flag_disabled_raises(user, mocker, sett
 
     with pytest.raises(Exception, match="edX user creation failed"):
         create_user(user)
-
-
-def edx_username_validation_response_mock(username_exists, settings):
-    """
-    Adds a mocked response from the EdX username validation API.
-
-    Args:
-       username_exists (boolean): Determines whether the mocked response will indicate a matched EdX username (True), or not (False).
-       settings (pytest.fixture): Application settings.
-       user (str): The username being passed to the EdX username validation API.  This is required if username_exists is True.
-
-    """
-    if username_exists:
-        validation_decisions = {"username": ""}
-    else:
-        validation_decisions = {
-            "username": "It looks like this username is already taken"
-        }
-    responses.add(
-        responses.POST,
-        settings.OPENEDX_API_BASE_URL + OPENEDX_REGISTRATION_VALIDATION_PATH,
-        json={"validation_decisions": validation_decisions},
-        status=status.HTTP_200_OK,
-    )
 
 
 @responses.activate
@@ -504,7 +486,6 @@ def test_create_edx_user_conflict(  # noqa: PLR0913
         json=dict(success=True),  # noqa: C408
         status=status.HTTP_200_OK,
     )
-    edx_username_validation_response_mock(False, settings)  # noqa: FBT003
     cached_username = user.edx_username
 
     create_edx_user(user)
@@ -562,7 +543,6 @@ def test_create_edx_user_conflict_suggested_username_taken_locally(settings):
         json=dict(success=True),  # noqa: C408
         status=status.HTTP_200_OK,
     )
-    edx_username_validation_response_mock(False, settings)  # noqa: FBT003
 
     create_edx_user(user)
 
@@ -595,7 +575,7 @@ def test_generate_unique_username(base_username, expected_prefix):
 @responses.activate
 @pytest.mark.parametrize(
     "open_edx_user_record_exists,open_edx_user_record_has_been_synced",  # noqa: PT006
-    itertools.product([True, False], [True, False]),
+    list(itertools.product([True, False], [True, False])),
 )
 def test_create_edx_user_for_user_not_synced_with_edx(
     mocker,
@@ -626,31 +606,6 @@ def test_create_edx_user_for_user_not_synced_with_edx(
     assert user_created_in_edx is not (
         open_edx_user_record_exists and open_edx_user_record_has_been_synced
     )
-
-
-@responses.activate
-def test_validate_edx_username_conflict(settings, user):
-    """Test that validate_username_email_with_edx handles a username validation conflict"""
-    edx_username_validation_response_mock(True, settings)  # noqa: FBT003
-
-    assert validate_username_email_with_edx(user.edx_username, "example@mit.edu")
-
-
-@responses.activate
-def test_validate_edx_username_conflict(settings, user):  # noqa: F811
-    """Test that validate_username_email_with_edx raises an exception for non-200 response"""
-    responses.add(
-        responses.POST,
-        settings.OPENEDX_API_BASE_URL + OPENEDX_REGISTRATION_VALIDATION_PATH,
-        json={
-            "validation_decisions": {
-                "username": "It looks like this username is already taken"
-            }
-        },
-        status=status.HTTP_400_BAD_REQUEST,
-    )
-    with pytest.raises(EdxApiRegistrationValidationException):
-        validate_username_email_with_edx(user.edx_username, "example@mit.edu")
 
 
 @responses.activate
@@ -719,12 +674,6 @@ def test_update_edx_user_email(settings):
         responses.POST,
         f"{settings.OPENEDX_API_BASE_URL}/user_api/v1/account/registration/",
         json=dict(success=True),  # noqa: C408
-        status=status.HTTP_200_OK,
-    )
-    responses.add(
-        responses.POST,
-        settings.OPENEDX_API_BASE_URL + OPENEDX_REGISTRATION_VALIDATION_PATH,
-        json={"validation_decisions": {"username": ""}},
         status=status.HTTP_200_OK,
     )
 
@@ -1149,6 +1098,263 @@ def test_get_edx_api_course_list_client(mocker, settings, has_client_credentials
         mock_post.assert_not_called()
 
 
+@pytest.fixture
+def enrollments_v2_settings(settings):
+    """Configure the enrollments service worker, which switches enrollments to v2"""
+    settings.OPENEDX_API_BASE_URL = "http://example.com"
+    settings.OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_ID = "enrollments_client_id"
+    settings.OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_SECRET = (
+        "enrollments_client_secret"  # noqa: S105
+    )
+    cache.clear()
+    yield settings
+    cache.clear()
+
+
+def test_get_edx_api_enrollments_client_v1(mocker, settings):
+    """Without the enrollments service worker, enrollments use v1 and the static token"""
+    settings.OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_ID = None
+    settings.OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_SECRET = None
+    mock_post = mocker.patch("openedx.api.requests.post")
+    mock_service_client = mocker.patch("openedx.api.get_edx_api_service_client")
+
+    enrollments_client = get_edx_api_enrollments_client()
+
+    assert enrollments_client == mock_service_client.return_value.enrollments
+    mock_post.assert_not_called()
+
+
+def test_get_edx_api_enrollments_client_v2(mocker, enrollments_v2_settings):
+    """
+    With the enrollments service worker, enrollments use v2 with a
+    client-credentials JWT, which is reused until shortly before it expires
+    """
+    mock_resp = mocker.Mock()
+    mock_resp.json.return_value = {"access_token": "a_jwt", "expires_in": 3600}
+    mock_post = mocker.patch("openedx.api.requests.post", return_value=mock_resp)
+    mock_cache_set = mocker.spy(cache, "set")
+
+    clients = [get_edx_api_enrollments_client() for _ in range(2)]
+
+    mock_post.assert_called_once()
+    assert mock_post.call_args.kwargs["data"] == {
+        "grant_type": "client_credentials",
+        "client_id": "enrollments_client_id",
+        "client_secret": "enrollments_client_secret",
+        "token_type": "jwt",
+    }
+    assert mock_cache_set.call_args.args[1:] == (
+        "a_jwt",
+        3600 - OPENEDX_JWT_EXPIRY_MARGIN_SECONDS,
+    )
+    for enrollments_client in clients:
+        assert isinstance(enrollments_client, CourseEnrollmentsV2)
+        assert enrollments_client.base_url == "http://example.com"
+        assert enrollments_client.requester.headers["Authorization"] == "jwt a_jwt"
+
+
+@pytest.mark.parametrize(
+    ("method", "url", "body", "make_call"),
+    [
+        (
+            responses.POST,
+            CourseEnrollmentsV2.enrollment_url,
+            {},
+            lambda client: client.deactivate_enrollment(
+                "course-v1:a+b+c", username="u"
+            ),
+        ),
+        # A generator, so its request happens while the caller iterates
+        (
+            responses.GET,
+            CourseEnrollmentsV2.enrollment_list_url,
+            {"results": [], "next": None},
+            lambda client: list(client.get_enrollments(usernames=["u"])),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "second_attempt_status", [status.HTTP_200_OK, status.HTTP_401_UNAUTHORIZED]
+)
+@responses.activate
+def test_get_edx_api_enrollments_client_v2_rejected_jwt(  # noqa: PLR0913
+    enrollments_v2_settings, second_attempt_status, method, url, body, make_call
+):
+    """
+    When edX rejects the cached JWT, the enrollments client drops it and retries
+    the request once with a new one, which later requests reuse
+    """
+    token_url = f"http://example.com{OPENEDX_OAUTH2_ACCESS_TOKEN_PATH}"
+    for access_token in ("rejected_jwt", "fresh_jwt"):
+        responses.add(
+            responses.POST,
+            token_url,
+            json={"access_token": access_token, "expires_in": 3600},
+        )
+    url = f"http://example.com{url}"
+    for status_code in (
+        status.HTTP_401_UNAUTHORIZED,
+        second_attempt_status,
+        status.HTTP_200_OK,
+    ):
+        responses.add(method, url, json=body, status=status_code)
+
+    enrollments_client = get_edx_api_enrollments_client()
+    if second_attempt_status == status.HTTP_401_UNAUTHORIZED:
+        with pytest.raises(HTTPError):
+            make_call(enrollments_client)
+    else:
+        make_call(enrollments_client)
+        make_call(enrollments_client)
+
+    assert [
+        (
+            api_call.request.url.split("?")[0],
+            api_call.request.headers.get("Authorization"),
+        )
+        for api_call in responses.calls
+    ] == [
+        (token_url, None),
+        (url, "jwt rejected_jwt"),
+        (token_url, None),
+        (url, "jwt fresh_jwt"),
+        *(
+            [(url, "jwt fresh_jwt")]
+            if second_attempt_status == status.HTTP_200_OK
+            else []
+        ),
+    ]
+    assert cache.get("openedx_jwt:enrollments_client_id") == "fresh_jwt"
+
+
+def test_enroll_in_edx_course_runs_v2(mocker, enrollments_v2_settings):
+    """enroll_in_edx_course_runs uses one enrollments client for all the runs"""
+    user = UserFactory.create()
+    patched_enrollments_client = mocker.patch(
+        "openedx.api.get_edx_api_enrollments_client"
+    )
+    enrollments_client = patched_enrollments_client.return_value
+    enrollments_client.get_student_enrollments.return_value = Enrollments([])
+    enrollments_client.create_student_enrollment.return_value = mocker.Mock(
+        is_active=True
+    )
+    course_runs = CourseRunFactory.build_batch(2)
+
+    enroll_in_edx_course_runs(user, course_runs)
+
+    patched_enrollments_client.assert_called_once_with()
+    assert enrollments_client.create_student_enrollment.call_args_list == [
+        call(
+            course_run.courseware_id,
+            mode=EDX_DEFAULT_ENROLLMENT_MODE,
+            username=user.edx_username,
+            force_enrollment=True,
+        )
+        for course_run in course_runs
+    ]
+
+
+@pytest.mark.parametrize(
+    "token_error",
+    [
+        requests.exceptions.ReadTimeout(),
+        HTTPError(response=MockResponse("", status_code=status.HTTP_401_UNAUTHORIZED)),
+        KeyError("access_token"),
+    ],
+)
+def test_enroll_in_edx_course_runs_v2_token_failure(
+    mocker, enrollments_v2_settings, token_error
+):
+    """
+    A failed JWT request is raised as UnknownEdxApiEnrollException, which
+    enrollment callers handle and which does not count against the retry cap
+    """
+    user = UserFactory.create()
+    mocker.patch("openedx.api.get_edx_api_enrollments_client", side_effect=token_error)
+
+    with pytest.raises(UnknownEdxApiEnrollException) as exc_info:
+        enroll_in_edx_course_runs(user, CourseRunFactory.build_batch(2))
+
+    assert exc_info.value.base_exc is token_error
+    assert _is_permanent_enrollment_failure(exc_info.value) is False
+
+
+def test_unenroll_edx_course_run_v2(mocker, enrollments_v2_settings):
+    """unenroll_edx_course_run deactivates through the enrollments client"""
+    run_enrollment = CourseRunEnrollmentFactory.create(edx_enrolled=True)
+    patched_enrollments_client = mocker.patch(
+        "openedx.api.get_edx_api_enrollments_client"
+    )
+
+    deactivated = unenroll_edx_course_run(run_enrollment)
+
+    deactivate = patched_enrollments_client.return_value.deactivate_enrollment
+    deactivate.assert_called_once_with(
+        run_enrollment.run.courseware_id, username=run_enrollment.user.edx_username
+    )
+    assert deactivated == deactivate.return_value
+
+
+@pytest.mark.parametrize(
+    "token_error",
+    [
+        requests.exceptions.ReadTimeout(),
+        HTTPError(response=MockResponse("", status_code=status.HTTP_401_UNAUTHORIZED)),
+        KeyError("access_token"),
+    ],
+)
+def test_unenroll_edx_course_run_v2_token_failure(
+    mocker, enrollments_v2_settings, token_error
+):
+    """A failed JWT request is raised as UnknownEdxApiEnrollException, as when enrolling"""
+    run_enrollment = CourseRunEnrollmentFactory.create(edx_enrolled=True)
+    mocker.patch("openedx.api.get_edx_api_enrollments_client", side_effect=token_error)
+
+    with pytest.raises(UnknownEdxApiEnrollException) as exc_info:
+        unenroll_edx_course_run(run_enrollment)
+
+    assert exc_info.value.base_exc is token_error
+
+
+def _reject_jwt_and_fail_its_refresh(method, url, body):
+    """
+    Mock edX rejecting the first enrollments JWT, then refusing the request
+    for a new one
+    """
+    token_url = f"http://example.com{OPENEDX_OAUTH2_ACCESS_TOKEN_PATH}"
+    responses.add(
+        responses.POST,
+        token_url,
+        json={"access_token": "rejected_jwt", "expires_in": 3600},
+    )
+    responses.add(responses.POST, token_url, status=status.HTTP_401_UNAUTHORIZED)
+    responses.add(
+        method,
+        f"http://example.com{url}",
+        json=body,
+        status=status.HTTP_401_UNAUTHORIZED,
+    )
+
+
+@responses.activate
+def test_unenroll_edx_course_run_v2_jwt_refresh_failure(enrollments_v2_settings):
+    """
+    A failed request for a new JWT after edX rejects the cached one is raised
+    as UnknownEdxApiEnrollException, not as a 4xx from the enrollment call that
+    would count against the enrollment's retries
+    """
+    run_enrollment = CourseRunEnrollmentFactory.create(edx_enrolled=True)
+    _reject_jwt_and_fail_its_refresh(
+        responses.POST, CourseEnrollmentsV2.enrollment_url, {}
+    )
+
+    with pytest.raises(UnknownEdxApiEnrollException) as exc_info:
+        unenroll_edx_course_run(run_enrollment)
+
+    assert isinstance(exc_info.value.base_exc, EdxEnrollmentsJwtError)
+    assert _is_permanent_enrollment_failure(exc_info.value) is False
+
+
 @pytest.mark.parametrize(
     ("failure", "expected_level"),
     [
@@ -1393,7 +1599,7 @@ def test_enroll_pro_unknown_fail(settings, mocker, user):
 
 
 @pytest.mark.parametrize("exception_raised", [Exception("An error happened"), None])
-def test_retry_failed_edx_enrollments(mocker, exception_raised):
+def test_retry_failed_edx_enrollments(mocker, caplog, exception_raised):
     """
     Tests that retry_failed_edx_enrollments loops through enrollments that failed in edX
     and attempts to enroll them again
@@ -1408,9 +1614,22 @@ def test_retry_failed_edx_enrollments(mocker, exception_raised):
         side_effect=[None, exception_raised or None, None],
     )
     patched_log_exception = mocker.patch("openedx.api.log.exception")
-    successful_enrollments = retry_failed_edx_enrollments()
+    with caplog.at_level(logging.INFO):
+        successful_enrollments = retry_failed_edx_enrollments()
 
     assert patched_enroll_in_edx.call_count == len(failed_enrollments)
+    repaired_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Repaired edX enrollment:")
+    ]
+    assert len(repaired_lines) == len(successful_enrollments)
+    for enrollment in successful_enrollments:
+        assert any(
+            f"enrollment_id={enrollment.id} user={enrollment.user.id} "
+            f"run={enrollment.run.courseware_id}" in line
+            for line in repaired_lines
+        )
     assert len(successful_enrollments) == (3 if exception_raised is None else 2)
     assert patched_log_exception.called == bool(exception_raised)
     if exception_raised:
@@ -1607,7 +1826,7 @@ def test_retry_failed_edx_enrollments_dead_letters_at_max_retries(mocker):
 
 @pytest.mark.parametrize(
     "no_openedx_user,no_edx_auth",  # noqa: PT006
-    itertools.product([True, False], [True, False]),
+    list(itertools.product([True, False], [True, False])),
 )
 def test_repair_faulty_edx_user(mocker, no_openedx_user, no_edx_auth):
     """
@@ -1922,6 +2141,108 @@ def test_sync_enrollments_with_edx_missing(mocker, user):
     assert results == SyncResult()
 
 
+def test_sync_enrollments_with_edx_v2(mocker, enrollments_v2_settings, user):
+    """
+    With the v2 enrollment API, sync_enrollments_with_edx lists the user's
+    enrollments with the service worker's client instead of the user's own token
+    """
+    run = CourseRunFactory.create()
+    patched_user_client = mocker.patch("openedx.api.get_edx_api_client")
+    patched_enrollments_client = mocker.patch(
+        "openedx.api.get_edx_api_enrollments_client"
+    )
+    patched_enrollments_client.return_value.get_student_enrollments.return_value = (
+        mocker.Mock(enrollments={run.courseware_id: mocker.Mock(is_active=True)})
+    )
+
+    results = sync_enrollments_with_edx(user)
+
+    patched_user_client.assert_not_called()
+    patched_enrollments_client.return_value.get_student_enrollments.assert_called_once_with(
+        username=user.edx_username
+    )
+    assert [enrollment.run for enrollment in results.created] == [run]
+
+
+@pytest.mark.parametrize(
+    ("status_code", "skipped"),
+    [
+        (status.HTTP_429_TOO_MANY_REQUESTS, True),
+        (status.HTTP_503_SERVICE_UNAVAILABLE, False),
+    ],
+)
+def test_sync_enrollments_with_edx_v2_rate_limited(
+    mocker, enrollments_v2_settings, user, status_code, skipped
+):
+    """
+    With the v2 enrollment API, a rate-limited sync is skipped, since every
+    learner's sync shares the service user's throttle; other errors still raise
+    """
+    CourseRunEnrollmentFactory.create(user=user, active=True)
+    http_error = HTTPError(response=MockResponse("", status_code=status_code))
+    mocker.patch(
+        "openedx.api.get_edx_api_enrollments_client"
+    ).return_value.get_student_enrollments.side_effect = http_error
+
+    if skipped:
+        assert sync_enrollments_with_edx(user) == SyncResult()
+    else:
+        with pytest.raises(HTTPError):
+            sync_enrollments_with_edx(user)
+
+
+@pytest.mark.parametrize(
+    "token_error",
+    [
+        requests.exceptions.ConnectionError(),
+        HTTPError(response=MockResponse("", status_code=status.HTTP_401_UNAUTHORIZED)),
+        KeyError("access_token"),
+    ],
+)
+def test_sync_enrollments_with_edx_v2_token_failure(
+    mocker, enrollments_v2_settings, user, token_error
+):
+    """
+    With the v2 enrollment API, a failed JWT request is logged and the sync is
+    skipped, as when it is rate limited
+    """
+    CourseRunEnrollmentFactory.create(user=user, active=True)
+    mocker.patch("openedx.api.get_edx_api_enrollments_client", side_effect=token_error)
+    patched_log = mocker.patch("openedx.api.log")
+
+    assert sync_enrollments_with_edx(user) == SyncResult()
+    patched_log.exception.assert_called_once()
+
+
+@responses.activate
+def test_sync_enrollments_with_edx_v2_jwt_refresh_failure(
+    mocker, enrollments_v2_settings, user
+):
+    """
+    With the v2 enrollment API, a failed request for a new JWT after edX
+    rejects the cached one is logged and the sync is skipped
+    """
+    CourseRunEnrollmentFactory.create(user=user, active=True)
+    _reject_jwt_and_fail_its_refresh(
+        responses.GET, CourseEnrollmentsV2.enrollment_url, {}
+    )
+    patched_log = mocker.patch("openedx.api.log")
+
+    assert sync_enrollments_with_edx(user) == SyncResult()
+    patched_log.exception.assert_called_once()
+
+
+def test_sync_enrollments_with_edx_v2_not_synced(mocker, enrollments_v2_settings, user):
+    """With the v2 enrollment API, a user edX doesn't know yet is skipped without calling edX"""
+    user.openedx_users.update(has_been_synced=False)
+    patched_enrollments_client = mocker.patch(
+        "openedx.api.get_edx_api_enrollments_client"
+    )
+
+    assert sync_enrollments_with_edx(user) == SyncResult()
+    patched_enrollments_client.assert_not_called()
+
+
 def test_sync_enrollments_with_edx_not_synced(mocker, user):
     """sync_enrollments_with_edx returns an empty SyncResult without calling edX when client is None"""
     CourseRunEnrollmentFactory.create(user=user, active=True)
@@ -2087,6 +2408,64 @@ def test_existing_edx_enrollment(  # noqa: PLR0913
             )
             is None
         )
+
+
+@pytest.mark.parametrize(
+    ("edx_is_active", "edx_mode", "mode", "is_active", "found"),
+    [
+        (True, EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_AUDIT_MODE, True, True),
+        (False, EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_AUDIT_MODE, False, True),
+        (False, EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_AUDIT_MODE, True, False),
+        (True, EDX_ENROLLMENT_VERIFIED_MODE, EDX_ENROLLMENT_AUDIT_MODE, True, False),
+    ],
+)
+@responses.activate
+def test_existing_edx_enrollment_v2(  # noqa: PLR0913
+    enrollments_v2_settings, user, edx_is_active, edx_mode, mode, is_active, found
+):
+    """
+    Over v2, existing_edx_enrollment checks the learner's own enrollment list,
+    inactive enrollments included, rather than the always-throttled admin list
+    """
+    run_id = "course-v1:a+b+c"
+    responses.add(
+        responses.POST,
+        f"http://example.com{OPENEDX_OAUTH2_ACCESS_TOKEN_PATH}",
+        json={"access_token": "a_jwt", "expires_in": 3600},
+    )
+    responses.add(
+        responses.GET,
+        f"http://example.com{CourseEnrollmentsV2.enrollment_url}",
+        match=[
+            responses.matchers.query_param_matcher(
+                {"user": user.edx_username, "page_size": "100"}
+            )
+        ],
+        json={
+            "results": [
+                {
+                    "course_details": {"course_id": "course-v1:other+run+x"},
+                    "mode": mode,
+                    "is_active": is_active,
+                    "user": user.edx_username,
+                },
+                {
+                    "course_details": {"course_id": run_id},
+                    "mode": edx_mode,
+                    "is_active": edx_is_active,
+                    "user": user.edx_username,
+                },
+            ],
+            "next": None,
+        },
+    )
+
+    enrollment = existing_edx_enrollment(user, run_id, mode, is_active=is_active)
+
+    assert (enrollment is not None) is found
+    if found:
+        assert enrollment.course_id == run_id
+    assert responses.calls[-1].request.headers["Authorization"] == "jwt a_jwt"
 
 
 def test_bulk_retire_edx_users(mocker):
@@ -2979,3 +3358,10 @@ def test_sync_upgrade_deadline_propagates_edx_errors(mocker):
 
     with pytest.raises(HTTPError):
         sync_courserun_upgrade_deadline_to_edx(run)
+
+
+def test_redis_socket_timeout_outlasts_create_user_lock_wait():
+    """A socket timeout at or below the lock wait makes the lock's BLPOP raise TimeoutError instead of returning False"""
+    pool = caches["redis"].client.get_client().connection_pool
+
+    assert pool.make_connection().socket_timeout > OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS

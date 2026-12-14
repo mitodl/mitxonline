@@ -4,6 +4,8 @@ from unittest.mock import ANY
 
 import pytest
 from django.contrib.auth.models import AnonymousUser
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.utils.timezone import now
 from mitol.common.utils import now_in_utc
 from rest_framework.exceptions import ValidationError
@@ -622,6 +624,47 @@ def test_learner_record_serializer_highest_grade_selected(
     course_data = data["program"]["courses"][0]
 
     assert course_data["grade"]["grade"] == round(high_grade.grade, 2)
+
+
+def test_learner_record_serializer_query_count_independent_of_course_count(
+    program_with_empty_requirements,  # noqa: F811
+):
+    """Certificates, enrollments and grades are fetched in bulk, not per course."""
+    program = program_with_empty_requirements
+    user = UserFactory()
+
+    def add_courses(count):
+        for _ in range(count):
+            course = CourseFactory()
+            program.add_requirement(course)
+            run = CourseRunFactory(course=course)
+            CourseRunCertificateFactory(user=user, course_run=run)
+            CourseRunGradeFactory(user=user, course_run=run)
+            # a second course with no certificate takes the enrollment path
+            course = CourseFactory()
+            program.add_requirement(course)
+            run = CourseRunFactory(
+                course=course, certificate_available_date=now() - timedelta(days=1)
+            )
+            CourseRunEnrollmentFactory(
+                user=user, run=run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+            )
+            CourseRunGradeFactory(user=user, course_run=run)
+
+    def count_queries():
+        # a fresh instance so cached course/requirement data isn't reused
+        fresh = type(program).objects.get(pk=program.pk)
+        with CaptureQueriesContext(connection) as ctx:
+            LearnerRecordSerializer(fresh, context={"user": user}).data  # noqa: B018
+        return len(ctx)
+
+    add_courses(1)
+    count_queries()  # warm one-time caches so they don't count against either run
+    few = count_queries()
+    add_courses(3)
+    many = count_queries()
+
+    assert many == few
 
 
 def test_learner_record_serializer_sharing_and_partner_schools(

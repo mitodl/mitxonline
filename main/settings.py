@@ -39,7 +39,7 @@ from main.env import get_float
 from main.sentry import init_sentry
 from openapi.settings_spectacular import open_spectacular_settings
 
-VERSION = "2026.11.24.1"
+VERSION = "2026.12.10.1"
 
 log = logging.getLogger()
 
@@ -349,6 +349,9 @@ if ZEAL_ENABLE or ENVIRONMENT == "pytest":
 ZEAL_RAISE = False
 ZEAL_ALLOWLIST = []
 
+# django-object-actions 5.1 warns that its default changes to POST; pin today's behaviour
+DJANGO_OBJECT_ACTIONS_DEFAULT_HTTP_METHOD = "GET"
+
 # use a fast, insecure password hasher under pytest - tests don't need real hashing strength
 if ENVIRONMENT == "pytest":
     PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
@@ -460,12 +463,6 @@ AUTHENTICATION_BACKENDS = (
     "authentication.backends.apisix_remote_user_org.ApisixRemoteUserOrgBackend",
     "oauth2_provider.backends.OAuth2Backend",
     "django.contrib.auth.backends.ModelBackend",
-)
-
-AUTH_CHANGE_EMAIL_TTL_IN_MINUTES = get_int(
-    name="AUTH_CHANGE_EMAIL_TTL_IN_MINUTES",
-    default=60 * 24,
-    description="Expiry time for a change email request, default is 1440 minutes(1 day)",
 )
 
 # Disable the OIDC button on the signin screen.
@@ -777,6 +774,24 @@ LOGGING["handlers"]["mail_admins"] = {
 }
 LOGGING["loggers"]["django.request"]["handlers"].append("mail_admins")
 
+# django.template logs every failed template variable lookup at DEBUG with a full
+# traceback. Wagtail and Django admin templates rely on missing variables
+# rendering as empty, so letting this logger inherit DJANGO_LOG_LEVEL=DEBUG
+# floods the console. With DEBUG=True, structlog's rich traceback formatter also
+# renders every frame's locals, which slows each request to a crawl. Keep it
+# quiet by default; set DJANGO_TEMPLATE_LOG_LEVEL=DEBUG to see these lookups.
+# Applied in main.apps.RootConfig.ready(), because mitol-django-observability
+# re-runs dictConfig in its own ready() and resets any django.* child logger
+# configured here.
+DJANGO_TEMPLATE_LOG_LEVEL = get_string(
+    name="DJANGO_TEMPLATE_LOG_LEVEL",
+    default="INFO",
+    description=(
+        "The log level for django.template. DEBUG logs a traceback for every "
+        "missing template variable."
+    ),
+).upper()
+
 # server-status
 STATUS_TOKEN = get_string(
     name="STATUS_TOKEN", default="", description="Token to access the status API."
@@ -793,13 +808,6 @@ REACT_GA_DEBUG = get_bool(
     default=False,
     dev_only=True,
     description="Enable debug for react-ga, development only",
-)
-
-RECAPTCHA_SITE_KEY = get_string(
-    name="RECAPTCHA_SITE_KEY", default="", description="The ReCaptcha site key"
-)
-RECAPTCHA_SECRET_KEY = get_string(
-    name="RECAPTCHA_SECRET_KEY", default="", description="The ReCaptcha secret key"
 )
 
 USE_X_FORWARDED_HOST = get_bool(
@@ -1150,7 +1158,13 @@ CACHES = {
     "redis": {
         "BACKEND": "django_redis.cache.RedisCache",
         "LOCATION": CELERY_BROKER_URL,
-        "OPTIONS": {"CLIENT_CLASS": "django_redis.client.DefaultClient"},
+        "OPTIONS": {
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            # redis-py 8 defaults socket_timeout to 5s, which cuts off the BLPOP behind
+            # get_redis_lock().acquire(timeout=...); keep it above
+            # OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS.
+            "SOCKET_TIMEOUT": 10,
+        },
     },
     "durable": {
         "BACKEND": "django.core.cache.backends.db.DatabaseCache",
@@ -1249,6 +1263,19 @@ CYBERSOURCE_INQUIRY_LOG_NACL_ENCRYPTION_KEY = get_string(
     ),
 )
 
+EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS = get_int(
+    name="EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS",
+    default=12,
+    description=(
+        "Months a manual export compliance approval lets the learner enroll "
+        "in any course run or program without a new CyberSource check."
+    ),
+)
+if EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS < 1:
+    raise ImproperlyConfigured(
+        "EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS must be at least 1"  # noqa: EM101
+    )
+
 # mitol-django-common
 MITOL_COMMON_USER_FACTORY = "users.factories.UserFactory"
 
@@ -1258,7 +1285,7 @@ MITOL_MAIL_REPLY_TO_ADDRESS = MITX_ONLINE_REPLY_TO_ADDRESS
 MITOL_MAIL_MESSAGE_CLASSES = ["b2b.mail.EnrollmentCodeAssignmentMessage"]
 MITOL_MAIL_RECIPIENT_OVERRIDE = MAILGUN_RECIPIENT_OVERRIDE
 MITOL_MAIL_FORMAT_RECIPIENT_FUNC = "users.utils.format_recipient"
-MITOL_MAIL_ENABLE_EMAIL_DEBUGGER = get_bool(  # NOTE: this will override the legacy mail debugger defined in this project
+MITOL_MAIL_ENABLE_EMAIL_DEBUGGER = get_bool(
     name="MITOL_MAIL_ENABLE_EMAIL_DEBUGGER",
     default=False,
     description="Enable the mitol-mail email debugger",
@@ -1371,6 +1398,21 @@ OPENEDX_COURSES_SERVICE_WORKER_CLIENT_SECRET = get_string(
     name="OPENEDX_COURSES_SERVICE_WORKER_CLIENT_SECRET",
     default=OPENEDX_API_CLIENT_SECRET,
     description="OAuth2 client secret for retirement service worker",
+)
+
+OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_ID = get_string(
+    name="OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_ID",
+    default=None,
+    description=(
+        "OAuth2 client id whose client-credentials JWT manages enrollments through the "
+        "Open edX v2 enrollment API. The application's user must be global staff. When "
+        "unset, enrollments use the v1 API with OPENEDX_SERVICE_WORKER_API_TOKEN."
+    ),
+)
+OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_SECRET = get_string(
+    name="OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_SECRET",
+    default=None,
+    description="OAuth2 client secret for OPENEDX_ENROLLMENTS_SERVICE_WORKER_CLIENT_ID",
 )
 
 EDX_API_CLIENT_TIMEOUT = get_int(
@@ -1631,45 +1673,6 @@ DISABLE_USER_REPAIR_TASK = get_bool(
     name="DISABLE_USER_REPAIR_TASK",
     default=False,
     description="Disable the task so it no-ops",
-)
-
-EDX_MIGRATION_WAREHOUSE = get_string(
-    name="EDX_MIGRATION_WAREHOUSE",
-    default="trino",
-    description=(
-        "Which data platform warehouse migrate_edx_data reads from: trino "
-        "(TRINO_* settings) or starrocks (STARROCKS_* settings)"
-    ),
-)
-
-TRINO_HOST = get_string(
-    name="TRINO_HOST",
-    default=None,
-    description="Host URL for Trino server",
-)
-
-TRINO_PORT = get_int(
-    name="TRINO_PORT",
-    default=443,
-    description="Port number for Trino server",
-)
-
-TRINO_CATALOG = get_string(
-    name="TRINO_CATALOG",
-    default=None,
-    description="Catalog name for Trino queries",
-)
-
-TRINO_USER = get_string(
-    name="TRINO_USER",
-    default=None,
-    description="Username for Trino authentication",
-)
-
-TRINO_PASSWORD = get_string(
-    name="TRINO_PASSWORD",
-    default=None,
-    description="Password for Trino authentication",
 )
 
 STARROCKS_HOST = get_string(

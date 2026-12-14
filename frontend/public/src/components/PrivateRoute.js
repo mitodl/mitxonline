@@ -1,6 +1,6 @@
 // @flow
 import React, { type ComponentType } from "react"
-import { Route, Redirect } from "react-router-dom"
+import { Route } from "react-router-dom"
 import { connect } from "react-redux"
 import { compose } from "redux"
 import { createStructuredSelector } from "reselect"
@@ -25,11 +25,11 @@ export const PrivateRoute = ({
     <Route
       {...routeProps}
       render={props => {
-        return currentUser && currentUser.is_authenticated ? (
-          <Component {...props} />
-        ) : (
-          <Redirect to={generateLoginRedirectUrl()} />
-        )
+        if (currentUser && currentUser.is_authenticated) {
+          return <Component {...props} />
+        }
+        generateLoginRedirectUrl()
+        return null
       }}
     />
   )

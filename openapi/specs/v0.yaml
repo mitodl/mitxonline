@@ -259,7 +259,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CreateB2BEnrollment'
+                $ref: '#/components/schemas/CreateB2BEnrollmentError'
           description: ''
   /api/v0/b2b/manager/organizations/:
     get:
@@ -949,7 +949,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '409':
           content:
@@ -981,7 +981,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '502':
           content:
@@ -1017,9 +1017,15 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
         '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisioningDetail'
+          description: ''
+        '409':
           content:
             application/json:
               schema:
@@ -1096,7 +1102,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
     delete:
       operationId: b2b_provisioning_organizations_logo_destroy
@@ -1115,7 +1121,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProvisionedOrganization'
+                $ref: '#/components/schemas/ProvisionedOrganizationDetail'
           description: ''
   /api/v0/b2b/provisioning/organizations/{org_key}/onboarding/:
     post:
@@ -2331,8 +2337,14 @@ paths:
   /api/v0/baskets/add_discount/:
     post:
       operationId: baskets_add_discount_create
-      description: Creates or updates a basket for the current user, adding the discount
-        if valid.
+      description: 'Creates or updates a basket for the current user, adding the discount
+        if it''s valid for the basket and prices some item at or below what the basket''s
+        current discount charges for it. `discount_result` says which happened: `applied`,
+        or `not_better` when the basket keeps its current discount. `contract_code_kept`
+        means a basket item is tied to a B2B contract and the basket keeps that contract''s
+        code, whatever the submitted code would charge. A code that doesn''t exist
+        and a code that isn''t valid for the basket both get the same 404; a request
+        without `discount_code` gets a 400.'
       parameters:
       - in: query
         name: discount_code
@@ -2346,12 +2358,26 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/BasketWithProduct'
+                $ref: '#/components/schemas/AddDiscountResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddDiscountError'
+          description: ''
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddDiscountError'
           description: ''
   /api/v0/baskets/checkout/:
-    get:
-      operationId: baskets_checkout_retrieve
-      description: Returns the payload necessary to start the payment process.
+    post:
+      operationId: baskets_checkout_create
+      description: Creates a pending order from the user's basket and returns the
+        payload necessary to start the payment process. A basket that costs nothing
+        is fulfilled instead, and the response sets `no_checkout`.
       tags:
       - baskets
       responses:
@@ -2361,6 +2387,26 @@ paths:
               schema:
                 $ref: '#/components/schemas/CheckoutPayload'
           description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutError'
+          description: The checkout was refused; `error` says why.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutError'
+          description: The order was cancelled while its payment page was being opened,
+            by a newer checkout or by staff. Checking out again starts a new order.
+        '502':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutError'
+          description: Stripe couldn't be reached to close an earlier payment page,
+            so no new one was opened. Try again later.
   /api/v0/baskets/clear/:
     delete:
       operationId: baskets_clear_destroy
@@ -2444,91 +2490,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BasketWithProduct'
-          description: ''
-  /api/v0/change-emails/:
-    post:
-      operationId: change_emails_create
-      description: Viewset for creating and updating email change requests
-      tags:
-      - change-emails
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestCreateRequest'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestCreateRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestCreateRequest'
-        required: true
-      responses:
-        '201':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChangeEmailRequestCreate'
-          description: ''
-  /api/v0/change-emails/{code}/:
-    put:
-      operationId: change_emails_update
-      description: Viewset for creating and updating email change requests
-      parameters:
-      - in: path
-        name: code
-        schema:
-          type: string
-        required: true
-      tags:
-      - change-emails
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestUpdateRequest'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestUpdateRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestUpdateRequest'
-        required: true
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChangeEmailRequestUpdate'
-          description: ''
-    patch:
-      operationId: change_emails_partial_update
-      description: Viewset for creating and updating email change requests
-      parameters:
-      - in: path
-        name: code
-        schema:
-          type: string
-        required: true
-      tags:
-      - change-emails
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/PatchedChangeEmailRequestUpdateRequest'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/PatchedChangeEmailRequestUpdateRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/PatchedChangeEmailRequestUpdateRequest'
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChangeEmailRequestUpdate'
           description: ''
   /api/v0/countries/:
     get:
@@ -4229,6 +4190,8 @@ paths:
         This is to prevent issues with Open edX OAuth client that expect an edx_username to be present
       tags:
       - userinfo
+      security:
+      - {}
       responses:
         '200':
           content:
@@ -4262,6 +4225,8 @@ paths:
       description: User retrieve and update viewsets for the current user
       tags:
       - users
+      security:
+      - {}
       responses:
         '200':
           content:
@@ -4298,6 +4263,8 @@ paths:
       description: User retrieve and update viewsets for the current user
       tags:
       - users
+      security:
+      - {}
       responses:
         '200':
           content:
@@ -4368,6 +4335,61 @@ components:
       - Identity provider deleted
       - Contract variant set added
       - Contract variant set changed
+    AddDiscountError:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+      - error
+    AddDiscountResponse:
+      type: object
+      description: |-
+        The basket after a discount code was submitted, plus what happened to the
+        code. A code that isn't valid for the basket gets the same 404 as an
+        unknown code, so "not_valid" never appears here.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        user:
+          type: integer
+          nullable: true
+        anonymous_id:
+          type: string
+          format: uuid
+          nullable: true
+        basket_items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BasketItemWithProduct'
+          readOnly: true
+        total_price:
+          type: string
+          format: decimal
+          readOnly: true
+          description: Get total price of all items in basket before discounts
+        discounted_price:
+          type: string
+          format: decimal
+          readOnly: true
+          description: Get total price after any discounts are applied
+        discounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/BasketDiscountDetail'
+          readOnly: true
+        discount_result:
+          allOf:
+          - $ref: '#/components/schemas/DiscountResultEnum'
+          readOnly: true
+      required:
+      - basket_items
+      - discount_result
+      - discounted_price
+      - discounts
+      - id
+      - total_price
     AssignRevokeCodeRequestRequest:
       type: object
       description: Serializer for the assign_code request body.
@@ -4382,6 +4404,17 @@ components:
           maxLength: 255
       required:
       - email
+    B2BEnrollRequestFieldErrors:
+      type: object
+      properties:
+        program_id:
+          type: array
+          items:
+            type: string
+        contract_slug:
+          type: array
+          items:
+            type: string
     B2BEnrollRequestRequest:
       type: object
       description: |-
@@ -4399,6 +4432,31 @@ components:
         contract_slug:
           type: string
           description: The slug for the contract the user is in.
+    B2BEnrollRequestValidationError:
+      type: object
+      description: Default DRF is_valid(raise_exception=True) error shape for B2BEnrollRequestSerializer.
+      properties:
+        errors:
+          $ref: '#/components/schemas/B2BEnrollRequestFieldErrors'
+      required:
+      - errors
+    B2BEnrollmentFailure:
+      type: object
+      description: |-
+        A create_b2b_enrollment result that isn't a success, for the API docs.
+
+        Only result is always there. A b2b-error-requires-checkout result adds
+        price, and checkout_result when the checkout attempt itself failed.
+      properties:
+        result:
+          $ref: '#/components/schemas/ResultEnum'
+        price:
+          type: string
+          format: decimal
+        checkout_result:
+          $ref: '#/components/schemas/GenerateCheckoutPayload'
+      required:
+      - result
     BaseContractPage:
       type: object
       description: Simplified serializer for the ContractPage model.
@@ -4704,8 +4762,25 @@ components:
       properties:
         basket:
           type: integer
+          readOnly: true
         product:
           type: integer
+        id:
+          type: integer
+          readOnly: true
+      required:
+      - basket
+      - id
+      - product
+    BasketItemWithProduct:
+      type: object
+      properties:
+        basket:
+          type: integer
+        product:
+          allOf:
+          - $ref: '#/components/schemas/Product'
+          readOnly: true
         id:
           type: integer
           readOnly: true
@@ -4730,36 +4805,18 @@ components:
         basket_items:
           type: array
           items:
-            type: object
-            properties:
-              basket:
-                type: integer
-              product:
-                type: object
-                properties:
-                  id:
-                    type: integer
-                  price:
-                    type: number
-                  description:
-                    type: string
-                  is_active:
-                    type: boolean
-                  purchasable_object:
-                    type: object
-              id:
-                type: integer
+            $ref: '#/components/schemas/BasketItemWithProduct'
           readOnly: true
         total_price:
-          type: number
-          format: double
+          type: string
+          format: decimal
+          readOnly: true
           description: Get total price of all items in basket before discounts
-          readOnly: true
         discounted_price:
-          type: number
-          format: double
-          description: Get total price after any discounts are applied
+          type: string
+          format: decimal
           readOnly: true
+          description: Get total price after any discounts are applied
         discounts:
           type: array
           items:
@@ -4878,46 +4935,42 @@ components:
       - one-time
       - one-time-per-user
       - unlimited
-    ChangeEmailRequestCreate:
+    CheckoutError:
       type: object
-      description: Serializer for starting a user email change
+      description: Why a checkout was refused. Only error is always there.
       properties:
-        new_email:
+        error:
+          allOf:
+          - $ref: '#/components/schemas/ErrorEnum'
+          description: |-
+            Why the checkout was refused.
+
+            * `enroll-blocked` - enroll-blocked
+            * `enroll-compliance-declined` - enroll-compliance-declined
+            * `enroll-duplicated` - enroll-duplicated
+            * `course-non-upgradable` - course-non-upgradable
+            * `discount-invalid` - discount-invalid
+            * `b2b-error-missing-enrollment-code` - b2b-error-missing-enrollment-code
+            * `b2b-invalid-basket` - b2b-invalid-basket
+            * `basket-empty` - basket-empty
+            * `profile-incomplete` - profile-incomplete
+            * `payment-pending-processing` - payment-pending-processing
+            * `payment-error` - payment-error
+        order_id:
+          type: integer
+          description: With a payment-pending-processing error, the ID of the order
+            being paid for.
+        missing_fields:
+          type: array
+          items:
+            type: string
+          description: With a profile-incomplete error, the profile fields to fix.
+        reason_code:
           type: string
-          format: email
+          description: 'The support code: CS_700 with an enroll-compliance-declined
+            error, CS_701 with a profile-incomplete error.'
       required:
-      - new_email
-    ChangeEmailRequestCreateRequest:
-      type: object
-      description: Serializer for starting a user email change
-      properties:
-        new_email:
-          type: string
-          format: email
-          minLength: 1
-        password:
-          type: string
-          writeOnly: true
-          minLength: 1
-      required:
-      - new_email
-      - password
-    ChangeEmailRequestUpdate:
-      type: object
-      description: Serializer for confirming a user email change
-      properties:
-        confirmed:
-          type: boolean
-      required:
-      - confirmed
-    ChangeEmailRequestUpdateRequest:
-      type: object
-      description: Serializer for confirming a user email change
-      properties:
-        confirmed:
-          type: boolean
-      required:
-      - confirmed
+      - error
     CheckoutPayload:
       type: object
       description: Serializes the payload for the checkout data.
@@ -4942,38 +4995,14 @@ components:
         payload:
           readOnly: true
           default: {}
-          description: The data for the form.
+          description: The data for the form. Empty for a redirect.
         order_id:
           type: integer
           readOnly: true
-          default: 0
-          description: If the order was automatically completed, the ID of the new
-            order.
-        error:
-          allOf:
-          - $ref: '#/components/schemas/ErrorEnum'
-          readOnly: true
-          description: |-
-            Error message for the order, if there is one.
-
-            * `enroll-blocked` - enroll-blocked
-            * `enroll-duplicated` - enroll-duplicated
-            * `course-non-upgradable` - course-non-upgradable
-            * `discount-invalid` - discount-invalid
-            * `b2b-error-missing-enrollment-code` - b2b-error-missing-enrollment-code
-            * `b2b-invalid-basket` - b2b-invalid-basket
-            * `basket-empty` - basket-empty
-            * `profile-incomplete` - profile-incomplete
-        missing_fields:
-          type: array
-          items:
-            type: string
-          readOnly: true
-          description: With a profile-incomplete error, the profile fields to fix.
+          description: 'The ID of the order: already fulfilled if no_checkout is set,
+            otherwise pending until the payment goes through.'
       required:
-      - error
       - method
-      - missing_fields
       - no_checkout
       - order_id
       - payload
@@ -5373,6 +5402,79 @@ components:
       - code
       - name
       - states
+    CoursePage:
+      type: object
+      description: Course page model serializer
+      properties:
+        feature_image_src:
+          type: string
+          nullable: true
+          readOnly: true
+        page_url:
+          type: string
+          format: uri
+          readOnly: true
+        description:
+          type: string
+          description: Get cleaned description text.
+          readOnly: true
+        live:
+          type: boolean
+          readOnly: true
+        length:
+          type: string
+          nullable: true
+          description: Get cleaned length text.
+          readOnly: true
+        effort:
+          type: string
+          nullable: true
+          description: Get cleaned effort text.
+          readOnly: true
+        financial_assistance_form_url:
+          type: string
+          format: uri
+          readOnly: true
+        current_price:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,5}(?:\.\d{0,2})?$
+          readOnly: true
+          nullable: true
+          description: Get the current price of the course product.
+        instructors:
+          type: array
+          items: {}
+          description: Get instructor information
+          readOnly: true
+      required:
+      - current_price
+      - description
+      - effort
+      - feature_image_src
+      - financial_assistance_form_url
+      - instructors
+      - length
+      - live
+      - page_url
+    CourseProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        page:
+          allOf:
+          - $ref: '#/components/schemas/CoursePage'
+          readOnly: true
+          nullable: true
+      required:
+      - id
+      - page
+      - title
     CourseRunCloneStatusEnum:
       enum:
       - pending
@@ -5390,6 +5492,74 @@ components:
       - Cloning
       - Cloned
       - Failed
+    CourseRunProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/CourseRunPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          description: The title of the course. This value is synced automatically
+            with edX studio.
+          maxLength: 255
+        run_tag:
+          type: string
+          description: 'A string that identifies the set of runs that this run belongs
+            to (example: ''R2'')'
+          maxLength: 100
+        start_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The day the course begins. This value is synced automatically
+            with edX studio.
+        end_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day the course is active. This value is synced automatically
+            with edX studio.
+        course:
+          allOf:
+          - $ref: '#/components/schemas/CourseProductPurchasableObject'
+          readOnly: true
+        readable_id:
+          type: string
+        enrollment_start:
+          type: string
+          format: date-time
+          nullable: true
+          description: The first day students can enroll. This value is synced automatically
+            with edX studio.
+        enrollment_end:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day students can enroll. This value is synced automatically
+            with edX studio.
+        course_number:
+          type: string
+          description: |-
+            Returns:
+                str: Course number (last part of readable_id, after the final +)
+          readOnly: true
+      required:
+      - course
+      - course_number
+      - id
+      - readable_id
+      - run_tag
+      - title
+      - type
+    CourseRunPurchasableObjectTypeEnum:
+      type: string
+      enum:
+      - courserun
     CoursewareAddition:
       type: object
       description: What adding courseware to a contract did.
@@ -5433,6 +5603,11 @@ components:
       - order
       - price
       - result
+    CreateB2BEnrollmentError:
+      oneOf:
+      - $ref: '#/components/schemas/B2BEnrollmentFailure'
+      - $ref: '#/components/schemas/EnrollmentError'
+      - $ref: '#/components/schemas/B2BEnrollRequestValidationError'
     CreateBasketWithProductIDRequest:
       type: object
       description: Defines the schema for a product ID and quantity in the CreateBasketWithProductsSerializer.
@@ -5847,6 +6022,20 @@ components:
       - redeemed_by
       - redeemed_discount
       - redeemed_order
+    DiscountResultEnum:
+      enum:
+      - applied
+      - not_better
+      - contract_code_kept
+      type: string
+      description: |-
+        * `applied` - applied
+        * `not_better` - not_better
+        * `contract_code_kept` - contract_code_kept
+      x-enum-descriptions:
+      - applied
+      - not_better
+      - contract_code_kept
     DiscountSource:
       type: object
       description: The prior purchase a discount credits.
@@ -5926,9 +6115,28 @@ components:
       - clicked
       - failed
       - pending
+    EnrollmentError:
+      type: object
+      description: |-
+        Body of a courses.exceptions.EnrollmentError, for the API docs.
+
+        reason_code and missing_fields are only there when the cause declares
+        them (e.g. CS_700 for a compliance decline, CS_701 for profile fields).
+      properties:
+        detail:
+          type: string
+        reason_code:
+          type: string
+        missing_fields:
+          type: array
+          items:
+            type: string
+      required:
+      - detail
     ErrorEnum:
       enum:
       - enroll-blocked
+      - enroll-compliance-declined
       - enroll-duplicated
       - course-non-upgradable
       - discount-invalid
@@ -5936,9 +6144,12 @@ components:
       - b2b-invalid-basket
       - basket-empty
       - profile-incomplete
+      - payment-pending-processing
+      - payment-error
       type: string
       description: |-
         * `enroll-blocked` - enroll-blocked
+        * `enroll-compliance-declined` - enroll-compliance-declined
         * `enroll-duplicated` - enroll-duplicated
         * `course-non-upgradable` - course-non-upgradable
         * `discount-invalid` - discount-invalid
@@ -5946,8 +6157,11 @@ components:
         * `b2b-invalid-basket` - b2b-invalid-basket
         * `basket-empty` - basket-empty
         * `profile-incomplete` - profile-incomplete
+        * `payment-pending-processing` - payment-pending-processing
+        * `payment-error` - payment-error
       x-enum-descriptions:
       - enroll-blocked
+      - enroll-compliance-declined
       - enroll-duplicated
       - course-non-upgradable
       - discount-invalid
@@ -5955,6 +6169,8 @@ components:
       - b2b-invalid-basket
       - basket-empty
       - profile-incomplete
+      - payment-pending-processing
+      - payment-error
     ExpiredEnrollmentCode:
       type: object
       description: An unused enrollment code taken out of a contract.
@@ -6545,6 +6761,93 @@ components:
       - quantity
       - total_price
       - unit_price
+    LineCourse:
+      type: object
+      description: |-
+        The course of a purchased run, without its CMS page. `readable_id` matches
+        what a program line carries, and is what a client needs to build the
+        course's product page URL.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        readable_id:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 255
+      required:
+      - id
+      - readable_id
+      - title
+    LineCourseRun:
+      type: object
+      description: A purchased course run, with its course but not the course's CMS
+        page.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/CourseRunPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          description: The title of the course. This value is synced automatically
+            with edX studio.
+          maxLength: 255
+        run_tag:
+          type: string
+          description: 'A string that identifies the set of runs that this run belongs
+            to (example: ''R2'')'
+          maxLength: 100
+        start_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The day the course begins. This value is synced automatically
+            with edX studio.
+        end_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day the course is active. This value is synced automatically
+            with edX studio.
+        course:
+          allOf:
+          - $ref: '#/components/schemas/LineCourse'
+          readOnly: true
+        readable_id:
+          type: string
+        enrollment_start:
+          type: string
+          format: date-time
+          nullable: true
+          description: The first day students can enroll. This value is synced automatically
+            with edX studio.
+        enrollment_end:
+          type: string
+          format: date-time
+          nullable: true
+          description: The last day students can enroll. This value is synced automatically
+            with edX studio.
+        course_number:
+          type: string
+          description: |-
+            Returns:
+                str: Course number (last part of readable_id, after the final +)
+          readOnly: true
+      required:
+      - course
+      - course_number
+      - id
+      - readable_id
+      - run_tag
+      - title
+      - type
     LineProduct:
       type: object
       description: A line's product and the courseware it bought, without the CMS
@@ -6563,66 +6866,49 @@ components:
           type: boolean
           description: Controls visibility of the product in the app.
         purchasable_object:
-          oneOf:
-          - type: object
-            properties:
-              id:
-                type: integer
-              run_tag:
-                type: string
-              start_date:
-                type: string
-                format: date-time
-              end_date:
-                type: string
-                format: date-time
-          - type: object
-            properties:
-              id:
-                type: integer
-              title:
-                type: string
-              run_tag:
-                type: string
-              start_date:
-                type: string
-                format: date-time
-              end_date:
-                type: string
-                format: date-time
-              course:
-                type: object
-                properties:
-                  id:
-                    type: integer
-                  title:
-                    type: string
-                  readable_id:
-                    type: string
-              readable_id:
-                type: string
-              enrollment_start:
-                type: string
-                format: date-time
-              enrollment_end:
-                type: string
-                format: date-time
-              course_number:
-                type: string
-          - type: object
-            properties:
-              id:
-                type: integer
-              title:
-                type: string
-              readable_id:
-                type: string
+          allOf:
+          - $ref: '#/components/schemas/LineProductPurchasableObject'
           readOnly: true
+          nullable: true
       required:
       - description
       - id
       - price
       - purchasable_object
+    LineProductPurchasableObject:
+      oneOf:
+      - $ref: '#/components/schemas/ProgramRunProductPurchasableObject'
+      - $ref: '#/components/schemas/LineCourseRun'
+      - $ref: '#/components/schemas/LineProgram'
+      discriminator:
+        propertyName: type
+        mapping:
+          programrun: '#/components/schemas/ProgramRunProductPurchasableObject'
+          courserun: '#/components/schemas/LineCourseRun'
+          program: '#/components/schemas/LineProgram'
+    LineProgram:
+      type: object
+      description: A purchased program, without its CMS page.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/ProgramPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        readable_id:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 255
+      required:
+      - id
+      - readable_id
+      - title
+      - type
     ManagerContractDetail:
       type: object
       description: Serializer for detailed contract view with statistics.
@@ -7990,12 +8276,6 @@ components:
             type: string
       required:
       - config
-    PatchedChangeEmailRequestUpdateRequest:
-      type: object
-      description: Serializer for confirming a user email change
-      properties:
-        confirmed:
-          type: boolean
     PatchedDiscountProductRequest:
       type: object
       properties:
@@ -8203,6 +8483,15 @@ components:
           items:
             type: string
             minLength: 1
+        org_key_prefix:
+          description: Courseware ID prefix. Changeable only until the organization
+            has a contract run; blank means no prefix.
+          oneOf:
+          - type: string
+            pattern: ^[A-Za-z0-9_.\-]+$
+            maxLength: 30
+          - type: string
+            maxLength: 0
     PatchedUserDiscountMetaRequest:
       type: object
       description: Serializes UserDiscount but only allows depth = 1
@@ -8215,23 +8504,9 @@ components:
       type: object
       description: Serializer for users
       properties:
-        username:
-          type: string
-          nullable: true
-          minLength: 1
-          maxLength: 30
         name:
           type: string
           maxLength: 255
-        email:
-          type: string
-          format: email
-          nullable: true
-          minLength: 1
-        password:
-          type: string
-          writeOnly: true
-          minLength: 1
         legal_address:
           allOf:
           - $ref: '#/components/schemas/LegalAddressRequest'
@@ -8240,9 +8515,6 @@ components:
           allOf:
           - $ref: '#/components/schemas/UserProfileRequest'
           nullable: true
-        is_active:
-          type: boolean
-          default: true
     PatchedV0DiscountRequest:
       type: object
       description: Serializes a discount.
@@ -8332,63 +8604,10 @@ components:
           type: boolean
           description: Controls visibility of the product in the app.
         purchasable_object:
-          oneOf:
-          - type: object
-            properties:
-              id:
-                type: integer
-              run_tag:
-                type: string
-              start_date:
-                type: string
-                format: date-time
-              end_date:
-                type: string
-                format: date-time
-          - type: object
-            properties:
-              id:
-                type: integer
-              title:
-                type: string
-              run_tag:
-                type: string
-              start_date:
-                type: string
-                format: date-time
-              end_date:
-                type: string
-                format: date-time
-              course:
-                type: object
-                properties:
-                  id:
-                    type: integer
-                  title:
-                    type: string
-                  page:
-                    type: object
-              readable_id:
-                type: string
-              enrollment_start:
-                type: string
-                format: date-time
-              enrollment_end:
-                type: string
-                format: date-time
-              course_number:
-                type: string
-          - type: object
-            properties:
-              id:
-                type: integer
-              title:
-                type: string
-              readable_id:
-                type: string
-              page:
-                type: object
+          allOf:
+          - $ref: '#/components/schemas/ProductPurchasableObject'
           readOnly: true
+          nullable: true
       required:
       - description
       - id
@@ -8420,6 +8639,17 @@ components:
       - id
       - price
       - product_flexible_price
+    ProductPurchasableObject:
+      oneOf:
+      - $ref: '#/components/schemas/ProgramRunProductPurchasableObject'
+      - $ref: '#/components/schemas/CourseRunProductPurchasableObject'
+      - $ref: '#/components/schemas/ProgramProductPurchasableObject'
+      discriminator:
+        propertyName: type
+        mapping:
+          programrun: '#/components/schemas/ProgramRunProductPurchasableObject'
+          courserun: '#/components/schemas/CourseRunProductPurchasableObject'
+          program: '#/components/schemas/ProgramProductPurchasableObject'
     ProductRequest:
       type: object
       description: Serializes a product, including the purchasable object.
@@ -8437,6 +8667,125 @@ components:
       required:
       - description
       - price
+    ProgramPage:
+      type: object
+      description: Program page model serializer
+      properties:
+        feature_image_src:
+          type: string
+          nullable: true
+          readOnly: true
+        page_url:
+          type: string
+          format: uri
+          readOnly: true
+        financial_assistance_form_url:
+          type: string
+          format: uri
+          readOnly: true
+        description:
+          type: string
+          description: The description shown on the product page.
+          readOnly: true
+        live:
+          type: boolean
+          readOnly: true
+        include_in_learn_catalog:
+          type: boolean
+          nullable: true
+          description: If true, Learn should include this in its catalog.
+        length:
+          type: string
+          description: A short description indicating how long it takes to complete
+            (e.g. '4 weeks').
+          maxLength: 50
+        effort:
+          type: string
+          nullable: true
+          description: A short description indicating how much effort is required
+            (e.g. 1-3 hours per week).
+          maxLength: 100
+        price:
+          type: string
+          nullable: true
+          description: Get the price text from the program page.
+          readOnly: true
+        list_price:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          readOnly: true
+          nullable: true
+      required:
+      - description
+      - feature_image_src
+      - financial_assistance_form_url
+      - list_price
+      - live
+      - page_url
+      - price
+    ProgramProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/ProgramPurchasableObjectTypeEnum'
+          readOnly: true
+        title:
+          type: string
+          maxLength: 255
+        readable_id:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 255
+        page:
+          allOf:
+          - $ref: '#/components/schemas/ProgramPage'
+          readOnly: true
+          nullable: true
+      required:
+      - id
+      - page
+      - readable_id
+      - title
+      - type
+    ProgramPurchasableObjectTypeEnum:
+      type: string
+      enum:
+      - program
+    ProgramRunProductPurchasableObject:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        type:
+          allOf:
+          - $ref: '#/components/schemas/ProgramRunPurchasableObjectTypeEnum'
+          readOnly: true
+        run_tag:
+          type: string
+          pattern: ^[\w\-+:\.]+$
+          maxLength: 10
+        start_date:
+          type: string
+          format: date-time
+          nullable: true
+        end_date:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+      - id
+      - run_tag
+      - type
+    ProgramRunPurchasableObjectTypeEnum:
+      type: string
+      enum:
+      - programrun
     ProvisionedContract:
       type: object
       description: A contract as the staff contract API sees it.
@@ -8611,6 +8960,93 @@ components:
             $ref: '#/components/schemas/OrganizationIdentityProvider'
           readOnly: true
       required:
+      - description
+      - domains
+      - id
+      - identity_providers
+      - logo
+      - name
+      - onboarding
+      - org_key
+      - org_key_prefix
+      - redirect_url
+      - slug
+      - sso_organization_id
+    ProvisionedOrganizationDetail:
+      type: object
+      description: |-
+        One organization, with whether its courseware ID prefix is locked.
+
+        contract_runs_exist costs two queries, so the list leaves it out.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        name:
+          type: string
+          readOnly: true
+          description: The name of the organization
+        org_key:
+          type: string
+          readOnly: true
+          description: The short key used for the organization (for edX).
+        org_key_prefix:
+          type: string
+          readOnly: true
+          description: Prepended to the org key in courseware IDs, e.g. UAI_. Blank
+            means no prefix.
+        description:
+          type: string
+          readOnly: true
+          description: Any useful extra information about the organization
+        logo:
+          type: string
+          format: uri
+          nullable: true
+          readOnly: true
+          description: The organization's logo. Will be displayed in the app in various
+            places.
+        slug:
+          type: string
+          readOnly: true
+          description: The name of the page as it will appear in URLs e.g http://domain.com/blog/[my-slug]/
+          pattern: ^[-\w]+$
+        sso_organization_id:
+          type: string
+          format: uuid
+          readOnly: true
+          nullable: true
+          title: Organization SSO ID
+          description: The UUID for the organization in the SSO provider.
+        domains:
+          type: array
+          items:
+            type: string
+          nullable: true
+          description: Return the organization's Keycloak domains, if they were fetched.
+          readOnly: true
+        redirect_url:
+          type: string
+          nullable: true
+          description: Return the organization's Keycloak redirect URL, if it was
+            fetched.
+          readOnly: true
+        onboarding:
+          allOf:
+          - $ref: '#/components/schemas/OrganizationOnboarding'
+          readOnly: true
+        identity_providers:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationIdentityProvider'
+          readOnly: true
+        contract_runs_exist:
+          type: boolean
+          readOnly: true
+          description: Whether course runs have been added to the organization's contracts,
+            which locks org_key_prefix.
+      required:
+      - contract_runs_exist
       - description
       - domains
       - id
@@ -9125,6 +9561,7 @@ components:
           readOnly: true
         username:
           type: string
+          readOnly: true
           nullable: true
           maxLength: 30
         name:
@@ -9133,6 +9570,7 @@ components:
         email:
           type: string
           format: email
+          readOnly: true
           nullable: true
         legal_address:
           allOf:
@@ -9177,7 +9615,7 @@ components:
           readOnly: true
         is_active:
           type: boolean
-          default: true
+          readOnly: true
         b2b_organizations:
           type: array
           items:
@@ -9198,9 +9636,11 @@ components:
       - b2b_organizations
       - compliance_missing_fields
       - created_on
+      - email
       - global_id
       - grants
       - id
+      - is_active
       - is_anonymous
       - is_authenticated
       - is_editor
@@ -9208,6 +9648,7 @@ components:
       - is_superuser
       - legal_address
       - updated_on
+      - username
     UserContractPage:
       type: object
       description: |-
@@ -9594,23 +10035,9 @@ components:
       type: object
       description: Serializer for users
       properties:
-        username:
-          type: string
-          nullable: true
-          minLength: 1
-          maxLength: 30
         name:
           type: string
           maxLength: 255
-        email:
-          type: string
-          format: email
-          nullable: true
-          minLength: 1
-        password:
-          type: string
-          writeOnly: true
-          minLength: 1
         legal_address:
           allOf:
           - $ref: '#/components/schemas/LegalAddressRequest'
@@ -9619,9 +10046,6 @@ components:
           allOf:
           - $ref: '#/components/schemas/UserProfileRequest'
           nullable: true
-        is_active:
-          type: boolean
-          default: true
       required:
       - legal_address
     V0Discount:

@@ -1,9 +1,9 @@
 import json
 import ssl
-from datetime import UTC
+from collections import Counter
+from datetime import UTC, datetime
 
 import pymysql
-import trino.dbapi
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.management.base import BaseCommand, CommandError
@@ -12,7 +12,6 @@ from django.db.models import Q
 from django.db.models.functions import Lower
 from mitol.common.utils.datetime import now_in_utc
 from reversion.models import Version
-from trino.auth import BasicAuthentication
 
 from cms.api import create_default_courseware_page
 from cms.models import CertificatePage, SignatoryPage
@@ -39,61 +38,98 @@ from users.models import GENDER_CHOICES, LegalAddress, User, UserProfile
 # after it started (default 300), and the results below are streamed while each
 # batch is written to the database, so a large type would outlive the default.
 STARROCKS_QUERY_TIMEOUT_SECONDS = 24 * 60 * 60
-WAREHOUSE_TRINO = "trino"
-WAREHOUSE_STARROCKS = "starrocks"
-WAREHOUSE_REQUIRED_SETTINGS = {
-    WAREHOUSE_TRINO: ("TRINO_HOST", "TRINO_USER", "TRINO_CATALOG"),
-    WAREHOUSE_STARROCKS: ("STARROCKS_HOST", "STARROCKS_USER"),
-}
+STARROCKS_REQUIRED_SETTINGS = ("STARROCKS_HOST", "STARROCKS_USER")
 
 MIGRATION_SCHEMA = "ol_warehouse_production_migration"
 # The data platform builds these tables in the production lake only. StarRocks
-# exposes it under this catalog; Trino's catalog name comes from TRINO_CATALOG.
+# exposes it under this catalog.
 STARROCKS_CATALOG = "ol_data_lake_production"
 
-
-def _uses_trino():
-    return settings.EDX_MIGRATION_WAREHOUSE == WAREHOUSE_TRINO
+PLATFORM_EDXORG = "edxorg"
+# The other platforms share the mitxonline_migration_* tables, one per value of the
+# source column. Add a platform here when the data platform adds its source.
+PLATFORMS = (PLATFORM_EDXORG, "xpro")
+MIGRATION_TABLES = {
+    "edxorg_to_mitxonline_course_runs": "mitxonline_migration_course_runs",
+    "edxorg_to_mitxonline_users": "mitxonline_migration_users",
+    "edxorg_to_mitxonline_enrollments": "mitxonline_migration_course_enrollments",
+    "edxorg_to_mitxonline_program_certificates": (
+        "mitxonline_migration_program_certificates"
+    ),
+}
+MIGRATION_TABLE_TYPES = (
+    "course_runs",
+    "users",
+    "course_certificates",
+    "program_certificates",
+)
 
 
 def _warehouse_table(table_name):
-    catalog = settings.TRINO_CATALOG if _uses_trino() else STARROCKS_CATALOG
-    return f"{catalog}.{MIGRATION_SCHEMA}.{table_name}"
+    return f"{STARROCKS_CATALOG}.{MIGRATION_SCHEMA}.{table_name}"
+
+
+def _platform_table(edxorg_table_name, platform):
+    """The platform's table, and the condition that selects its rows or None"""
+    if platform == PLATFORM_EDXORG:
+        return _warehouse_table(edxorg_table_name), None
+    # platform comes from the --platform choices, so it is safe to inline
+    return (
+        _warehouse_table(MIGRATION_TABLES[edxorg_table_name]),
+        f"source = '{platform}'",
+    )
+
+
+def _select_all_query(edxorg_table_name, options):
+    table, source_filter = _platform_table(
+        edxorg_table_name, options.get("platform", PLATFORM_EDXORG)
+    )
+    query = f"SELECT * FROM {table}"  # noqa: S608
+    if source_filter:
+        query += f" WHERE {source_filter}"
+    if options.get("limit") is not None:
+        query += f" LIMIT {int(options['limit'])}"
+    return query
+
+
+def _split_new_rows(rows):
+    """
+    Split rows into the ones to create and the ones that change a record MITx Online
+    already has. Only the mitxonline_migration_* tables have migration_status, so
+    every edX.org row is one to create.
+    """
+    new_rows = []
+    update_rows = []
+    for row in rows:
+        if row.get("migration_status", "new") == "new":
+            new_rows.append(row)
+        else:
+            update_rows.append(row)
+    return new_rows, update_rows
 
 
 def _warehouse_placeholders(count):
-    """Query placeholders in the warehouse driver's paramstyle"""
-    placeholder = "?" if _uses_trino() else "%s"
-    return ", ".join([placeholder] * count)
+    """Query placeholders in pymysql's paramstyle"""
+    return ", ".join(["%s"] * count)
 
 
 def _warehouse_list(value):
-    """Read an array column. Trino sends a list, StarRocks sends JSON text."""
+    """Read an array column, which StarRocks sends as JSON text."""
     if value is None:
         return []
-    if isinstance(value, str | bytes):
-        return json.loads(value)
-    return list(value)
+    return json.loads(value)
 
 
 def _warehouse_datetime(value):
     """Read a timestamp column. StarRocks sends it naive, in the session's time zone,
-    which _connect_to_starrocks sets to UTC.
+    which _connect_to_starrocks sets to UTC. The mitxonline_migration_* tables send
+    it as ISO 8601 text.
     """
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
     if value is None or value.tzinfo is not None:
         return value
     return value.replace(tzinfo=UTC)
-
-
-def _connect_to_trino():
-    return trino.dbapi.connect(
-        host=settings.TRINO_HOST,
-        port=settings.TRINO_PORT,
-        user=settings.TRINO_USER,
-        auth=BasicAuthentication(settings.TRINO_USER, settings.TRINO_PASSWORD),
-        catalog=settings.TRINO_CATALOG,
-        schema=MIGRATION_SCHEMA,
-    )
 
 
 def _connect_to_starrocks():
@@ -106,8 +142,8 @@ def _connect_to_starrocks():
         # pymysql skips the hostname check when ssl_ca is unset, even
         # with ssl_verify_identity=True, so a context is passed instead.
         ssl=ssl.create_default_context(),
-        # Stream rows as fetchmany asks for them, as the Trino client does;
-        # the default cursor reads the whole result into memory at execute.
+        # Stream rows as fetchmany asks for them; the default cursor reads
+        # the whole result into memory at execute.
         cursorclass=pymysql.cursors.SSCursor,
         # StarRocks renders a timestamp with time zone in the session's
         # time zone, and sends it without one.
@@ -120,40 +156,23 @@ def _connect_to_starrocks():
 
 class Command(BaseCommand):
     help = (
-        "Migrate the edX data via the data platform's warehouse (Trino or StarRocks, "
-        "per EDX_MIGRATION_WAREHOUSE) to the corresponding models in MITx Online "
+        "Migrate the edX data via the data platform's StarRocks warehouse to the "
+        "corresponding models in MITx Online "
         "e.g Course, CourseRun, CoursePage CertificatePage, etc."
     )
 
     def _connect_to_warehouse(self):
-        warehouse = settings.EDX_MIGRATION_WAREHOUSE
-        if warehouse not in WAREHOUSE_REQUIRED_SETTINGS:
-            msg = (
-                f"EDX_MIGRATION_WAREHOUSE must be one of "
-                f"{', '.join(WAREHOUSE_REQUIRED_SETTINGS)}, not {warehouse!r}"
-            )
-            raise CommandError(msg)
         missing = [
-            name
-            for name in WAREHOUSE_REQUIRED_SETTINGS[warehouse]
-            if not getattr(settings, name)
+            name for name in STARROCKS_REQUIRED_SETTINGS if not getattr(settings, name)
         ]
         if missing:
-            msg = f"{', '.join(missing)} must be set to read the edX migration tables from {warehouse}"
+            msg = f"{', '.join(missing)} must be set to read the edX migration tables from StarRocks"
             raise CommandError(msg)
         try:
-            conn = (
-                _connect_to_trino()
-                if warehouse == WAREHOUSE_TRINO
-                else _connect_to_starrocks()
-            )
-            self.stdout.write(
-                self.style.SUCCESS(f"Successfully connected to {warehouse}")
-            )
+            conn = _connect_to_starrocks()
+            self.stdout.write(self.style.SUCCESS("Successfully connected to StarRocks"))
         except Exception as e:
-            self.stdout.write(
-                self.style.ERROR(f"Failed to connect to {warehouse}: {e}")
-            )
+            self.stdout.write(self.style.ERROR(f"Failed to connect to StarRocks: {e}"))
             raise
         else:
             return conn
@@ -170,10 +189,6 @@ class Command(BaseCommand):
             - Course instance: The created or retrieved Course model instance
             - boolean: True if a new course was created, False if existing was retrieved
         """
-        department, _ = Department.objects.get_or_create(
-            name=row.get("department_name")
-        )
-
         course, created = Course.objects.get_or_create(
             readable_id=row.get("course_readable_id"),
             defaults={
@@ -182,7 +197,12 @@ class Command(BaseCommand):
                 "live": False,
             },
         )
-        course.departments.add(department)
+        # Only the edX.org table has departments
+        if row.get("department_name"):
+            department, _ = Department.objects.get_or_create(
+                name=row["department_name"]
+            )
+            course.departments.add(department)
         course.save()
 
         return course, created
@@ -286,15 +306,15 @@ class Command(BaseCommand):
         Migrate course runs,their associated courses, course pages, and course certificate pages
         """
         use_default_signatory = options["use_default_signatory"]
-        limit = options.get("limit")
         batch_size = options.get("batch_size", 1000)
+        dry_run = bool(options.get("dry_run"))
+        is_edxorg = options.get("platform", PLATFORM_EDXORG) == PLATFORM_EDXORG
+        # dry run only: courses already counted, across rows of the same course
+        dry_run_courses = set()
 
         cur = conn.cursor()
 
-        query = f"SELECT * FROM {_warehouse_table('edxorg_to_mitxonline_course_runs')}"  # noqa: S608
-        if limit is not None:
-            query += f" LIMIT {int(limit)}"
-        cur.execute(query)
+        cur.execute(_select_all_query("edxorg_to_mitxonline_course_runs", options))
         columns = [desc[0] for desc in cur.description]
 
         course_success_count = 0
@@ -307,20 +327,16 @@ class Command(BaseCommand):
 
             for result in results:
                 row = dict(zip(columns, result))
-                # Skip rows with no department courses or any course with no certificates
-                if (
-                    not row.get("department_name")
-                    and row.get("mitxonline_course_id") is None
-                ) or (
-                    row.get("certificate_count") is None
-                    or int(row.get("certificate_count", 0)) < 1
-                ):
+                # The other platforms' table has neither column and holds only the
+                # runs to create
+                if is_edxorg and self._lacks_department_or_certificates(row):
                     continue
 
                 signatories = self._get_signatories(
                     row.get("signatory_names"), use_default_signatory
                 )
 
+                # A certificate page needs at least one signatory
                 if not signatories and row.get("mitxonline_course_id") is None:
                     self.stdout.write(
                         self.style.ERROR(
@@ -330,31 +346,82 @@ class Command(BaseCommand):
                     )
                     continue
 
-                (course, course_created) = self._create_course(row)
+                if dry_run:
+                    course_new, run_new = self._dry_run_course_run(row, dry_run_courses)
+                    course_success_count += course_new
+                    run_success_count += run_new
+                    continue
 
-                if course_created:
-                    try:
-                        course_page = create_default_courseware_page(course, live=False)
-                        self._create_course_certificate_page(
-                            course_page, row.get("course_title"), signatories
-                        )
-                        course_success_count += 1
-
-                    except Exception as e:  # noqa: BLE001
-                        self.stdout.write(
-                            self.style.ERROR(
-                                f"Could not create CMS page {course.readable_id}, skipping it: {e}"
-                            )
-                        )
+                course, pages_created = self._create_course_with_pages(row, signatories)
+                course_success_count += pages_created
 
                 _, run_created = self._create_course_run(course, row)
                 if run_created:
                     run_success_count += 1
 
-        self.stdout.write(self.style.SUCCESS(f"{course_success_count} courses created"))
+        prefix = "[DRY RUN] Would create" if dry_run else "Created"
         self.stdout.write(
-            self.style.SUCCESS(f"{run_success_count} course runs created")
+            self.style.SUCCESS(
+                f"{prefix} {course_success_count} courses, "
+                f"{run_success_count} course runs"
+            )
         )
+
+    def _create_course_with_pages(self, row, signatories):
+        """
+        Get or create the row's course. A new course also gets its course page and
+        certificate page.
+
+        Returns:
+            tuple: (Course, whether a new course and its pages were created)
+        """
+        course, course_created = self._create_course(row)
+        if not course_created:
+            return course, False
+        try:
+            course_page = create_default_courseware_page(course, live=False)
+            self._create_course_certificate_page(
+                course_page, row.get("course_title"), signatories
+            )
+        except Exception as e:  # noqa: BLE001
+            self.stdout.write(
+                self.style.ERROR(
+                    f"Could not create CMS page {course.readable_id}, skipping it: {e}"
+                )
+            )
+            return course, False
+        return course, True
+
+    @staticmethod
+    def _lacks_department_or_certificates(row):
+        """An edX.org course that is not in MITx Online needs a department, and
+        any course needs at least one certificate
+        """
+        return (
+            not row.get("department_name") and row.get("mitxonline_course_id") is None
+        ) or (
+            row.get("certificate_count") is None
+            or int(row.get("certificate_count", 0)) < 1
+        )
+
+    @staticmethod
+    def _dry_run_course_run(row, counted_courses):
+        """
+        Whether a real run would create the row's course and course run.
+
+        Returns:
+            tuple: (course would be created, course run would be created)
+        """
+        readable_id = row.get("course_readable_id")
+        course_new = (
+            readable_id not in counted_courses
+            and not Course.objects.filter(readable_id=readable_id).exists()
+        )
+        counted_courses.add(readable_id)
+        run_new = not CourseRun.objects.filter(
+            courseware_id=row.get("courseware_id")
+        ).exists()
+        return course_new, run_new
 
     @staticmethod
     def _bulk_create_users(rows, existing_emails, batch_size):
@@ -480,16 +547,12 @@ class Command(BaseCommand):
         """
         Migrate users from edX to MITx Online. Create User, LegalAddress, and UserProfile instances.
         """
-        limit = options.get("limit")
         batch_size = options.get("batch_size", 1000)
         dry_run = options.get("dry_run")
 
         cur = conn.cursor()
 
-        query = f"SELECT * FROM {_warehouse_table('edxorg_to_mitxonline_users')}"  # noqa: S608
-        if limit is not None:
-            query += f" LIMIT {int(limit)}"
-        cur.execute(query)
+        cur.execute(_select_all_query("edxorg_to_mitxonline_users", options))
         columns = [desc[0] for desc in cur.description]
 
         # e.g. {"Male": "m", "Female": "f"}
@@ -694,6 +757,9 @@ class Command(BaseCommand):
                 letter_grade=row.get("courserungrade_letter_grade"),
             )
             for row in rows
+            # A certificate row can have no grade; CourseRunGrade.grade is not
+            # nullable, and one such row would fail the whole bulk insert
+            if row["courserungrade_grade"] is not None
         ]
 
         if not new_grade_objects:
@@ -714,6 +780,10 @@ class Command(BaseCommand):
                 certificate_page_revision_id=row["certificate_page_revision_id"],
             )
             for row in rows
+            # The revision is null when no revision of the course's certificate page
+            # has the certificate's signatories, and one such row would fail the whole
+            # bulk insert
+            if row["certificate_page_revision_id"] is not None
         ]
         if not new_certificate_objects:
             return 0
@@ -745,10 +815,17 @@ class Command(BaseCommand):
         dry_run = options.get("dry_run")
         cur = conn.cursor()
 
+        table, source_filter = _platform_table(
+            "edxorg_to_mitxonline_enrollments", options.get("platform", PLATFORM_EDXORG)
+        )
+        certificate_filter = "courseruncertificate_created_on IS NOT NULL"
+        if source_filter:
+            # A row that changes an existing enrollment can have no certificate
+            certificate_filter = f"({certificate_filter} OR migration_status <> 'new') AND {source_filter}"
         query = (
-            f"SELECT * FROM {_warehouse_table('edxorg_to_mitxonline_enrollments')} "  # noqa: S608
+            f"SELECT * FROM {table} "  # noqa: S608
             "WHERE user_mitxonline_id IS NOT NULL AND courserun_id IS NOT NULL "
-            "AND courseruncertificate_created_on IS NOT NULL"
+            f"AND {certificate_filter}"
         )
         courserun_filter, params = self._courserun_filter(options)
         if courserun_filter:
@@ -763,18 +840,31 @@ class Command(BaseCommand):
         total_enrollments = 0
         total_grades = 0
         total_certificates = 0
+        total_skipped_certificates = 0
+        total_updates = Counter()
         while True:
             results = cur.fetchmany(batch_size)
             if not results:
                 break
 
-            rows = [dict(zip(columns, r)) for r in results]
+            rows, update_rows = _split_new_rows(dict(zip(columns, r)) for r in results)
+            total_updates += self._update_course_run_records(
+                update_rows, dry_run=dry_run
+            )
+            # _bulk_create_certificates skips these rows
+            total_skipped_certificates += sum(
+                1 for row in rows if row["certificate_page_revision_id"] is None
+            )
 
             if dry_run:
-                count = len(rows)
-                total_enrollments += count
-                total_grades += count
-                total_certificates += count
+                # The same rows _bulk_create_grades and _bulk_create_certificates keep
+                total_enrollments += len(rows)
+                total_grades += sum(
+                    1 for row in rows if row["courserungrade_grade"] is not None
+                )
+                total_certificates += sum(
+                    1 for row in rows if row["certificate_page_revision_id"] is not None
+                )
 
                 self.stdout.write(
                     self.style.WARNING(
@@ -797,6 +887,76 @@ class Command(BaseCommand):
                         f"{total_certificates} certificates created"
                     )
                 )
+
+        self._write_updates(total_updates, dry_run=dry_run)
+        if total_skipped_certificates:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"Skipped {total_skipped_certificates} certificates with no "
+                    "certificate_page_revision_id: no revision of the course's "
+                    "certificate page has the certificate's signatories"
+                )
+            )
+
+    def _write_updates(self, counts, *, dry_run):
+        if not counts:
+            return
+        summary = ", ".join(f"{count} {status}" for status, count in counts.items())
+        if dry_run:
+            self.stdout.write(self.style.WARNING(f"[DRY RUN] Would update: {summary}"))
+        else:
+            self.stdout.write(self.style.SUCCESS(f"Updated: {summary}"))
+
+    @staticmethod
+    def _update_course_run_records(rows, *, dry_run):
+        """
+        Apply the rows that change an enrollment, grade or certificate that MITx
+        Online already has, as their migration_status says.
+
+        Returns:
+            Counter: The number of rows for each migration_status
+        """
+        counts = Counter(row["migration_status"] for row in rows)
+        if dry_run:
+            return counts
+
+        now = now_in_utc()
+        for row in rows:
+            user_id = row["user_mitxonline_id"]
+            run_id = row["courserun_id"]
+            status = row["migration_status"]
+            if status == "status_changed":
+                CourseRunEnrollment.all_objects.filter(
+                    user_id=user_id, run_id=run_id
+                ).update(
+                    active=bool(row["courserunenrollment_is_active"]), updated_on=now
+                )
+            elif status == "grade_changed":
+                if row["courserungrade_grade"] is None:
+                    continue
+                # Hold the lock from the set_by_admin check through the save, so an
+                # admin override made in between is not overwritten
+                with transaction.atomic():
+                    grade = CourseRunGrade.objects.select_for_update().filter(
+                        user_id=user_id, course_run_id=run_id
+                    ).first() or CourseRunGrade(user_id=user_id, course_run_id=run_id)
+                    if grade.set_by_admin:
+                        continue
+                    grade.grade = row["courserungrade_grade"]
+                    grade.passed = bool(row["courserungrade_is_passing"])
+                    # Keep a letter grade that --type letter_grades backfilled
+                    if row.get("courserungrade_letter_grade") is not None:
+                        grade.letter_grade = row["courserungrade_letter_grade"]
+                    grade.save_and_log(None)
+            elif status == "certificate_changed":
+                is_revoked = bool(row["courseruncertificate_is_revoked"])
+                updated = CourseRunCertificate.all_objects.filter(
+                    user_id=user_id, course_run_id=run_id
+                ).update(is_revoked=is_revoked, updated_on=now)
+                # dbt also marks a valid certificate that MITx Online lacks as changed
+                if not updated and not is_revoked:
+                    Command._bulk_create_certificates([row], batch_size=1)
+        return counts
 
     @staticmethod
     def _update_letter_grades(rows, *, dry_run):
@@ -897,7 +1057,7 @@ class Command(BaseCommand):
         )
 
     @staticmethod
-    def _bulk_create_program_enrollments(rows, batch_size):
+    def _bulk_create_program_enrollments(rows, batch_size, *, dry_run=False):
         user_ids = {row["user_mitxonline_id"] for row in rows}
         program_ids = {row["program_id"] for row in rows}
         existing = set(
@@ -915,8 +1075,8 @@ class Command(BaseCommand):
             for row in rows
             if (row["user_mitxonline_id"], row["program_id"]) not in existing
         ]
-        if not new_enrollment_objects:
-            return 0
+        if dry_run or not new_enrollment_objects:
+            return len(new_enrollment_objects)
 
         ProgramEnrollment.all_objects.bulk_create(
             new_enrollment_objects,
@@ -926,7 +1086,7 @@ class Command(BaseCommand):
         return len(new_enrollment_objects)
 
     @staticmethod
-    def _bulk_create_program_certificates(rows, batch_size):
+    def _bulk_create_program_certificates(rows, batch_size, *, dry_run=False):
         user_ids = {row["user_mitxonline_id"] for row in rows}
         program_ids = {row["program_id"] for row in rows}
         existing = set(
@@ -945,8 +1105,8 @@ class Command(BaseCommand):
             for row in rows
             if (row["user_mitxonline_id"], row["program_id"]) not in existing
         ]
-        if not new_certificate_objects:
-            return 0
+        if dry_run or not new_certificate_objects:
+            return len(new_certificate_objects)
 
         ProgramCertificate.objects.bulk_create(
             new_certificate_objects,
@@ -962,13 +1122,25 @@ class Command(BaseCommand):
         """
         limit = options.get("limit")
         batch_size = options.get("batch_size", 1000)
+        dry_run = bool(options.get("dry_run"))
 
         cur = conn.cursor()
 
+        table, source_filter = _platform_table(
+            "edxorg_to_mitxonline_program_certificates",
+            options.get("platform", PLATFORM_EDXORG),
+        )
+        revision_filter = "certificate_page_revision_id IS NOT NULL"
+        if source_filter:
+            # Only a new certificate needs a revision; a revocation updates an
+            # existing one, which is already pinned to its revision
+            revision_filter = (
+                f"({revision_filter} OR migration_status <> 'new') AND {source_filter}"
+            )
         query = (
-            f"SELECT * FROM {_warehouse_table('edxorg_to_mitxonline_program_certificates')} "  # noqa: S608
+            f"SELECT * FROM {table} "  # noqa: S608
             "WHERE user_mitxonline_id IS NOT NULL AND program_id IS NOT NULL "
-            "AND certificate_page_revision_id IS NOT NULL "
+            f"AND {revision_filter}"
         )
 
         if limit is not None:
@@ -979,31 +1151,45 @@ class Command(BaseCommand):
 
         total_enrollments = 0
         total_certificates = 0
+        total_updates = Counter()
 
         while True:
             results = cur.fetchmany(batch_size)
             if not results:
                 break
 
-            rows = [dict(zip(columns, r)) for r in results]
-
-            total_enrollments += self._bulk_create_program_enrollments(rows, batch_size)
-            total_certificates += self._bulk_create_program_certificates(
-                rows, batch_size
-            )
-            self.stdout.write(
-                self.style.SUCCESS(
-                    f"{total_enrollments} program enrollments created, "
-                    f"{total_certificates} program certificates created"
+            rows, update_rows = _split_new_rows(dict(zip(columns, r)) for r in results)
+            # The only change a program certificate row can carry is
+            # certificate_changed: the revoked status differs from MITx Online
+            now = now_in_utc()
+            for row in [] if dry_run else update_rows:
+                ProgramCertificate.all_objects.filter(
+                    user_id=row["user_mitxonline_id"], program_id=row["program_id"]
+                ).update(
+                    is_revoked=bool(row["programcertificate_is_revoked"]),
+                    updated_on=now,
                 )
+            total_updates += Counter(row["migration_status"] for row in update_rows)
+
+            total_enrollments += self._bulk_create_program_enrollments(
+                rows, batch_size, dry_run=dry_run
+            )
+            total_certificates += self._bulk_create_program_certificates(
+                rows, batch_size, dry_run=dry_run
             )
 
+        prefix = (
+            "[DRY RUN] Would create"
+            if dry_run
+            else "Program certificate migration complete:"
+        )
         self.stdout.write(
             self.style.SUCCESS(
-                f"Program certificate migration complete: "
-                f"{total_enrollments} enrollments, {total_certificates} certificates"
+                f"{prefix} {total_enrollments} enrollments, "
+                f"{total_certificates} certificates"
             )
         )
+        self._write_updates(total_updates, dry_run=dry_run)
 
     def _migrate_entitlements(self, conn, options):  # noqa: PLR0915
         """
@@ -1418,11 +1604,29 @@ class Command(BaseCommand):
             type=str,
             help="Comma-separated list of course run readable IDs to migrate",
         )
+        parser.add_argument(
+            "--platform",
+            choices=PLATFORMS,
+            default=PLATFORM_EDXORG,
+            help=(
+                "The platform to migrate from (default: edxorg). edxorg reads the "
+                "edxorg_to_mitxonline_* tables. The other platforms read their rows "
+                "of the mitxonline_migration_* tables and support only "
+                f"{', '.join(MIGRATION_TABLE_TYPES)}."
+            ),
+        )
 
     def handle(self, *args, **options):  # pylint: disable=unused-argument # noqa: ARG002
-        conn = self._connect_to_warehouse()
-
         migrate_type = options.get("type")
+        platform = options.get("platform", PLATFORM_EDXORG)
+        if platform != PLATFORM_EDXORG and migrate_type not in MIGRATION_TABLE_TYPES:
+            msg = (
+                f"--type {migrate_type} is not available for --platform {platform}. "
+                f"Choose one of: {', '.join(MIGRATION_TABLE_TYPES)}"
+            )
+            raise CommandError(msg)
+
+        conn = self._connect_to_warehouse()
 
         if migrate_type == "course_runs":
             self.stdout.write("Migrating the edX course runs ...")
