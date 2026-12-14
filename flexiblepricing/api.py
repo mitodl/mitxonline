@@ -152,7 +152,8 @@ def determine_tier_courseware(courseware, income):
         content_type = ContentType.objects.get_for_model(eligible_courseware)
         tier = (
             FlexiblePriceTier.objects.filter(
-                current=True,
+                Q(discount__expiration_date=None)
+                | Q(discount__expiration_date__gte=datetime.now(ZoneInfo(TIME_ZONE))),
                 income_threshold_usd__lte=income,
                 courseware_content_type=content_type,
                 courseware_object_id=eligible_courseware.id,
@@ -279,11 +280,9 @@ def determine_courseware_flexible_price_discount(product, user):
             .first()
         )
 
-        if (
-            flexible_price
-            and flexible_price.tier.current
-            and flexible_price.status
-            in (FlexiblePriceStatus.APPROVED, FlexiblePriceStatus.AUTO_APPROVED)
+        if flexible_price and flexible_price.status in (
+            FlexiblePriceStatus.APPROVED,
+            FlexiblePriceStatus.AUTO_APPROVED,
         ):
             return flexible_price.tier.discount
 
@@ -315,11 +314,9 @@ def is_courseware_flexible_price_approved(course_run, user):
             user=user,
         ).first()
 
-        if (
-            flexible_price
-            and flexible_price.tier.current
-            and flexible_price.status
-            in (FlexiblePriceStatus.APPROVED, FlexiblePriceStatus.AUTO_APPROVED)
+        if flexible_price and flexible_price.status in (
+            FlexiblePriceStatus.APPROVED,
+            FlexiblePriceStatus.AUTO_APPROVED,
         ):
             return True
 

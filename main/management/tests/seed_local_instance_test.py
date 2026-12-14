@@ -68,7 +68,6 @@ def assert_courseware_seeded():
         FlexiblePriceTier.objects.filter(
             courseware_content_type=ContentType.objects.get_for_model(Program),
             courseware_object_id=program.id,
-            current=True,
         ).count()
         == 4
     )

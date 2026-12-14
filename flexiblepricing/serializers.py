@@ -1,4 +1,6 @@
 from django.contrib.contenttypes.models import ContentType
+from django.db.models import Q
+from django.utils.timezone import now
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
@@ -19,7 +21,6 @@ class FlexiblePriceTierSerializer(serializers.ModelSerializer):
             "id",
             "courseware_object",
             "discount",
-            "current",
             "income_threshold_usd",
         ]
 
@@ -90,7 +91,6 @@ class FlexiblePriceAdminSerializer(serializers.ModelSerializer):
                 instance.courseware_object
             )
             flexible_price_tier = models.FlexiblePriceTier.objects.filter(
-                current=True,
                 courseware_content_type=courseware_content_type,
                 courseware_object_id=instance.courseware_object_id,
                 discount_id=discount_id,
@@ -131,7 +131,7 @@ class FlexiblePriceAdminSerializer(serializers.ModelSerializer):
             instance.courseware_object
         )
         discounts = Discount.objects.filter(
-            flexible_price_tiers__current=True,
+            Q(expiration_date=None) | Q(expiration_date__gte=now()),
             flexible_price_tiers__courseware_content_type=courseware_content_type,
             flexible_price_tiers__courseware_object_id=instance.courseware_object_id,
         )

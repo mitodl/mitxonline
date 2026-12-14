@@ -66,6 +66,5 @@ class FlexiblePriceTierAdmin(admin.ModelAdmin):
         "courseware_content_type",
         "discount",
         "income_threshold_usd",
-        "current",
     )
     raw_id_fields = ("discount",)

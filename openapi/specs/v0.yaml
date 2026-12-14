@@ -6251,8 +6251,6 @@ components:
           readOnly: true
         discount:
           type: integer
-        current:
-          type: boolean
         income_threshold_usd:
           type: number
           format: double
@@ -6266,8 +6264,6 @@ components:
       properties:
         discount:
           type: integer
-        current:
-          type: boolean
         income_threshold_usd:
           type: number
           format: double
@@ -8136,8 +8132,6 @@ components:
       properties:
         discount:
           type: integer
-        current:
-          type: boolean
         income_threshold_usd:
           type: number
           format: double

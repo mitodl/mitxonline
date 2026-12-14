@@ -203,7 +203,6 @@ def test_product_user_flexible_price(user_drf_client, user, products):
     tier = FlexiblePriceTierFactory.create(
         courseware_object=course,
         income_threshold_usd=25000,
-        current=True,
         discount__amount=50,
         discount__discount_type=DISCOUNT_TYPE_PERCENT_OFF,
         discount__payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
@@ -1421,7 +1420,6 @@ def test_redeem_discount_with_higher_discount(
     tier = FlexiblePriceTierFactory.create(
         courseware_object=course,
         income_threshold_usd=25000,
-        current=True,
         discount__amount=50,
     )
     flexible_price = FlexiblePriceFactory.create(  # noqa: F841

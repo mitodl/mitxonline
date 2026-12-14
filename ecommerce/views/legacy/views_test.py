@@ -425,7 +425,6 @@ def test_redeem_discount_with_higher_discount(
     tier = FlexiblePriceTierFactory.create(
         courseware_object=course,
         income_threshold_usd=25000,
-        current=True,
         discount__amount=50,
     )
     flexible_price = FlexiblePriceFactory.create(  # noqa: F841

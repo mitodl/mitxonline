@@ -51,7 +51,6 @@ def test_program_tier_setup(with_existing_records):
         existing_tier = FlexiblePriceTier(
             courseware_content_type=content_type,
             courseware_object_id=program_object.id,
-            current=True,
             income_threshold_usd=fuzzy.FuzzyInteger(0, 500).fuzz(),
             discount=existing_discount,
         )
@@ -73,7 +72,6 @@ def test_program_tier_setup(with_existing_records):
 
     assert (
         FlexiblePriceTier.objects.filter(
-            current=True,
             discount__in=discounts_qset.all(),
             courseware_object_id=program_object.id,
             courseware_content_type=content_type,
@@ -89,7 +87,6 @@ def test_program_tier_setup(with_existing_records):
             and existing_discount.expiration_date
             < datetime.now(tz=ZoneInfo(settings.TIME_ZONE))
         )
-        assert existing_tier.current is False
 
 
 @pytest.mark.parametrize(
@@ -114,7 +111,6 @@ def test_course_tier_setup(with_existing_records):
         existing_tier = FlexiblePriceTier(
             courseware_content_type=content_type,
             courseware_object_id=course.id,
-            current=True,
             income_threshold_usd=fuzzy.FuzzyInteger(0, 500).fuzz(),
             discount=existing_discount,
         )
@@ -136,7 +132,6 @@ def test_course_tier_setup(with_existing_records):
 
     assert (
         FlexiblePriceTier.objects.filter(
-            current=True,
             discount__in=discounts_qset.all(),
             courseware_object_id=course.id,
             courseware_content_type=content_type,
@@ -153,4 +148,3 @@ def test_course_tier_setup(with_existing_records):
             and existing_discount.expiration_date
             < datetime.now(tz=ZoneInfo(settings.TIME_ZONE))
         )
-        assert existing_tier.current is False
