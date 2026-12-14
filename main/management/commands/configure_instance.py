@@ -8,8 +8,8 @@ Running this will perform the following functions:
 - Creating a program.
 - Creating financial assistance tiers, and a flexible price request form for
   the program.
-- Creating course entries for the default courses that come with devstack.
-  The Demonstration Course takes the course id that openedx-demo-course has
+- Creating course entries for the Open edX demo courses. The Demonstration
+  Course takes the course id that openedx-demo-course has
   on every current release, which is what Tutor's importdemocourse and
   lehrer's demo_course import into the LMS.
 - Creating product entries and course about pages for these courses.
