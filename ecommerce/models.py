@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Iterable  # noqa: TC003
 from dataclasses import dataclass
@@ -453,6 +454,37 @@ class Discount(TimestampedModel):
         blank=True,
         help_text="The B2B contract this enrollment code belongs to, if it is one.",
     )
+
+    PROGRAM_DISCOUNT_CODE_PATTERN = re.compile(
+        r"(?P<readable_id>.+)-"
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    )
+
+    @staticmethod
+    def make_program_discount_code(program_readable_id: str) -> str:
+        """
+        Make the code for a program's internal 100%-off discount (see
+        ecommerce.api.create_verified_program_discount).
+
+        The code is the program's readable_id, a dash and a UUID, so
+        program_readable_id_from_code can tell which program it belongs to.
+        """
+        return f"{program_readable_id}-{uuid.uuid4()}"
+
+    @classmethod
+    def program_readable_id_from_code(cls, discount_code: str) -> str | None:
+        """
+        The readable_id in a code make_program_discount_code made, or None
+        if the code doesn't have that form.
+
+        The whole code has to match (the readable_id, then a dash and a UUID,
+        and nothing else), so a hand-made "program-v1:MITx+DEDP-SPRING" code
+        isn't read as belonging to "program-v1:MITx+DEDP". Callers still have
+        to check the readable_id names a real program, and that the discount
+        is internal.
+        """
+        match = cls.PROGRAM_DISCOUNT_CODE_PATTERN.fullmatch(discount_code)
+        return match["readable_id"] if match else None
 
     class Meta:
         # A storage-layer backstop for the row-local clauses of
@@ -920,13 +952,22 @@ class OrderFlow:
         target=OrderStatus.REFUNDED,
         permission=this.is_approver,
     )
-    def refund(self, *, api_response_data: dict | None = None, **kwargs):
+    def refund(
+        self,
+        *,
+        api_response_data: dict | None = None,
+        send_email: bool = True,
+        **kwargs,
+    ):
         """
         Records the refund, and optionally attempts to unenroll the learner from
         the things they bought.
 
         Args:
             api_response_data (dict): In case of API response we will have the response data dictionary
+            send_email (bool): email the learner about the refund. Off when the
+                refund is a side effect of refunding another order, which sends
+                its own email.
             kwargs: Ideally it should have named parameters such as
             1- amount: that was refunded
             2- reason: for refunding the order
@@ -953,8 +994,9 @@ class OrderFlow:
             reason=reason,
         )
 
-        # Queue after commit so the worker can see the refund transaction.
-        transaction.on_commit(lambda: send_order_refund_email.delay(self.order.id))
+        if send_email:
+            # Queue after commit so the worker can see the refund transaction.
+            transaction.on_commit(lambda: send_order_refund_email.delay(self.order.id))
 
         return refund_transaction
 

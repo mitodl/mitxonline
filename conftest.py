@@ -33,6 +33,21 @@ def default_settings(monkeypatch, settings):
 
 
 @pytest.fixture(autouse=True)
+def clear_default_cache():
+    """Empty the default cache before each test.
+
+    The default cache is a per-process LocMemCache, and a test's database
+    rollback doesn't reset it. Without this, values derived from rolled-back
+    rows leak into whichever test runs next in the same process. Wagtail's
+    cached site root paths, for one, outlive the Sites they describe, so a
+    page under the next test's Site can come back with no URL.
+    """
+    from django.core.cache import cache  # noqa: PLC0415
+
+    cache.clear()
+
+
+@pytest.fixture(autouse=True)
 def mocked_product_signal(mocker):
     """Mock hubspot_sync signals"""
     mocker.patch("ecommerce.signals.sync_hubspot_product")

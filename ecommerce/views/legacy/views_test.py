@@ -26,6 +26,7 @@ from reversion.models import Version
 from b2b.factories import ContractPageFactory
 from compliance.api import verify_user_with_exports
 from compliance.exceptions import ExportComplianceDataError
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.factories import (
     CourseRunEnrollmentFactory,
     CourseRunFactory,
@@ -216,10 +217,11 @@ def test_delete_basket_item(user_drf_client, user):
     basket_item = BasketItemFactory.create(basket__user=user)
     basket = basket_item.basket
     assert basket.basket_items.count() == 1
-    user_drf_client.delete(
+    resp = user_drf_client.delete(
         f"/api/baskets/{user.edx_username}/items/{basket_item.id}/",
         content_type="application/json",
     )
+    assert resp.status_code == 204
     assert BasketItem.objects.filter(basket=basket).count() == 0
 
 
@@ -231,7 +233,7 @@ def test_add_basket_item(user_drf_client, user):
     assert BasketItem.objects.filter(basket__user=user).count() == 1
 
     user_drf_client.post(
-        f"/api/baskets/{basket.id}/items/",
+        f"/api/baskets/{user.edx_username}/items/",
         data={"product": new_product.id},
         follow=True,
     )
@@ -781,6 +783,41 @@ def test_checkout_result_redirects_to_learn_without_global_id(
     )
 
 
+@pytest.mark.skip_nplusone_check
+def test_checkout_result_anonymous_invalid_payload(
+    caplog, client, mocker, user, products
+):
+    """
+    An anonymous post to the callback that fails processor validation is
+    refused with a 403, logged as anonymous, and leaves the order untouched.
+    """
+    mocker.patch(
+        "mitol.payment_gateway.api.PaymentGateway.validate_processor_response",
+        return_value=False,
+    )
+    create_basket(user, products)
+    checkout_payload = create_pending_order(user)
+    order = Order.objects.get(state=OrderStatus.PENDING, purchaser=user)
+
+    payload = {
+        **{f"req_{key}": value for key, value in checkout_payload["payload"].items()},
+        "decision": "ACCEPT",
+        "message": "payment processor message",
+        "transaction_id": "12345",
+    }
+
+    with caplog.at_level(logging.ERROR):
+        resp = client.post(reverse("checkout-result-callback"), payload)
+
+    assert resp.status_code == status.HTTP_403_FORBIDDEN
+    assert (
+        "CheckoutCallbackView: unable to validate the processor payload for user anonymous"
+        in caplog.text
+    )
+    order.refresh_from_db()
+    assert order.state == OrderStatus.PENDING
+
+
 @pytest.mark.parametrize(
     ("order_state", "to_learn_with_order"),
     [
@@ -882,7 +919,7 @@ def test_checkout_product_with_no_active_product_uses_cart(user, user_client):
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -917,7 +954,7 @@ def test_checkout_product_with_verified_program_enrollment(
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -956,7 +993,7 @@ def test_checkout_product_with_unpaid_verified_program_enrollment_uses_cart(
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
 
@@ -989,7 +1026,7 @@ def test_checkout_product_verified_program_shortcut_with_unusable_profile(
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -1022,7 +1059,7 @@ def test_checkout_product_with_existing_verified_run_enrollment(user, user_clien
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -1089,7 +1126,7 @@ def test_checkout_product_with_program_product_id_uses_cart(user, user_client):
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -2146,7 +2183,7 @@ def test_program_product_purchasing(user, user_drf_client):
     assert "no_checkout" in checkout_payload
 
     assert ProgramEnrollment.objects.filter(
-        user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     ).exists()
 
 
@@ -2417,15 +2454,16 @@ def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):
     )
 
 
-def test_checkout_interstitial_checkout_unavailable(mocker, user_client):
-    """A learner whose earlier checkout couldn't be checked goes back to the cart."""
+@pytest.mark.parametrize("refusal", ["checkout_unavailable", "order_cancelled"])
+def test_checkout_interstitial_payment_error(mocker, user_client, refusal):
+    """
+    A learner whose earlier checkout couldn't be checked, or whose order was
+    cancelled while its payment page opened, goes back to the cart.
+    """
 
     mocker.patch(
         "ecommerce.api.generate_checkout_payload",
-        return_value={
-            "checkout_unavailable": True,
-            "error": USER_MSG_TYPE_PAYMENT_ERROR,
-        },
+        return_value={refusal: True, "error": USER_MSG_TYPE_PAYMENT_ERROR},
     )
 
     resp = user_client.get(reverse("checkout_interstitial_page"))

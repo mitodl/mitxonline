@@ -4,29 +4,42 @@ MITxOnline ecommerce serializers
 
 from decimal import Decimal
 
+import stripe
 from django.contrib.auth import get_user_model
-from drf_spectacular.utils import extend_schema_field, extend_schema_serializer
+from django.db import transaction
+from drf_spectacular.extensions import OpenApiSerializerFieldExtension
+from drf_spectacular.utils import (
+    PolymorphicProxySerializer,
+    extend_schema_field,
+    extend_schema_serializer,
+)
 from rest_framework import serializers
+from rest_framework.exceptions import NotFound, ValidationError
 
 from cms.serializers import CoursePageSerializer, ProgramPageSerializer
-from courses.constants import CONTENT_TYPE_MODEL_COURSE, CONTENT_TYPE_MODEL_PROGRAM
+from courses.constants import (
+    CONTENT_TYPE_MODEL_COURSE,
+    CONTENT_TYPE_MODEL_COURSERUN,
+    CONTENT_TYPE_MODEL_PROGRAM,
+    CONTENT_TYPE_MODEL_PROGRAMRUN,
+)
 from courses.models import Course, CourseRun, Program, ProgramRun
 from ecommerce import models
+from ecommerce.api import establish_basket_for_request
 from ecommerce.constants import (
     CYBERSOURCE_CARD_TYPES,
     DISCOUNT_SOURCE_TYPES,
     DISCOUNT_TYPES,
     PAYMENT_TYPES,
     TRANSACTION_TYPE_REFUND,
+    DiscountApplication,
 )
 from ecommerce.discount_sources import credited_courseware
 from ecommerce.models import (
-    Basket,
     BasketItem,
     Order,
     OrderRefundStatus,
     OrderStatus,
-    Product,
     RefundReasonChoices,
     RefundRequest,
     RefundRequestStatus,
@@ -49,6 +62,7 @@ from main.constants import (
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
     USER_MSG_TYPE_PROFILE_INCOMPLETE,
 )
+from main.serializers import DecimalMethodField
 from users.serializers import (
     ExtendedLegalAddressSerializer,
     PublicUserSerializer,
@@ -140,24 +154,49 @@ class TransactionLineSerializer(serializers.Serializer):
         return line  # noqa: RET504
 
 
+class PurchasableObjectTypeField(serializers.Field):
+    """
+    A purchasable object's `type`, which says which purchasable_object variant
+    a client has. Always `value`, the variant model's ContentType name.
+    """
+
+    def __init__(self, value, **kwargs):
+        self.value = value
+        super().__init__(source="*", read_only=True, **kwargs)
+
+    def to_representation(self, _instance):
+        return self.value
+
+
+class PurchasableObjectTypeFieldExtension(OpenApiSerializerFieldExtension):
+    """
+    Documents `type` as an enum of its one value. JSON Schema validators ignore
+    the purchasable_object oneOf's `discriminator`, and the variants share
+    fields, so the single value is what lets a validator match exactly one.
+    """
+
+    target_class = PurchasableObjectTypeField
+
+    def map_serializer_field(self, auto_schema, direction):  # noqa: ARG002
+        return {"type": "string", "enum": [self.target.value]}
+
+
 class ProgramRunProductPurchasableObjectSerializer(serializers.ModelSerializer):
+    type = PurchasableObjectTypeField(CONTENT_TYPE_MODEL_PROGRAMRUN)
+
     class Meta:
         model = ProgramRun
         fields = [
             "id",
+            "type",
             "run_tag",
             "start_date",
             "end_date",
         ]
 
 
-class CoursePageObjectField(serializers.RelatedField):
-    def to_representation(self, value):
-        return CoursePageSerializer(instance=value).data
-
-
 class CourseProductPurchasableObjectSerializer(serializers.ModelSerializer):
-    page = CoursePageObjectField(read_only=True)
+    page = CoursePageSerializer(read_only=True, allow_null=True)
 
     class Meta:
         model = Course
@@ -165,6 +204,7 @@ class CourseProductPurchasableObjectSerializer(serializers.ModelSerializer):
 
 
 class CourseRunProductPurchasableObjectSerializer(serializers.ModelSerializer):
+    type = PurchasableObjectTypeField(CONTENT_TYPE_MODEL_COURSERUN)
     course = CourseProductPurchasableObjectSerializer(read_only=True)
     readable_id = serializers.CharField(source="text_id")
 
@@ -172,6 +212,7 @@ class CourseRunProductPurchasableObjectSerializer(serializers.ModelSerializer):
         model = CourseRun
         fields = [
             "id",
+            "type",
             "title",
             "run_tag",
             "start_date",
@@ -184,72 +225,23 @@ class CourseRunProductPurchasableObjectSerializer(serializers.ModelSerializer):
         ]
 
 
-class ProgramPageObjectField(serializers.RelatedField):
-    def to_representation(self, value):
-        return ProgramPageSerializer(instance=value).data
-
-
 class ProgramProductPurchasableObjectSerializer(serializers.ModelSerializer):
-    page = ProgramPageObjectField(read_only=True)
+    type = PurchasableObjectTypeField(CONTENT_TYPE_MODEL_PROGRAM)
+    page = ProgramPageSerializer(read_only=True, allow_null=True)
 
     class Meta:
         model = Program
-        fields = ["id", "title", "readable_id", "page"]
+        fields = ["id", "type", "title", "readable_id", "page"]
 
 
 class InvalidPurchasableObjectTypeError(Exception):
     """Exception raised for invalid purchasable object types."""
 
 
-@extend_schema_field(
-    {
-        "oneOf": [
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "run_tag": {"type": "string"},
-                    "start_date": {"type": "string", "format": "date-time"},
-                    "end_date": {"type": "string", "format": "date-time"},
-                },
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "title": {"type": "string"},
-                    "run_tag": {"type": "string"},
-                    "start_date": {"type": "string", "format": "date-time"},
-                    "end_date": {"type": "string", "format": "date-time"},
-                    "course": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "integer"},
-                            "title": {"type": "string"},
-                            "page": {"type": "object"},
-                        },
-                    },
-                    "readable_id": {"type": "string"},
-                    "enrollment_start": {"type": "string", "format": "date-time"},
-                    "enrollment_end": {"type": "string", "format": "date-time"},
-                    "course_number": {"type": "string"},
-                },
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "title": {"type": "string"},
-                    "readable_id": {"type": "string"},
-                    "page": {"type": "object"},
-                },
-            },
-        ]
-    }
-)
 class ProductPurchasableObjectField(serializers.RelatedField):
     """Field for serializing purchasable objects (CourseRun, ProgramRun, or Program)"""
 
+    schema_component_name = "ProductPurchasableObject"
     serializer_classes = {
         ProgramRun: ProgramRunProductPurchasableObjectSerializer,
         CourseRun: CourseRunProductPurchasableObjectSerializer,
@@ -268,6 +260,34 @@ class ProductPurchasableObjectField(serializers.RelatedField):
         raise InvalidPurchasableObjectTypeError(error_message)
 
 
+class PurchasableObjectFieldExtension(OpenApiSerializerFieldExtension):
+    """
+    Documents a purchasable-object field as a oneOf of its serializers, told
+    apart by `type`.
+
+    The field is read-only, so it has no request schema. Resolving the variant
+    serializers for the request direction anyway (as @extend_schema_field does)
+    publishes a set of *Request components that nothing references.
+    """
+
+    target_class = ProductPurchasableObjectField
+    match_subclasses = True
+
+    def map_serializer_field(self, auto_schema, direction):
+        if direction == "request":
+            return None
+        field = self.target
+        proxy = PolymorphicProxySerializer(
+            component_name=field.schema_component_name,
+            serializers={
+                serializer_class().fields["type"].value: serializer_class
+                for serializer_class in field.serializer_classes.values()
+            },
+            resource_type_field_name="type",
+        )
+        return auto_schema.resolve_serializer(proxy, direction).ref
+
+
 class BaseProductSerializer(serializers.ModelSerializer):
     """Simple serializer for Product without related purchasable objects"""
 
@@ -284,7 +304,10 @@ class BaseProductSerializer(serializers.ModelSerializer):
 class ProductSerializer(BaseProductSerializer):
     """Serializes a product, including the purchasable object."""
 
-    purchasable_object = ProductPurchasableObjectField(read_only=True)
+    # Deleting a run or program leaves its product in place and active: the
+    # `delete_protect` rule on `ecommerce_product` discards the cascade's
+    # DELETE. Such a product has no `purchasable_object`.
+    purchasable_object = ProductPurchasableObjectField(read_only=True, allow_null=True)
 
     class Meta:
         fields = [
@@ -297,12 +320,52 @@ class ProductSerializer(BaseProductSerializer):
 class BasketItemSerializer(serializers.ModelSerializer):
     """BasketItem model serializer"""
 
-    def perform_create(self, validated_data):
-        basket = Basket.objects.get(user=validated_data["user"])
-        # Product queryset returns active Products by default
-        product = Product.objects.get(id=validated_data["product"])
-        item, _ = BasketItem.objects.get_or_create(basket=basket, product=product)
+    def create(self, validated_data):
+        """Always add the item to the requester's own basket."""
+
+        request = self.context["request"]
+        product = validated_data.get("product")
+
+        # Lock the basket row so concurrent identical POSTs can't both insert.
+        with transaction.atomic():
+            basket = establish_basket_for_request(request, for_update=True)
+            item = BasketItem.objects.filter(basket=basket, product=product).first()
+            if item is None:
+                item = BasketItem.objects.create(basket=basket, product=product)
+
         return item
+
+    def update(self, instance, validated_data):
+        """Change the item's product, under the basket lock to avoid duplicates."""
+
+        product = validated_data.get("product")
+
+        # Hold the same basket row lock as create() so concurrent PATCHes can't
+        # both pass the duplicate check and leave duplicate products in the basket.
+        with transaction.atomic():
+            try:
+                models.Basket.objects.select_for_update().get(pk=instance.basket_id)
+
+                # The view loaded the item before we held the lock; a concurrent
+                # cart replacement may have deleted it (or its basket) since.
+                # Re-fetch under the lock so we never save a deleted instance.
+                instance = BasketItem.objects.select_for_update().get(
+                    pk=instance.pk, basket_id=instance.basket_id
+                )
+            except (models.Basket.DoesNotExist, BasketItem.DoesNotExist):
+                raise NotFound from None
+
+            if (
+                product is not None
+                and BasketItem.objects.filter(
+                    basket_id=instance.basket_id, product=product
+                )
+                .exclude(pk=instance.pk)
+                .exists()
+            ):
+                raise ValidationError({"product": "Product is already in the basket."})
+
+            return super().update(instance, validated_data)
 
     class Meta:
         model = models.BasketItem
@@ -310,6 +373,9 @@ class BasketItemSerializer(serializers.ModelSerializer):
             "basket",
             "product",
             "id",
+        ]
+        read_only_fields = [
+            "basket",
         ]
 
 
@@ -358,48 +424,33 @@ class RedeemedDiscountSerializer(serializers.ModelSerializer):
 
 
 class BasketItemWithProductSerializer(serializers.ModelSerializer):
-    product = serializers.SerializerMethodField()
-
-    def get_product(self, instance):
-        return ProductSerializer(instance=instance.product, context=self.context).data
+    product = ProductSerializer(read_only=True)
 
     class Meta:
         model = models.BasketItem
         fields = ["basket", "product", "id"]
-        depth = 1
 
 
 class BasketWithProductSerializer(serializers.ModelSerializer):
     """Serializer for Basket model with product details"""
 
     basket_items = serializers.SerializerMethodField()
-    total_price = serializers.SerializerMethodField()
-    discounted_price = serializers.SerializerMethodField()
+    # No max_digits: a total grows with each item's quantity, so it has no
+    # ceiling to document.
+    total_price = DecimalMethodField(
+        max_digits=None,
+        decimal_places=2,
+        help_text="Get total price of all items in basket before discounts",
+    )
+    discounted_price = DecimalMethodField(
+        max_digits=None,
+        decimal_places=2,
+        help_text="Get total price after any discounts are applied",
+    )
     discounts = serializers.SerializerMethodField()
 
-    @extend_schema_field(
-        {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "basket": {"type": "integer"},
-                    "product": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "integer"},
-                            "price": {"type": "number"},
-                            "description": {"type": "string"},
-                            "is_active": {"type": "boolean"},
-                            "purchasable_object": {"type": "object"},
-                        },
-                    },
-                    "id": {"type": "integer"},
-                },
-            },
-        }
-    )
-    def get_basket_items(self, instance) -> list[BasketItemWithProductSerializer]:
+    @extend_schema_field(BasketItemWithProductSerializer(many=True))
+    def get_basket_items(self, instance):
         """
         Get items in the basket with their associated product details
 
@@ -414,7 +465,6 @@ class BasketWithProductSerializer(serializers.ModelSerializer):
             for basket in instance.basket_items.select_related("product")
         ]
 
-    @extend_schema_field(Decimal)
     def get_total_price(self, instance) -> Decimal:
         """Get total price of all items in basket before discounts"""
         return Decimal(
@@ -424,7 +474,6 @@ class BasketWithProductSerializer(serializers.ModelSerializer):
             )
         )
 
-    @extend_schema_field(Decimal)
     def get_discounted_price(self, instance) -> Decimal:
         """Get total price after any discounts are applied"""
         discounts = instance.discounts.all()
@@ -467,6 +516,34 @@ class BasketWithProductSerializer(serializers.ModelSerializer):
         ]
 
 
+class AddDiscountResponseSerializer(BasketWithProductSerializer):
+    """
+    The basket after a discount code was submitted, plus what happened to the
+    code. A code that isn't valid for the basket gets the same 404 as an
+    unknown code, so "not_valid" never appears here.
+    """
+
+    # The view passes the outcome in the serializer context as
+    # "discount_result" (a DiscountApplication).
+    discount_result = serializers.SerializerMethodField()
+
+    @extend_schema_field(
+        serializers.ChoiceField(
+            choices=[
+                DiscountApplication.APPLIED,
+                DiscountApplication.NOT_BETTER,
+                DiscountApplication.CONTRACT_CODE_KEPT,
+            ]
+        )
+    )
+    def get_discount_result(self, _instance) -> str:
+        """Return the outcome the view put in the serializer context."""
+        return self.context["discount_result"]
+
+    class Meta(BasketWithProductSerializer.Meta):
+        fields = [*BasketWithProductSerializer.Meta.fields, "discount_result"]
+
+
 class LineCourseSerializer(serializers.ModelSerializer):
     """
     The course of a purchased run, without its CMS page. `readable_id` matches
@@ -488,56 +565,13 @@ class LineCourseRunSerializer(CourseRunProductPurchasableObjectSerializer):
 class LineProgramSerializer(serializers.ModelSerializer):
     """A purchased program, without its CMS page."""
 
+    type = PurchasableObjectTypeField(CONTENT_TYPE_MODEL_PROGRAM)
+
     class Meta:
         model = Program
-        fields = ["id", "title", "readable_id"]
+        fields = ["id", "type", "title", "readable_id"]
 
 
-@extend_schema_field(
-    {
-        "oneOf": [
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "run_tag": {"type": "string"},
-                    "start_date": {"type": "string", "format": "date-time"},
-                    "end_date": {"type": "string", "format": "date-time"},
-                },
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "title": {"type": "string"},
-                    "run_tag": {"type": "string"},
-                    "start_date": {"type": "string", "format": "date-time"},
-                    "end_date": {"type": "string", "format": "date-time"},
-                    "course": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "integer"},
-                            "title": {"type": "string"},
-                            "readable_id": {"type": "string"},
-                        },
-                    },
-                    "readable_id": {"type": "string"},
-                    "enrollment_start": {"type": "string", "format": "date-time"},
-                    "enrollment_end": {"type": "string", "format": "date-time"},
-                    "course_number": {"type": "string"},
-                },
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "title": {"type": "string"},
-                    "readable_id": {"type": "string"},
-                },
-            },
-        ]
-    }
-)
 class LinePurchasableObjectField(ProductPurchasableObjectField):
     """
     The courseware a line bought: a CourseRun, ProgramRun or Program.
@@ -549,6 +583,7 @@ class LinePurchasableObjectField(ProductPurchasableObjectField):
     would mean carrying the course API's page prefetches into the order views.
     """
 
+    schema_component_name = "LineProductPurchasableObject"
     serializer_classes = {
         ProgramRun: ProgramRunProductPurchasableObjectSerializer,
         CourseRun: LineCourseRunSerializer,
@@ -559,7 +594,9 @@ class LinePurchasableObjectField(ProductPurchasableObjectField):
 class LineProductSerializer(BaseProductSerializer):
     """A line's product and the courseware it bought, without the CMS page."""
 
-    purchasable_object = LinePurchasableObjectField(read_only=True)
+    # Deleting a run or program leaves the lines that bought it in place, so
+    # the product of such a line has no `purchasable_object`.
+    purchasable_object = LinePurchasableObjectField(read_only=True, allow_null=True)
 
     class Meta:
         fields = [
@@ -651,13 +688,13 @@ class OrderSerializer(serializers.ModelSerializer):
     )
     def get_refunds(self, instance):
         refunds = []
-        for transaction in (
+        for refund_txn in (
             models.Transaction.objects.filter(order=instance)
             .filter(transaction_type=TRANSACTION_TYPE_REFUND)
             .all()
         ):
             refunds.append(  # noqa: PERF401
-                {"amount": transaction.amount, "date": transaction.created_on}
+                {"amount": refund_txn.amount, "date": refund_txn.created_on}
             )
 
         return refunds
@@ -1224,6 +1261,18 @@ class OrderReceiptSerializer(serializers.ModelSerializer):
         model = models.Order
 
 
+class _GatewayPayloadField(serializers.JSONField):
+    """A payment gateway's checkout payload, as JSON."""
+
+    def to_representation(self, value):
+        # Stripe's payload is its Checkout Session. A redirect has no form data
+        # (the client goes to the top-level url), so the session isn't sent,
+        # and clients can't come to depend on Stripe's object shape.
+        if isinstance(value, stripe.StripeObject):
+            return {}
+        return super().to_representation(value)
+
+
 class CheckoutPayloadSerializer(serializers.Serializer):
     """Serializes the payload for the checkout data."""
 
@@ -1245,20 +1294,35 @@ class CheckoutPayloadSerializer(serializers.Serializer):
         default="POST",
         help_text="The method to use for the data - POST for form data, GET for redirect.",
     )
-    payload = serializers.JSONField(
-        read_only=True, required=False, default={}, help_text="The data for the form."
+    payload = _GatewayPayloadField(
+        read_only=True,
+        required=False,
+        default={},
+        help_text="The data for the form. Empty for a redirect.",
     )
     order_id = serializers.IntegerField(
         read_only=True,
-        required=False,
-        default=0,
-        help_text="If the order was automatically completed, the ID of the new order.",
+        help_text=(
+            "The ID of the order: already fulfilled if no_checkout is set, "
+            "otherwise pending until the payment goes through."
+        ),
     )
+
+    class Meta:
+        fields = [
+            "no_checkout",
+            "url",
+            "method",
+            "payload",
+            "order_id",
+        ]
+
+
+class CheckoutErrorSerializer(serializers.Serializer):
+    """Why a checkout was refused. Only error is always there."""
+
     error = serializers.ChoiceField(
-        read_only=True,
-        required=False,
-        default=None,
-        help_text="Error message for the order, if there is one.",
+        help_text="Why the checkout was refused.",
         choices=(
             USER_MSG_TYPE_ENROLL_BLOCKED,
             USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
@@ -1273,32 +1337,22 @@ class CheckoutPayloadSerializer(serializers.Serializer):
             USER_MSG_TYPE_PAYMENT_ERROR,
         ),
     )
+    order_id = serializers.IntegerField(
+        required=False,
+        help_text="With a payment-pending-processing error, the ID of the order being paid for.",
+    )
     missing_fields = serializers.ListField(
         child=serializers.CharField(),
-        read_only=True,
         required=False,
-        default=list,
         help_text="With a profile-incomplete error, the profile fields to fix.",
     )
     reason_code = serializers.CharField(
-        read_only=True,
         required=False,
-        default=None,
-        allow_null=True,
-        help_text="With an enroll-compliance-declined error, the support code (CS_700).",
+        help_text=(
+            "The support code: CS_700 with an enroll-compliance-declined error, "
+            "CS_701 with a profile-incomplete error."
+        ),
     )
-
-    class Meta:
-        fields = [
-            "no_checkout",
-            "url",
-            "method",
-            "payload",
-            "order_id",
-            "error",
-            "missing_fields",
-            "reason_code",
-        ]
 
 
 class OrderStatusSerializer(serializers.ModelSerializer):

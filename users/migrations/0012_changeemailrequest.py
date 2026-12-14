@@ -3,8 +3,7 @@
 import django.db.models.deletion
 from django.conf import settings
 from django.db import migrations, models
-
-import users.models
+from django.utils import timezone
 
 
 class Migration(migrations.Migration):
@@ -29,7 +28,7 @@ class Migration(migrations.Migration):
                 (
                     "code",
                     models.CharField(
-                        default=users.models.generate_change_email_code,
+                        default="",
                         max_length=32,
                         unique=True,
                     ),
@@ -37,9 +36,7 @@ class Migration(migrations.Migration):
                 ("confirmed", models.BooleanField(default=False)),
                 (
                     "expires_on",
-                    models.DateTimeField(
-                        default=users.models.generate_change_email_expires
-                    ),
+                    models.DateTimeField(default=timezone.now),
                 ),
                 (
                     "user",

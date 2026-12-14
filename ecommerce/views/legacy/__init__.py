@@ -13,7 +13,12 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Count, Q
-from django.http import Http404, HttpResponse, HttpResponseRedirect
+from django.http import (
+    Http404,
+    HttpResponse,
+    HttpResponseForbidden,
+    HttpResponseRedirect,
+)
 from django.shortcuts import render
 from django.urls import reverse
 from django.utils.decorators import method_decorator
@@ -41,6 +46,7 @@ from rest_framework.viewsets import (
 from rest_framework_extensions.mixins import NestedViewSetMixin
 
 from b2b.api import is_product_courserun, is_product_program
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.models import (
     Course,
     CourseRun,
@@ -284,10 +290,14 @@ class BasketItemViewSet(
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
+        """Return just basket items owned by the user."""
+
         return BasketItem.objects.filter(basket__user=self.request.user)
 
     def create(self, request, *args, **kwargs):  # noqa: ARG002
-        basket = Basket.objects.get(user=request.user)
+        """Create a basket item, ensuring the item/basket is owned by the current user."""
+
+        basket = api.establish_basket_for_request(request)
         product_id = request.data.get("product")
         serializer = self.get_serializer(
             data={"product": product_id, "basket": basket.id}
@@ -862,7 +872,7 @@ class CheckoutCallbackView(View):
         ):
             user_email = (
                 "anonymous"
-                if not request.user or request.user.is_anomymous
+                if not request.user or request.user.is_anonymous
                 else request.user.email
             )
 
@@ -870,9 +880,7 @@ class CheckoutCallbackView(View):
                 "CheckoutCallbackView: unable to validate the processor payload for user %s",
                 user_email,
             )
-            return Response(
-                "Unable to validate request.", status=status.HTTP_403_UNAUTHORIZED
-            )
+            return HttpResponseForbidden("Unable to validate request.")
 
         with transaction.atomic():
             order = api.get_order_from_cybersource_payment_response(request)
@@ -1133,20 +1141,21 @@ class CheckoutProductView(RedirectView):
             return None
         run = runs[0]
 
-        # Only a program the learner actually paid for counts - a verified
+        # Only a program the learner actually paid for counts - an upgraded
         # enrollment can also be set without a purchase (e.g. by staff), and
         # that shouldn't make the program's courses free.
         # order_by keeps this deterministic if the learner somehow holds more
-        # than one matching verified program enrollment (e.g. the course is
+        # than one matching upgraded program enrollment (e.g. the course is
         # in multiple programs) -- prefer the most recently created one.
         program_enrollment = (
             ProgramEnrollment.objects.filter(
                 user=self.request.user,
-                enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+                enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
                 active=True,
                 program__all_requirements__course=run.course,
                 program__id__in=PaidProgram.objects.filter(
-                    user=self.request.user
+                    user=self.request.user,
+                    order__state=OrderStatus.FULFILLED,
                 ).values_list("program__id", flat=True),
             )
             .distinct()
@@ -1299,7 +1308,10 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_BASKET_EMPTY},
             )
-        if "checkout_unavailable" in checkout_payload:
+        if (
+            "checkout_unavailable" in checkout_payload
+            or "order_cancelled" in checkout_payload
+        ):
             return redirect_with_user_message(
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_PAYMENT_ERROR},

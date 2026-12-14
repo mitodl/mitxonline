@@ -8,6 +8,7 @@ XPRO_COURSEWARE_ID_PREFIX = "PRO+"
 CONTENT_TYPE_MODEL_PROGRAM = "program"
 CONTENT_TYPE_MODEL_COURSE = "course"
 CONTENT_TYPE_MODEL_COURSERUN = "courserun"
+CONTENT_TYPE_MODEL_PROGRAMRUN = "programrun"
 DEFAULT_COURSE_IMG_PATH = "images/mit-dome.png"
 VALID_PRODUCT_TYPES = {CONTENT_TYPE_MODEL_COURSERUN, CONTENT_TYPE_MODEL_PROGRAM}
 VALID_PRODUCT_TYPE_CHOICES = list(zip(VALID_PRODUCT_TYPES, VALID_PRODUCT_TYPES))
@@ -19,11 +20,13 @@ PROGRAM_DISPLAY_MODE_CHOICES = [
 ]
 
 # Program enrollment modes. "upgrade" is the program-only mode for a learner who
-# purchased the program (or was granted it through a B2B contract), and is
+# purchased the program (or was granted it through a B2B contract), which
+# entitles them to verified course run enrollments within it. It is
 # deliberately not edX's "verified", which keeps its course run meaning and must
-# not be used for runs. Nothing sets "upgrade" yet: it is published here first
-# so API consumers can handle it before program enrollments move to it
-# (hq#14063). Until then upgraded program enrollments use "verified".
+# not be used for runs (hq#14063). Program enrollments are otherwise audit.
+# "verified" stays in PROGRAM_ENROLLMENT_MODES only because it is a published
+# API value and rows written by older code may still hold it; nothing sets it
+# on a program enrollment any more, and such rows are not treated as upgraded.
 PROGRAM_ENROLLMENT_UPGRADE_MODE = "upgrade"
 PROGRAM_ENROLLMENT_MODES = (
     EDX_ENROLLMENT_AUDIT_MODE,
@@ -66,14 +69,14 @@ COURSE_KEY_PATTERN = r"^course-v1:[^+]+\+[^+]+\+[^+]+$"
 #
 # This is used to generate the courseware URL for a course run, which is
 # computed from the readable_id (courseware_id) and the edX base URL configured
-# in settings (OPENEDX_BASE_REDIRECT_URL).
+# in settings (OPENEDX_COURSE_BASE_URL).
 #
 # Example: https://edx.example.com/learn/course/course-v1:MITx+18.01x+3T2023/home
 #
 # Configuration Settings:
-# - OPENEDX_BASE_REDIRECT_URL: the base URL for edX redirects (e.g., https://edx.example.com)
+# - OPENEDX_COURSE_BASE_URL: the base URL for edX course pages (e.g., https://edx.example.com)
 #
-# The generated URL uses the pattern: {OPENEDX_BASE_REDIRECT_URL}/learn/course/{readable_id}/home
+# The generated URL uses the pattern: {OPENEDX_COURSE_BASE_URL}/learn/course/{readable_id}/home
 COURSEWARE_URL_PATTERN_TEMPLATE = "/learn/course/{courseware_id}/home"
 
 # Course Variant Settings
@@ -263,3 +266,11 @@ COURSE_VARIANT_LANGUAGE_OVERRIDE = {
     "zh_HANS": "Chinese - Simplified",
     "zh_HK": "Chinese - Hong Kong",
 }
+
+# `node_type` of a program requirement. The program API leaves out the root node;
+# the learner record returns the whole tree, root included.
+PROGRAM_REQUIREMENT_NODE_TYPES = ("operator", "course", "program", "track")
+LEARNER_RECORD_REQUIREMENT_NODE_TYPES = (
+    "program_root",
+    *PROGRAM_REQUIREMENT_NODE_TYPES,
+)

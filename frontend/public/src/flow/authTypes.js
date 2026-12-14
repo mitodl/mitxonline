@@ -1,44 +1,5 @@
 // @flow
 
-// API response types
-export type AuthStates =
-  | "success"
-  | "inactive"
-  | "invalid-email"
-  | "user-blocked"
-  | "error"
-  | "error-temporary"
-  | "login/email"
-  | "login/password"
-  | "login/provider"
-  | "register/email"
-  | "register/confirm-sent"
-  | "register/confirm"
-  | "register/details"
-  | "register/required"
-
-export type AuthFlow = "register" | "login"
-
-export type AuthErrors = Array<string>
-
-export type AuthFieldErrors = {
-  [string]: string
-}
-
-export type AuthExtraData = {
-  name?: string
-}
-
-export type AuthResponse = {
-  partial_token: ?string,
-  flow: AuthFlow,
-  state: AuthStates,
-  errors: AuthErrors,
-  field_errors: AuthFieldErrors,
-  redirect_url: ?string,
-  extra_data: AuthExtraData
-}
-
 export type LegalAddress = {
   country: string,
   first_name?: string,
@@ -116,23 +77,10 @@ export type ProfileForm = {
   profile: UserProfile
 }
 
-export type EmailFormValues = {
-  email: string
-}
-
-export type PasswordFormValues = {
-  password: string
-}
-
 export type UserProfileForm = {
   email: string,
   name: string,
   legal_address: ?LegalAddress
-}
-
-export type updateEmailResponse = {
-  confirmed: boolean,
-  detail: ?string
 }
 
 export type LearnerRecordUser = {

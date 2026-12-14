@@ -4,6 +4,7 @@ import logging
 
 import pluggy
 
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.models import (
     CourseRun,
     CourseRunEnrollment,
@@ -129,7 +130,7 @@ def _create_program_enrollment(line) -> str | None:
     enrollments = create_program_enrollments(
         line.order.purchaser,
         [purchased_program],
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
     )
 
     PaidProgram.objects.create(
@@ -149,7 +150,7 @@ def _create_program_enrollment(line) -> str | None:
             line.order.reference_number,
             line.order.purchaser_id,
             purchased_program.readable_id,
-            EDX_ENROLLMENT_VERIFIED_MODE,
+            PROGRAM_ENROLLMENT_UPGRADE_MODE,
             [enrollment.run.courseware_id for enrollment in upgraded],
         )
 

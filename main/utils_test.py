@@ -40,7 +40,6 @@ def test_get_js_settings(settings, rf):
     settings.ENVIRONMENT = "test"
     settings.VERSION = "4.5.6"
     settings.EMAIL_SUPPORT = "support@text.com"
-    settings.RECAPTCHA_SITE_KEY = "fake_key"
 
     request = rf.get("/")
 
@@ -49,14 +48,11 @@ def test_get_js_settings(settings, rf):
         "environment": settings.ENVIRONMENT,
         "sentry_dsn": remove_password_from_url(settings.SENTRY_DSN),
         "release_version": settings.VERSION,
-        "recaptchaKey": settings.RECAPTCHA_SITE_KEY,
         "support_email": settings.EMAIL_SUPPORT,
         "site_name": settings.SITE_NAME,
         "features": {},
         "posthog_api_token": settings.POSTHOG_PROJECT_API_KEY,
         "posthog_api_host": settings.POSTHOG_API_HOST,
-        "oidc_login_url": None,
-        "api_gateway_enabled": not settings.MITOL_APIGATEWAY_DISABLE_MIDDLEWARE,
         "mit_learn_terms_url": settings.MIT_LEARN_TERMS_URL,
         "mit_learn_privacy_url": settings.MIT_LEARN_PRIVACY_URL,
         "mit_learn_honor_code_url": settings.MIT_LEARN_HONOR_CODE_URL,

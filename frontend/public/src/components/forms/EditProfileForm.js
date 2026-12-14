@@ -70,7 +70,6 @@ const EditProfileForm = ({ onSubmit, countries, user }: Props) => {
               errors={errors}
               countries={countries}
               values={values}
-              isNewAccount={false}
             />
             <GenderAndDOBProfileFields errors={errors} />
             <AddlProfileFields errors={errors} values={values} />

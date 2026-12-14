@@ -9,7 +9,6 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.contenttypes.prefetch import GenericPrefetch
-from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Count, Prefetch, Q
 from django.http import Http404
@@ -22,9 +21,10 @@ from drf_spectacular.utils import (
     OpenApiTypes,
     extend_schema,
     extend_schema_view,
+    inline_serializer,
 )
 from mitol.common.utils import now_in_utc
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.exceptions import ParseError
@@ -59,6 +59,7 @@ from ecommerce.api import (
     get_auto_apply_discounts_for_basket,
     quote_user_price,
 )
+from ecommerce.constants import DiscountApplication
 from ecommerce.discount_sources import funds_fulfilled_redemption_exists
 from ecommerce.exceptions import ProductBlockedError
 from ecommerce.models import (
@@ -77,8 +78,10 @@ from ecommerce.models import (
 )
 from ecommerce.serializers import BulkDiscountSerializer
 from ecommerce.serializers.v0 import (
+    AddDiscountResponseSerializer,
     BasketItemSerializer,
     BasketWithProductSerializer,
+    CheckoutErrorSerializer,
     CheckoutPayloadSerializer,
     DiscountProductSerializer,
     DiscountRedemptionSerializer,
@@ -136,9 +139,16 @@ class BasketItemViewSet(ModelViewSet):
         if getattr(self, "swagger_fake_view", False):
             return BasketItem.objects.none()
 
+        basket_id = self.kwargs.get("parent_lookup_basket", "")
+        if not (basket_id.isascii() and basket_id.isdigit()):
+            raise Http404
+
         # BasketItem has no Meta.ordering, so without this the row order is
         # whatever Postgres hands back - it varies between requests.
-        return BasketItem.objects.filter(basket__user=self.request.user).order_by("id")
+        return BasketItem.objects.filter(
+            basket__user=self.request.user,
+            basket__id=basket_id,
+        ).order_by("id")
 
 
 @extend_schema_view(
@@ -169,14 +179,29 @@ class BasketViewSet(ReadOnlyModelViewSet):
         return Basket.objects.filter(user=self.request.user).all()
 
 
+_AddDiscountErrorSerializer = inline_serializer(
+    name="AddDiscountError", fields={"error": serializers.CharField()}
+)
+
+
 @extend_schema(
     description=(
-        "Creates or updates a basket for the current user, "
-        "adding the discount if valid."
+        "Creates or updates a basket for the current user, adding the discount "
+        "if it's valid for the basket and prices some item at or below what the "
+        "basket's current discount charges for it. `discount_result` says which happened: "
+        "`applied`, or `not_better` when the basket keeps its current discount. "
+        "`contract_code_kept` means a basket item is tied to a B2B contract and the "
+        "basket keeps that contract's code, whatever the submitted code would "
+        "charge. A code that doesn't exist and a code that isn't valid for the basket "
+        "both get the same 404; a request without `discount_code` gets a 400."
     ),
     methods=["POST"],
     request=None,
-    responses=BasketWithProductSerializer,
+    responses={
+        200: AddDiscountResponseSerializer,
+        400: _AddDiscountErrorSerializer,
+        404: _AddDiscountErrorSerializer,
+    },
     parameters=[
         OpenApiParameter(
             "discount_code", OpenApiTypes.STR, OpenApiParameter.QUERY, required=True
@@ -195,29 +220,39 @@ def add_discount_to_basket(request):
     Returns:
         Response: HTTP response
     """
-    basket = Basket.establish_basket(request)
     discount_code = request.query_params.get("discount_code")
-
-    try:
-        discount = Discount.objects.get(discount_code=discount_code)
-    except Discount.DoesNotExist:
+    if not discount_code:
         return Response(
-            {"error": f"Discount '{discount_code}' not found"},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    try:
-        apply_discount_to_basket(basket, discount)
-    except ValueError:
-        return Response(
-            {"error": "An error occurred while applying the discount."},
+            {"error": "discount_code is required"},
             status=status.HTTP_400_BAD_REQUEST,
         )
-
-    return Response(
-        BasketWithProductSerializer(basket).data,
-        status=status.HTTP_200_OK,
+    # A real code that isn't valid for this basket gets the same response as
+    # an unknown one, so this endpoint doesn't confirm that a single-use or
+    # learner-tied code exists.
+    not_found = Response(
+        {"error": f"Discount '{discount_code}' not found"},
+        status=status.HTTP_404_NOT_FOUND,
     )
+
+    # The lock makes concurrent submissions compare against each other's
+    # result, so a weaker code can't overwrite a stronger one, and keeps the
+    # response's basket the one this request's result describes.
+    with transaction.atomic():
+        # Establish the basket before looking the code up, so an unknown code
+        # and an invalid one both leave the learner with a basket.
+        basket = establish_basket_for_request(request, for_update=True)
+        try:
+            discount = Discount.objects.get(discount_code=discount_code)
+        except Discount.DoesNotExist:
+            return not_found
+        result = apply_discount_to_basket(basket, discount)
+        if result == DiscountApplication.NOT_VALID:
+            return not_found
+        data = AddDiscountResponseSerializer(
+            basket, context={"discount_result": result}
+        ).data
+
+    return Response(data, status=status.HTTP_200_OK)
 
 
 def _create_basket_from_product(
@@ -532,19 +567,37 @@ def clear_basket(request):
 
 
 @extend_schema(
-    description=("Returns the payload necessary to start the payment process."),
-    methods=["GET"],
+    description=(
+        "Creates a pending order from the user's basket and returns the payload "
+        "necessary to start the payment process. A basket that costs nothing is "
+        "fulfilled instead, and the response sets `no_checkout`."
+    ),
+    methods=["POST"],
+    request=None,
     responses={
         200: CheckoutPayloadSerializer,
-        400: {
-            "oneOf": [
-                {"$ref": "#/components/schemas/CheckoutPayload"},
-                {"type": "string", "enum": ["No basket"]},
-            ],
-        },
+        400: OpenApiResponse(
+            CheckoutErrorSerializer,
+            description="The checkout was refused; `error` says why.",
+        ),
+        409: OpenApiResponse(
+            CheckoutErrorSerializer,
+            description=(
+                "The order was cancelled while its payment page was being "
+                "opened, by a newer checkout or by staff. Checking out again "
+                "starts a new order."
+            ),
+        ),
+        502: OpenApiResponse(
+            CheckoutErrorSerializer,
+            description=(
+                "Stripe couldn't be reached to close an earlier payment page, "
+                "so no new one was opened. Try again later."
+            ),
+        ),
     },
 )
-@api_view(["GET"])
+@api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def checkout_basket(request):
     """
@@ -554,15 +607,17 @@ def checkout_basket(request):
     into an Order, and returns the data to start the checkout process.
     """
 
-    try:
-        payload = generate_checkout_payload(request)
-        req_status = (
-            status.HTTP_400_BAD_REQUEST if "error" in payload else status.HTTP_200_OK
-        )
+    payload = generate_checkout_payload(request)
+    if "error" not in payload:
+        return Response(CheckoutPayloadSerializer(payload).data)
 
-        return Response(CheckoutPayloadSerializer(payload).data, status=req_status)
-    except ObjectDoesNotExist:
-        return Response("No basket", status=status.HTTP_400_BAD_REQUEST)
+    if "checkout_unavailable" in payload:
+        refusal_status = status.HTTP_502_BAD_GATEWAY
+    elif "order_cancelled" in payload:
+        refusal_status = status.HTTP_409_CONFLICT
+    else:
+        refusal_status = status.HTTP_400_BAD_REQUEST
+    return Response(CheckoutErrorSerializer(payload).data, status=refusal_status)
 
 
 class ProductsPagination(LimitOffsetPagination):

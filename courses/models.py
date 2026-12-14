@@ -1924,7 +1924,7 @@ class CourseRun(TimestampedModel, VariantOptionsModel):
         ).exists()
 
     @property
-    def course_number(self):
+    def course_number(self) -> str:
         """
         Returns:
             str: Course number (last part of readable_id, after the final +)

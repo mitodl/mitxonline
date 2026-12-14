@@ -1,5 +1,6 @@
 """Ecommerce APIs"""
 
+import contextlib
 import logging
 import uuid
 from dataclasses import dataclass
@@ -35,7 +36,10 @@ from courses.api import (
     deactivate_run_enrollment,
     downgrade_program_enrollment_and_verified_runs,
 )
-from courses.constants import ENROLL_CHANGE_STATUS_REFUNDED
+from courses.constants import (
+    ENROLL_CHANGE_STATUS_REFUNDED,
+    PROGRAM_ENROLLMENT_UPGRADE_MODE,
+)
 from courses.models import CourseRunEnrollment, Program
 from courses.utils import is_uai_course_run, is_xpro_course_run
 from ecommerce.constants import (
@@ -78,6 +82,7 @@ from ecommerce.constants import (
     STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
     TRANSACTION_TYPE_PAYMENT,
     ZERO_PAYMENT_DATA,
+    DiscountApplication,
 )
 from ecommerce.discount_sources import (
     double_spent_source_line_ids,
@@ -126,7 +131,7 @@ from main.constants import (
 from main.plugin_manager import get_plugin_manager
 from main.utils import parse_supplied_date
 from openedx.api import create_user
-from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
+from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE
 from openedx.tasks import create_user_from_id
 
 log = logging.getLogger(__name__)
@@ -451,10 +456,11 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
         if not still_pending:
             expire_cancelled_stripe_checkout.delay(order.id)
             return {
-                "checkout_unavailable": True,
+                "order_cancelled": True,
                 "error": USER_MSG_TYPE_PAYMENT_ERROR,
             }
 
+    payload["order_id"] = order.id
     return payload
 
 
@@ -1223,10 +1229,45 @@ def record_order_refund(
     return refund_transaction
 
 
+def _deactivate_refunded_enrollment(enrollment):
+    """
+    Deactivate one enrollment for a refund. If edX refuses the unenrollment,
+    deactivate the local record anyway so the learner isn't left enrolled here.
+    """
+    if deactivate_run_enrollment(enrollment, ENROLL_CHANGE_STATUS_REFUNDED) is None:
+        deactivate_run_enrollment(
+            enrollment,
+            ENROLL_CHANGE_STATUS_REFUNDED,
+            keep_failed_enrollments=True,
+        )
+
+
+def _run_covered_by_other_purchase(order, run):
+    """
+    Whether the purchaser is still entitled to the run through a different
+    fulfilled order: one that includes the run itself, or a program purchase
+    whose program (or a nested one) contains the run's course.
+    """
+    for other in Order.objects.filter(
+        purchaser=order.purchaser, state=OrderStatus.FULFILLED
+    ).exclude(pk=order.pk):
+        if run in other.purchased_runs:
+            return True
+        if any(
+            program.courses_qset_recursive.filter(id=run.course_id).exists()
+            for program in other.purchased_programs
+        ):
+            return True
+    return False
+
+
 def downgrade_learner_from_order(order_id):
     """
     Pulls the learner's enrollments from a specified order and downgrades them
-    to audit.
+    to audit. A run with no audit track is unenrolled instead. A run the learner
+    is still entitled to through another fulfilled order or a fulfilled program
+    purchase is left alone, and B2B-provisioned enrollments are never unenrolled
+    here, since their contract governs them.
     """
 
     order = Order.objects.get(pk=order_id)
@@ -1239,16 +1280,33 @@ def downgrade_learner_from_order(order_id):
         run
         for run in order.enrolled_paid_runs
         if CourseRunEnrollment.objects.filter(user=order.purchaser, run=run).exists()
+        and not _run_covered_by_other_purchase(order, run)
     ]
 
     if not active_runs:
+        return
+
+    # Runs with no audit track have nothing to downgrade to, so the learner
+    # should end up with no active enrollment rather than an audit one.
+    audit_runs = [run for run in active_runs if run.has_free_audit]
+    non_audit_runs = [run for run in active_runs if not run.has_free_audit]
+
+    for run in non_audit_runs:
+        # B2B-provisioned enrollments are governed by their contract, not by
+        # this payment (same rule as the program refund path).
+        for enrollment in CourseRunEnrollment.objects.filter(
+            user=order.purchaser, run=run, b2b_contract__isnull=True
+        ):
+            _deactivate_refunded_enrollment(enrollment)
+
+    if not audit_runs:
         return
 
     # Forcing the enrollment here - if the refund comes after the end date
     # for the course for whatever reason, we still want to revert the mode.
     create_run_enrollments(
         user=order.purchaser,
-        runs=active_runs,
+        runs=audit_runs,
         keep_failed_enrollments=True,
         mode=EDX_ENROLLMENT_AUDIT_MODE,
         change_status=ENROLL_CHANGE_STATUS_REFUNDED,
@@ -1258,7 +1316,8 @@ def downgrade_learner_from_order(order_id):
 
 def downgrade_enrollments_from_order(order_id):
     """
-    Downgrade all enrollments tied to a refunded order back to audit -
+    Downgrade all enrollments tied to a refunded order back to audit (or
+    unenroll them, where there is no audit track or nothing else covers them) -
     course-run enrollments (via downgrade_learner_from_order) and, for a
     program purchase, the ProgramEnrollment and the program's course-run
     enrollments that are verified only because of it (via
@@ -1283,18 +1342,8 @@ def unenroll_learner_from_order(order_id):
 
     for run in order.enrolled_paid_runs:
         for enrollment in run.enrollments.filter(user=order.purchaser).all():
-            try:
-                if (
-                    deactivate_run_enrollment(enrollment, ENROLL_CHANGE_STATUS_REFUNDED)
-                    is None
-                ):
-                    deactivate_run_enrollment(
-                        enrollment,
-                        ENROLL_CHANGE_STATUS_REFUNDED,
-                        keep_failed_enrollments=True,
-                    )
-            except ObjectDoesNotExist:  # noqa: PERF203
-                pass
+            with contextlib.suppress(ObjectDoesNotExist):
+                _deactivate_refunded_enrollment(enrollment)
 
 
 def _retrieve_pending_cybersource_orders(orders):
@@ -1918,7 +1967,9 @@ def get_auto_apply_discounts_for_basket(basket_id: int) -> QuerySet[Discount]:
     return _discounts_offered_to(basket.user, flexible_price_discounts)
 
 
-def apply_discount_to_basket(basket: Basket, discount: Discount, *, allow_finaid=False):
+def apply_discount_to_basket(
+    basket: Basket, discount: Discount, *, allow_finaid=False
+) -> DiscountApplication:
     """
     Apply a discount to a basket.
 
@@ -1931,17 +1982,23 @@ def apply_discount_to_basket(basket: Basket, discount: Discount, *, allow_finaid
     - The discount is not a discount marked as financial assistance
       (``payment_type``), unless allow_finaid is set
     - The discount prices some basket item at or below that item's current
-      discounted price
+      discounted price (comparing line totals, so quantity counts)
+    - The discount doesn't replace a contract's code while a basket item is
+      tied to that contract, unless it's a code for the same contract: checkout
+      rejects an item tied to a paid contract without its code
+      (``b2b.api.validate_basket_for_b2b_purchase``)
 
     For the single-item baskets checkout builds -- ``_create_basket_from_product``
     and ``create_basket_with_products`` in ecommerce/views/v0 empty the basket
     before adding, unless ENABLE_MULTIPLE_CART_ITEMS is on, which it is not by
     default -- the cheapest applicable discount wins whatever order the
-    candidates arrive in: no class of discount outranks another, so a user-tied
-    discount, a financial assistance tier discount, an automatic discount and a
-    typed-in code all compete on price alone, and a candidate that ties the
-    applied price replaces it, which is why the basket view applies the code the
-    learner typed in last. With several items the rule is bullet 3 exactly: a
+    candidates arrive in, except that a tied contract's code stays (bullet 4):
+    otherwise no class of discount outranks another, so a user-tied discount, a
+    financial assistance tier discount, an automatic discount and a typed-in
+    code all compete on price alone, and a candidate that ties the applied price
+    replaces it, which is why the basket view applies the code the learner typed
+    in last. Those views tie an item to a contract only after every other
+    discount is applied. With several items bullet 3 applies as written: a
     candidate is kept when it prices *some* item at or below the applied price,
     so which candidates survive, and the basket total, depend on the order they
     arrive in.
@@ -1954,31 +2011,53 @@ def apply_discount_to_basket(basket: Basket, discount: Discount, *, allow_finaid
         discount (Discount): The Discount to apply to the basket.
     Keyword Args:
         allow_finaid (bool): Allow a financial assistance discount through.
+    Returns:
+        DiscountApplication: APPLIED if the basket now carries the discount,
+        NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3,
+        CONTRACT_CODE_KEPT if it failed bullet 4.
     """
-    if discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
-        defaults = {
-            "redeemed_discount": discount,
-            "redemption_date": now_in_utc(),
-        }
+    if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
+        return DiscountApplication.NOT_VALID
 
-        if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
-            found_better = False
-
-            for item in basket.basket_items.all():
-                test_price = discount.discount_product(item.product, basket.user)
-                if test_price is not None and item.discounted_price >= test_price:
-                    found_better = True
-                    break
-
-            if not found_better:
-                return
-
-        BasketDiscount.objects.update_or_create(
-            redeemed_by=basket.user,
-            redeemed_basket=basket,
-            defaults=defaults,
-            create_defaults=defaults,
+    if (
+        basket.discounts.filter(
+            redeemed_discount__b2b_contract__in=basket.basket_items.values(
+                "b2b_contract"
+            )
         )
+        .exclude(redeemed_discount__b2b_contract=discount.b2b_contract_id)
+        .exists()
+    ):
+        return DiscountApplication.CONTRACT_CODE_KEPT
+
+    defaults = {
+        "redeemed_discount": discount,
+        "redemption_date": now_in_utc(),
+    }
+
+    if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
+        found_better = False
+
+        for item in basket.basket_items.all():
+            test_price = discount.discount_product(item.product, basket.user)
+            # test_price is a unit price; discounted_price is the line total.
+            if (
+                test_price is not None
+                and item.discounted_price >= test_price * item.quantity
+            ):
+                found_better = True
+                break
+
+        if not found_better:
+            return DiscountApplication.NOT_BETTER
+
+    BasketDiscount.objects.update_or_create(
+        redeemed_by=basket.user,
+        redeemed_basket=basket,
+        defaults=defaults,
+        create_defaults=defaults,
+    )
+    return DiscountApplication.APPLIED
 
 
 def create_verified_program_discount(program):
@@ -2026,7 +2105,7 @@ def create_verified_program_discount(program):
         discount_type=DISCOUNT_TYPE_PERCENT_OFF,
         redemption_type=REDEMPTION_TYPE_INTERNAL,
         payment_type=PAYMENT_TYPE_SALES,
-        discount_code=f"{program.readable_id}-{uuid.uuid4()}",
+        discount_code=Discount.make_program_discount_code(program.readable_id),
         is_bulk=True,
     )
 
@@ -2037,13 +2116,13 @@ def create_verified_program_discount(program):
 
 def _get_verified_program_course_run_product_and_discount(user, courserun, program):
     """
-    Validate a program-verified course run enrollment and return what's needed
+    Validate an upgraded-program course run enrollment and return what's needed
     to make its zero-value order.
 
     Args:
     - user: The learner.
     - courserun: The course run to purchase.
-    - program: The program the learner has a verified enrollment in.
+    - program: The program the learner has an upgraded enrollment in.
     Returns:
     - tuple of (Product, Discount): the run's active product and the program's
       internal discount
@@ -2056,9 +2135,9 @@ def _get_verified_program_course_run_product_and_discount(user, courserun, progr
     """
 
     if not program.enrollments.filter(
-        user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE, active=True
+        user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE, active=True
     ).exists():
-        msg = f"No verified enrollment for {user} for program {program}"
+        msg = f"No upgraded enrollment for {user} for program {program}"
         raise VerifiedProgramNoEnrollmentError(msg)
 
     # The program's internal discount prices whatever it is attached to, so
@@ -2088,7 +2167,7 @@ def _get_verified_program_course_run_product_and_discount(user, courserun, progr
 def create_verified_program_course_run_order(user, courserun, program):
     """
     Create a verified course run enrollment, backed by a zero-value order, for
-    a learner with a verified enrollment in the program.
+    a learner with an upgraded enrollment in the program.
 
     This is the same order create_verified_program_course_run_enrollment makes,
     but built straight from the run's product rather than through the user's
@@ -2147,7 +2226,7 @@ def create_verified_program_course_run_enrollment(request, courserun, program):
     Create a verified course run enrollment in a course that is associated with
     a program for the specified learner.
 
-    If the learner has a verified enrollment in the program, and they're enrolling
+    If the learner has an upgraded enrollment in the program, and they're enrolling
     in a course run that's for a course within the program, they'll need a
     matching verified enrollment in the course run too. We want verified
     enrollments to have corresponding orders within the system. So, this takes

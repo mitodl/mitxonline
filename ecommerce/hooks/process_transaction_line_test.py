@@ -5,6 +5,7 @@ from decimal import Decimal
 
 import pytest
 
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.factories import (
     CourseRunEnrollmentFactory,
     CourseRunFactory,
@@ -70,7 +71,7 @@ def test_create_program_enrollment_logs_enrollment(
     expected = (
         f"Created program enrollment: order={line.order.reference_number} "
         f"user={user.id} program={program.readable_id} "
-        f"mode={EDX_ENROLLMENT_VERIFIED_MODE} "
+        f"mode={PROGRAM_ENROLLMENT_UPGRADE_MODE} "
         f"upgraded_course_runs=['{upgraded.run.courseware_id}']"
     )
     assert (expected in caplog.text) is enrollment_created
