@@ -4,8 +4,10 @@ Seeds a local development instance of MITx Online without prompting.
 This creates the same courseware as configure_instance:
 - The DEDP program (program-v1:MITx+DEDP), live, with a CMS page, a live
   financial assistance form and financial assistance tiers.
-- Demonstration Course (course-v1:edX+DemoX), a required course of DEDP, with
-  the run course-v1:edX+DemoX+Demo_Course.
+- Demonstration Course (course-v1:OpenedX+DemoX), a required course of DEDP,
+  with the run course-v1:OpenedX+DemoX+DemoCourse. That is the id
+  openedx-demo-course has on every current release, so the run matches the
+  course an LMS imports from it.
 - E2E Test Course (course-v1:edX+E2E-101) with the run
   course-v1:edX+E2E-101+course.
 Both courses are live, have CMS pages, and their runs are open now (dates are
@@ -50,7 +52,7 @@ LOCAL_ENVIRONMENTS = ("local", "dev")
 
 # readable ID, title, run tag, department, required course of the program
 COURSES = [
-    ("course-v1:edX+DemoX", "Demonstration Course", "Demo_Course", "Science", True),
+    ("course-v1:OpenedX+DemoX", "Demonstration Course", "DemoCourse", "Science", True),
     ("course-v1:edX+E2E-101", "E2E Test Course", "course", "Math", False),
 ]
 

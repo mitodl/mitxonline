@@ -9,12 +9,15 @@ Running this will perform the following functions:
 - Creating financial assistance tiers, and a flexible price request form for
   the program.
 - Creating course entries for the default courses that come with devstack.
+  The Demonstration Course takes the course id that openedx-demo-course has
+  on every current release, which is what Tutor's importdemocourse and
+  lehrer's demo_course import into the LMS.
 - Creating product entries and course about pages for these courses.
 - Creating a new learner account, and optionally enrolling them in the course.
 
 The default program is "program-v1:MITx+DEDP" (Data, Economics and Development
 Policy), and the two courses that it will make are:
-- Demonstration Course (course-v1:edX+DemoX+Demo_Course)
+- Demonstration Course (course-v1:OpenedX+DemoX+DemoCourse)
 - E2E Test Course (course-v1:edX+E2E-101+course)
 
 The Demonstration Course will be added to the DEDP program but E2E Test Course
@@ -26,7 +29,7 @@ The learner account will have these parameters:
 - Password: you will be prompted for this
 - Name: Test Learner
 - Country Code: US
-- Enrollments: course-v1:edX+DemoX+Demo_Course
+- Enrollments: course-v1:OpenedX+DemoX+DemoCourse
 
 The product for the courses will both be $999 so they are under the limit
 for test CyberSource transactions.
@@ -75,7 +78,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--dont-enroll",
             "-D",
-            help="Don't enroll the learner in course-v1:edX+DemoX+Demo_Course.",
+            help="Don't enroll the learner in course-v1:OpenedX+DemoX+DemoCourse.",
             action="store_true",
             dest="dont_enroll",
         )
@@ -234,11 +237,11 @@ class Command(BaseCommand):
         call_command(
             "create_courseware",
             "course",
-            "course-v1:edX+DemoX",
+            "course-v1:OpenedX+DemoX",
             "Demonstration Course",
             live=True,
-            create_run="Demo_Course",
-            run_url=f"http://{edx_host}/courses/course-v1:edX+DemoX+Demo_Course/",
+            create_run="DemoCourse",
+            run_url=f"http://{edx_host}/courses/course-v1:OpenedX+DemoX+DemoCourse/",
             program="program-v1:MITx+DEDP",
             depts=["Science"],
             create_depts=True,
@@ -265,7 +268,7 @@ class Command(BaseCommand):
             self.style.SUCCESS("Creating the devstack course about pages...")
         )
 
-        call_command("create_courseware_page", "course-v1:edX+DemoX", live=True)
+        call_command("create_courseware_page", "course-v1:OpenedX+DemoX", live=True)
         call_command("create_courseware_page", "course-v1:edX+E2E-101", live=True)
 
         # Step 7: create the products
@@ -274,7 +277,7 @@ class Command(BaseCommand):
         )
 
         call_command("create_product", "course-v1:edX+E2E-101+course", 999)
-        call_command("create_product", "course-v1:edX+DemoX+Demo_Course", 999)
+        call_command("create_product", "course-v1:OpenedX+DemoX+DemoCourse", 999)
         call_command(
             "createinitialrevisions", "ecommerce.Product", comment="Initial revision."
         )
@@ -301,7 +304,7 @@ class Command(BaseCommand):
                 "Learner",
                 "Test Learner",
                 "US",
-                enroll="course-v1:edX+DemoX+Demo_Course",
+                enroll="course-v1:OpenedX+DemoX+DemoCourse",
             )
 
         self.stdout.write(self.style.SUCCESS("Done!"))

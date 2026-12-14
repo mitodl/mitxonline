@@ -55,13 +55,13 @@ Running ``configure_instance`` will peform these tasks in order:
 
 The courses that are created are:
 
-+----------------------+-----------------------+-------------+-------------+
-| Course               | Readable ID           | Run Tag     | Price       |
-+======================+=======================+=============+=============+
-| Demonstration Course | course-v1:edX+DemoX   | Demo_Course | $999        |
-+----------------------+-----------------------+-------------+-------------+
-| E2E Test Course      | course-v1:edX+E2E-101 | course      | $999        |
-+----------------------+-----------------------+-------------+-------------+
++----------------------+-------------------------+-------------+-------------+
+| Course               | Readable ID             | Run Tag     | Price       |
++======================+=========================+=============+=============+
+| Demonstration Course | course-v1:OpenedX+DemoX | DemoCourse  | $999        |
++----------------------+-------------------------+-------------+-------------+
+| E2E Test Course      | course-v1:edX+E2E-101   | course      | $999        |
++----------------------+-------------------------+-------------+-------------+
 
 The learner account that is created is:
 
@@ -69,7 +69,7 @@ The learner account that is created is:
 * Email: testlearner@mitxonline.odl.local
 * Display Name (split in half for first/last names): Test learner
 * Country Code: US
-* Enrollments: ``course-v1:edX+DemoX+Demo_Course``
+* Enrollments: ``course-v1:OpenedX+DemoX+DemoCourse``
 
 The program that gets created is the standard DEDP program (``program-v1:MITx+DEDP``). The *Demonstration Course* is added to the DEDP program; *E2E Test Course* is not.
 
