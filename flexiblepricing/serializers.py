@@ -1,6 +1,4 @@
 from django.contrib.contenttypes.models import ContentType
-from django.db.models import Q
-from django.utils.timezone import now
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
@@ -9,11 +7,13 @@ from courses.serializers.v1.base import BaseCourseSerializer, BaseProgramSeriali
 from ecommerce.models import Discount
 from ecommerce.serializers import DiscountSerializer
 from flexiblepricing import models
+from flexiblepricing.api import discount_is_valid_q
 from users.serializers import UserSerializer
 
 
 class FlexiblePriceTierSerializer(serializers.ModelSerializer):
     courseware_object = serializers.SerializerMethodField()
+    current = serializers.SerializerMethodField()
 
     class Meta:
         model = models.FlexiblePriceTier
@@ -21,8 +21,18 @@ class FlexiblePriceTierSerializer(serializers.ModelSerializer):
             "id",
             "courseware_object",
             "discount",
+            "current",
             "income_threshold_usd",
         ]
+
+    @extend_schema_field(serializers.BooleanField())
+    def get_current(self, instance):
+        """
+        Kept for API compatibility: a tier is current while its discount is valid.
+        """
+        return models.FlexiblePriceTier.objects.filter(
+            discount_is_valid_q(), pk=instance.pk
+        ).exists()
 
     @extend_schema_field(BaseCourseSerializer)
     def get_courseware_object(self, instance):
@@ -90,11 +100,16 @@ class FlexiblePriceAdminSerializer(serializers.ModelSerializer):
             courseware_content_type = ContentType.objects.get_for_model(
                 instance.courseware_object
             )
-            flexible_price_tier = models.FlexiblePriceTier.objects.filter(
-                courseware_content_type=courseware_content_type,
-                courseware_object_id=instance.courseware_object_id,
-                discount_id=discount_id,
-            ).first()
+            flexible_price_tier = (
+                models.FlexiblePriceTier.objects.filter(
+                    discount_is_valid_q(),
+                    courseware_content_type=courseware_content_type,
+                    courseware_object_id=instance.courseware_object_id,
+                    discount_id=discount_id,
+                )
+                .order_by("id")
+                .first()
+            )
             instance.tier = flexible_price_tier
 
         return super().update(instance, validated_data)
@@ -131,7 +146,7 @@ class FlexiblePriceAdminSerializer(serializers.ModelSerializer):
             instance.courseware_object
         )
         discounts = Discount.objects.filter(
-            Q(expiration_date=None) | Q(expiration_date__gte=now()),
+            discount_is_valid_q(""),
             flexible_price_tiers__courseware_content_type=courseware_content_type,
             flexible_price_tiers__courseware_object_id=instance.courseware_object_id,
         )

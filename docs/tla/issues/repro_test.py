@@ -308,23 +308,3 @@ def test_25_duplicate_external_discounts(settings):
         fp.justification = "edited by admin"
         fp.save()
         assert call.call_count == 1, call.call_count
-
-
-def test_27_retired_tier_drops_discount():
-    from flexiblepricing.api import determine_courseware_flexible_price_discount
-    from flexiblepricing.constants import FlexiblePriceStatus
-    from flexiblepricing.factories import FlexiblePriceFactory
-    from ecommerce.factories import ProductFactory
-    import reversion
-    course = g["CourseFactory"].create()
-    run = g["mk_run"](course=course)
-    with reversion.create_revision():
-        product = ProductFactory.create(purchasable_object=run)
-    fp = FlexiblePriceFactory.create(status=FlexiblePriceStatus.APPROVED, courseware_object=course)
-    fp.tier.discount.activation_date = None
-    fp.tier.discount.expiration_date = None
-    fp.tier.discount.save()
-    assert determine_courseware_flexible_price_discount(product, fp.user) is not None, "control"
-    fp.tier.current = False
-    fp.tier.save()
-    assert determine_courseware_flexible_price_discount(product, fp.user) is not None

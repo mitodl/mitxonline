@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import ddt
 import freezegun
 import pytest
+from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ImproperlyConfigured
@@ -368,9 +369,25 @@ class FlexiblePriceAPITests(FlexiblePriceBaseTestCase):
         )
         # Discount.clean() rejects past expiration dates, so expire it in place
         Discount.objects.filter(id=discount.id).update(
-            expiration_date=now_in_utc() - timedelta(days=1)
+            expiration_date=datetime.now(ZoneInfo(settings.TIME_ZONE))
+            - timedelta(days=1)
         )
         assert determine_tier_courseware(courseware_object, 34938234) != expired
+
+    def test_determine_tier_courseware_not_yet_active_discount(self):
+        """
+        A tier whose discount has not activated yet should be ignored
+        """
+        discount = DiscountFactory.create(
+            activation_date=datetime.now(ZoneInfo(settings.TIME_ZONE))
+            + timedelta(days=1)
+        )
+        future = FlexiblePriceTierFactory.create(
+            courseware_object=self.course,
+            income_threshold_usd=75000,
+            discount=discount,
+        )
+        assert determine_tier_courseware(self.course, 34938234) != future
 
     def test_determine_tier_courseware_improper_setup(self):
         """
