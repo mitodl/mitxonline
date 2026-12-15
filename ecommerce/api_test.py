@@ -5448,16 +5448,27 @@ def test_has_gateway_refundable_payment_stripe(data_shape):
     "data_kwargs",
     [
         {"payment_intent_id": None},
-        {"payment_status": "unpaid"},
         {"amount_total": 0},
     ],
 )
 def test_has_gateway_refundable_payment_stripe_not_refundable(data_kwargs):
-    """No PaymentIntent, an unpaid session, or a $0 session aren't refundable."""
+    """No PaymentIntent or a $0 session isn't refundable."""
 
     order = _create_stripe_order_with_payment(**data_kwargs)
 
     assert _has_gateway_refundable_payment(order) is False
+
+
+def test_has_gateway_refundable_payment_stripe_stale_unpaid_status():
+    """
+    The order was only fulfilled because Stripe reported the payment, so a
+    stored session snapshot that still says unpaid (a delayed payment method
+    that settled before the webhook arrived) doesn't make it unrefundable.
+    """
+
+    order = _create_stripe_order_with_payment(payment_status="unpaid")
+
+    assert _has_gateway_refundable_payment(order) is True
 
 
 def test_has_gateway_refundable_payment_stripe_administrative():

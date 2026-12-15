@@ -1465,19 +1465,20 @@ def _has_cybersource_refundable_payment(data: dict) -> bool:
 
 def _has_stripe_refundable_payment(data: dict) -> bool:
     """
-    A Stripe payment is refundable when it's a paid checkout session with a
+    A Stripe payment is refundable when it's a checkout session with a
     PaymentIntent and a nonzero total. Payments without a PaymentIntent (custom
     payment methods) aren't supported yet.
+
+    The session's stored payment_status isn't checked: orders are only
+    fulfilled once Stripe reports the payment, and the stored snapshot can
+    still say unpaid for a delayed payment method that settled before the
+    webhook arrived.
     """
     if data.get("is_administrative"):
         return False
 
     ids = _stripe_payment_ids(data)
-    return bool(
-        ids.get("payment_intent")
-        and ids.get("payment_status") in STRIPE_PAYMENT_STATUSES_GOOD
-        and (ids.get("amount_total") or 0) > 0
-    )
+    return bool(ids.get("payment_intent") and (ids.get("amount_total") or 0) > 0)
 
 
 def record_order_refund(
