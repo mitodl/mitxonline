@@ -574,6 +574,40 @@ def test_b2b_contract_attachment_full_contract_with_used_code(mocker):
     ).exists()
 
 
+def test_b2b_contract_attachment_full_contract_code_not_allowed_for_user(mocker):
+    """A learner off a spent code's allow list gets 404, not "Contract is full"."""
+    mocker.patch("b2b.models.OrganizationPage.attach_user", return_value=True)
+
+    contract = ContractPageFactory.create(
+        membership_type=CONTRACT_MEMBERSHIP_CODE,
+        max_learners=1,
+    )
+    courserun = CourseRunFactory.create(b2b_only=True)
+    courserun.b2b_contracts.add(contract)
+    ProductFactory.create(purchasable_object=courserun)
+
+    ensure_enrollment_codes_exist(contract)
+    contract_code = contract.get_discounts().first()
+
+    existing_user = UserFactory.create()
+    existing_user.b2b_contracts.add(contract)
+    DiscountContractAttachmentRedemption.objects.create(
+        discount=contract_code, user=existing_user, contract=contract
+    )
+    UserDiscount.objects.create(discount=contract_code, user=existing_user)
+
+    user = UserFactory.create()
+    client = APIClient()
+    client.force_login(user)
+    url = reverse(
+        "b2b:attach-user", kwargs={"enrollment_code": contract_code.discount_code}
+    )
+    resp = client.post(url)
+
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "Invalid or expired enrollment code."
+
+
 @pytest.mark.skip_nplusone_check
 def test_b2b_enroll_incomplete_profile(mocker, settings, mocked_export_compliance):
     """A free B2B enrollment with an incomplete profile names the fields to fix."""

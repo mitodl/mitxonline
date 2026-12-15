@@ -273,7 +273,7 @@ class AttachContractApi(APIView):
                     pk=discount.b2b_contract_id,
                     membership_type=CONTRACT_MEMBERSHIP_CODE,
                 ):
-                    if contract.is_full():
+                    if contract.is_full() and discount.is_user_allowed(request.user):
                         log.error(  # noqa: TRY400
                             "B2B attach: checked contract %s for code %s but it's full",
                             contract,
