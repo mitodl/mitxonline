@@ -18,6 +18,7 @@ from stripe import APIConnectionError, InvalidRequestError
 
 from courses.factories import CourseRunFactory, ProgramFactory
 from ecommerce.admin import DiscountAdmin
+from ecommerce.constants import STRIPE_REFUND_PENDING_MESSAGE
 from ecommerce.factories import (
     DiscountRedemptionFactory,
     InternalDiscountFactory,
@@ -770,3 +771,34 @@ def test_product_admin_no_cart_link_for_inactive_product(client, admin_user):
 
     assert [row.id for row in response.context["cl"].result_list] == [product.id]
     assert f"product_id={product.id}" not in response.content.decode()
+
+
+def test_admin_refund_order_post_stripe_pending(client, admin_user, mocker):
+    """A Stripe refund that's pending returns to the fulfilled order with a waiting message."""
+
+    _login_admin(client, admin_user)
+    order = OrderFactory.create(state=OrderStatus.FULFILLED)
+    mocker.patch(
+        "ecommerce.admin.refund_order",
+        return_value=(True, STRIPE_REFUND_PENDING_MESSAGE),
+    )
+
+    response = client.post(
+        reverse("refund-order"),
+        data={
+            "order": str(order.id),
+            "_selected_action": str(order.id),
+            "refund_reason": "Test refund",
+            "refund_amount": "10.00",
+            "perform_unenrolls": "on",
+        },
+    )
+
+    assert response.status_code == 302
+    assert response.url == reverse(
+        "admin:ecommerce_fulfilledorder_change", args=(order.id,)
+    )
+    messages = [str(m.message) for m in get_messages(response.wsgi_request)]
+    assert len(messages) == 1
+    assert "waiting on Stripe" in messages[0]
+    assert "unenrollment is in progress" not in messages[0]
