@@ -701,8 +701,9 @@ MIT_LEARN_BASE_URL = get_string(
 )
 
 # MIT Learn's API is on a separate host, so MIT_LEARN_BASE_URL cannot be reused.
-# Defaults to empty: this setting is called rather than used to build links, and
-# an unconfigured deployment should make no outbound request at all.
+# Defaults to empty, so an unconfigured deployment makes no outbound request at
+# all. Stripe return URLs for checkouts started from Learn's cart use it too;
+# while it's empty those checkouts return like ones from this app's own cart.
 MIT_LEARN_API_BASE_URL = get_string(
     name="MIT_LEARN_API_BASE_URL",
     default="",

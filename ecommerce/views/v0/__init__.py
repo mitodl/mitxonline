@@ -607,7 +607,8 @@ def checkout_basket(request):
     into an Order, and returns the data to start the checkout process.
     """
 
-    payload = generate_checkout_payload(request)
+    # Only MIT Learn calls this endpoint.
+    payload = generate_checkout_payload(request, return_to_learn=True)
     if "error" not in payload:
         return Response(CheckoutPayloadSerializer(payload).data)
 
