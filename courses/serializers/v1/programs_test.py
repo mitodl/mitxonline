@@ -8,6 +8,7 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.utils.timezone import now
 from mitol.common.utils import now_in_utc
+from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 
 from cms.serializers import ProgramPageSerializer
@@ -492,7 +493,6 @@ def test_learner_record_serializer(
     user_info_payload = {
         "email": user.email,
         "name": user.name,
-        "username": user.edx_username,
     }
     course_0_payload = {
         "certificate": None,
@@ -507,6 +507,8 @@ def test_learner_record_serializer(
         "readable_id": courses[0].readable_id,
         "reqtype": "Required Courses",
         "title": courses[0].title,
+        "enrolled": True,
+        "date_earned": None,
     }
     if enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE:
         course_0_payload["grade"] = None
@@ -548,7 +550,7 @@ def test_learner_record_serializer_user_from_context_key(
     ).data
     assert data["user"]["email"] == user.email
     assert data["user"]["name"] == user.name
-    assert data["user"]["username"] == user.edx_username
+    assert "username" not in data["user"]
 
 
 def test_learner_record_serializer_anonymous_pull_hides_sharing_and_partners(
@@ -584,6 +586,39 @@ def test_learner_record_serializer_with_certificate(program_with_empty_requireme
         "link": certificate.link,
     }
     assert course_data["grade"]["grade"] == round(grade.grade, 2)
+    assert course_data["date_earned"] == serializers.DateTimeField().to_representation(
+        certificate.issue_date
+    )
+    assert course_data["enrolled"] is False
+
+
+def test_learner_record_serializer_enrolled_without_certificate(
+    program_with_empty_requirements,  # noqa: F811
+):
+    """A learner enrolled in a run with no certificate is enrolled, with no date earned."""
+    program = program_with_empty_requirements
+    user = UserFactory()
+    enrolled_course = CourseFactory()
+    other_course = CourseFactory()
+    program.add_requirement(enrolled_course)
+    program.add_requirement(other_course)
+    CourseRunEnrollmentFactory(
+        user=user, run=CourseRunFactory(course=enrolled_course), active=True
+    )
+    CourseRunEnrollmentFactory(
+        user=user, run=CourseRunFactory(course=other_course), active=False
+    )
+
+    courses = {
+        c["id"]: c
+        for c in LearnerRecordSerializer(program, context={"user": user}).data[
+            "program"
+        ]["courses"]
+    }
+
+    assert courses[enrolled_course.id]["enrolled"] is True
+    assert courses[other_course.id]["enrolled"] is False
+    assert courses[enrolled_course.id]["date_earned"] is None
 
 
 def test_learner_record_serializer_revoked_certificate_excluded(
