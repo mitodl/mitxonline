@@ -5539,3 +5539,67 @@ def test_auto_refund_request_stripe_failure_reverts_to_pending(stripe_refund_gat
     assert message
     request.refresh_from_db()
     assert request.status == RefundRequestStatus.PENDING
+
+
+def _log_initial_stripe_session(order, session_id="cs_initial"):
+    """Log the unpaid CheckoutSession as checkout does, before the payment."""
+
+    return TransactionFactory.create(
+        order=order,
+        transaction_id=session_id,
+        transaction_type=TRANSACTION_TYPE_PAYMENT,
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+        data={
+            "id": session_id,
+            "object": "checkout.session",
+            "payment_intent": None,
+            "payment_status": "unpaid",
+            "amount_total": 1000,
+            "currency": "usd",
+        },
+    )
+
+
+def test_stripe_refund_uses_paid_transaction_not_initial_session(
+    stripe_refund_gateway,
+):
+    """The unpaid session logged at checkout (oldest row) isn't mistaken for the payment."""
+
+    order = OrderFactory.create(
+        state=OrderStatus.FULFILLED,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    _log_initial_stripe_session(order)
+    data = _stripe_payment_transaction_data("event", STRIPE_TEST_PAYMENT_INTENT_ID)
+    TransactionFactory.create(
+        order=order,
+        transaction_id=data["id"],
+        transaction_type=TRANSACTION_TYPE_PAYMENT,
+        data=data,
+    )
+
+    assert _has_gateway_refundable_payment(order) is True
+    assert refund_order(order_id=order.id) == (True, "")
+    refund_request = stripe_refund_gateway.call_args.args[1]
+    assert refund_request.transaction_id == STRIPE_TEST_PAYMENT_INTENT_ID
+
+
+def test_fulfillment_refreshes_reused_initial_session_transaction():
+    """Fulfilling from the session itself (same ID) stores the paid session data."""
+
+    order = OrderFactory.create(
+        state=OrderStatus.FULFILLED,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    _log_initial_stripe_session(order, session_id="cs_reused")
+    paid_session = _stripe_payment_transaction_data(
+        "session", STRIPE_TEST_PAYMENT_INTENT_ID
+    )
+    paid_session["id"] = "cs_reused"
+
+    order.get_object_flow().create_transaction(paid_session)
+
+    assert order.transactions.count() == 1
+    assert _has_gateway_refundable_payment(order) is True

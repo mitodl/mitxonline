@@ -1062,7 +1062,12 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
         log.error(message)
         return False, message
 
-    order_recent_transaction = order.transactions.first()
+    gateway_type = order.gateway_type or settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
+
+    if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
+        order_recent_transaction = _get_stripe_payment_transaction(order)
+    else:
+        order_recent_transaction = order.transactions.first()
 
     if not order_recent_transaction:
         message = f"There is no associated transaction against order_id {order.id}"
@@ -1076,8 +1081,6 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
         message = _zero_value_order_refund_message(order)
         log.error(message)
         return False, message
-
-    gateway_type = order.gateway_type or settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
 
     if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
         return _refund_via_stripe(
@@ -1415,15 +1418,36 @@ def _has_gateway_refundable_payment(order: Order) -> bool:
 
     What qualifies depends on the gateway the order was paid with.
     """
-    payment = order.transactions.filter(
-        transaction_type=TRANSACTION_TYPE_PAYMENT
-    ).first()
-    data = payment.data if payment else {}
     gateway_type = order.gateway_type or settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
 
     if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
-        return _has_stripe_refundable_payment(data)
-    return _has_cybersource_refundable_payment(data)
+        payment = _get_stripe_payment_transaction(order)
+        return _has_stripe_refundable_payment(payment.data if payment else {})
+
+    payment = order.transactions.filter(
+        transaction_type=TRANSACTION_TYPE_PAYMENT
+    ).first()
+    return _has_cybersource_refundable_payment(payment.data if payment else {})
+
+
+def _get_stripe_payment_transaction(order: Order) -> Transaction | None:
+    """
+    Find the transaction that holds a Stripe order's completed payment.
+
+    Checkout also logs the initial (unpaid) CheckoutSession as a payment
+    transaction, so the oldest payment transaction isn't necessarily the paid
+    one. This returns the newest one that is a refundable payment, or else the
+    newest payment transaction.
+    """
+    payments = list(
+        order.transactions.filter(transaction_type=TRANSACTION_TYPE_PAYMENT).order_by(
+            "-pk"
+        )
+    )
+    for payment in payments:
+        if _has_stripe_refundable_payment(payment.data):
+            return payment
+    return payments[0] if payments else None
 
 
 def _has_cybersource_refundable_payment(data: dict) -> bool:

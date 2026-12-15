@@ -46,8 +46,10 @@ class RefundPlugin:
             return RefundResult(ResultType.FAILED, mismatch)
 
         reference_number = refund_request_row.order_ref_num
-        order = Order.objects.get(reference_number=reference_number)
-        if not _has_gateway_refundable_payment(order):
+        order = Order.objects.filter(
+            reference_number=reference_number, state=OrderStatus.FULFILLED
+        ).first()
+        if order is None or not _has_gateway_refundable_payment(order):
             return RefundResult(
                 ResultType.FAILED,
                 f"The payment for order {reference_number} can't be refunded "
