@@ -2394,6 +2394,11 @@ components:
           $ref: '#/components/schemas/CertificatePage'
         program_details:
           $ref: '#/components/schemas/V2Program'
+        ingest_content_files_for_ai:
+          type: boolean
+          nullable: true
+          description: If true, put this unpublished program in Learn's test mode,
+            so Learn can draft its credential text.
         how_youll_learn:
           type: array
           items:
@@ -2411,6 +2416,7 @@ components:
       - how_youll_learn
       - hubspot_form_id
       - id
+      - ingest_content_files_for_ai
       - length
       - max_price
       - max_weekly_hours
