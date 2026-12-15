@@ -2,7 +2,7 @@
 
 import json
 import ssl
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
 from types import SimpleNamespace
@@ -12,6 +12,7 @@ import pytest
 import reversion
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from mitol.common.utils.datetime import now_in_utc
 
 from cms.factories import CourseIndexPageFactory, SignatoryPageFactory
 from cms.models import CourseIndexPage
@@ -881,7 +882,7 @@ def test_platform_enrollments_query_selects_new_rows_without_certificate():
     assert params == ["course-v1:xPRO+A+1T2020"]
 
 
-PLATFORM_ENROLLMENT_COLUMNS = [
+PLATFORM_FUTURE_ENROLLMENT_COLUMNS = [
     "user_mitxonline_id",
     "courserun_id",
     "courserun_readable_id",
@@ -894,7 +895,7 @@ def _platform_enrollment_conn(user_runs):
         (user_id, courserun_id, f"course-v1:xPRO+{courserun_id}+1T2020", "verified")
         for user_id, courserun_id in user_runs
     ]
-    return FakeConnection(PLATFORM_ENROLLMENT_COLUMNS, rows)
+    return FakeConnection(PLATFORM_FUTURE_ENROLLMENT_COLUMNS, rows)
 
 
 def _free_discount(**kwargs):
@@ -1040,7 +1041,7 @@ def test_platform_enrollments_failed_order_leaves_no_enrollment(
             "does not make the product",
         ),
         (
-            lambda: _free_discount(expiration_date=datetime(2020, 1, 1, tzinfo=UTC)),
+            lambda: _free_discount(activation_date=now_in_utc() + timedelta(days=1)),
             "is not valid now",
         ),
     ],
