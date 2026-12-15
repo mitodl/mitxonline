@@ -399,8 +399,8 @@ class LearnerRecordSerializer(serializers.Serializer):
                 fmt_course["certificate"] = CourseRunCertificateSerializer(
                     certs[0]
                 ).data
-                fmt_course["date_earned"] = serializers.DateTimeField().to_representation(
-                    certs[0].issue_date
+                fmt_course["date_earned"] = (
+                    serializers.DateTimeField().to_representation(certs[0].issue_date)
                 )
 
             courses.append(fmt_course)
