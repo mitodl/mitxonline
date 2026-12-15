@@ -4,6 +4,7 @@ import random
 import uuid
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import freezegun
@@ -26,6 +27,7 @@ from reversion.models import Version
 from b2b.factories import ContractPageFactory
 from compliance.api import verify_user_with_exports
 from compliance.exceptions import ExportComplianceDataError, ExportComplianceError
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.exceptions import CountryBlockedError
 from courses.factories import (
     CourseRunEnrollmentFactory,
@@ -61,6 +63,7 @@ from ecommerce.factories import (
     ProductFactory,
     UnlimitedUseDiscountFactory,
 )
+from ecommerce.fixtures import stripe_checkout_session
 from ecommerce.models import (
     Basket,
     BasketDiscount,
@@ -217,10 +220,11 @@ def test_delete_basket_item(user_drf_client, user):
     basket_item = BasketItemFactory.create(basket__user=user)
     basket = basket_item.basket
     assert basket.basket_items.count() == 1
-    user_drf_client.delete(
+    resp = user_drf_client.delete(
         f"/api/baskets/{user.edx_username}/items/{basket_item.id}/",
         content_type="application/json",
     )
+    assert resp.status_code == 204
     assert BasketItem.objects.filter(basket=basket).count() == 0
 
 
@@ -232,7 +236,7 @@ def test_add_basket_item(user_drf_client, user):
     assert BasketItem.objects.filter(basket__user=user).count() == 1
 
     user_drf_client.post(
-        f"/api/baskets/{basket.id}/items/",
+        f"/api/baskets/{user.edx_username}/items/",
         data={"product": new_product.id},
         follow=True,
     )
@@ -654,6 +658,37 @@ def test_start_checkout_with_stripe(mocker, user, user_client, fake):
 
 
 @pytest.mark.skip_nplusone_check
+def test_checkout_interstitial_stripe_returns_here(
+    mocker, settings, user, user_client, products
+):
+    """
+    Stripe returns a learner who checked out from this app's cart to this
+    app's own host, not through Learn.
+    """
+
+    settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY = MITOL_PAYMENT_GATEWAY_STRIPE
+    settings.SITE_BASE_URL = "https://mitxonline.example.com"
+    settings.MIT_LEARN_API_BASE_URL = "https://api.learn.example.com"
+    session = stripe_checkout_session()
+    mock_start_payment = mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value={"payload": session, "url": session.url, "method": "GET"},
+    )
+    create_basket(user, products)
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    assert resp.status_code == 302
+    assert resp.url == session.url
+    order = Order.objects.get(purchaser=user)
+    success_url, cancel_url = mock_start_payment.call_args.args[2:4]
+    result_url = "https://mitxonline.example.com/checkout/result"
+    assert success_url == f"{result_url}/success/{order.reference_number}/"
+    assert cancel_url.startswith(f"{result_url}/cancel/{order.reference_number}/?")
+    assert "return" not in parse_qs(urlparse(cancel_url).query)
+
+
+@pytest.mark.skip_nplusone_check
 @pytest.mark.parametrize(
     "decision, expected_redirect_url, expected_state, basket_exists",  # noqa: PT006
     [
@@ -919,7 +954,7 @@ def test_checkout_product_with_no_active_product_uses_cart(user, user_client):
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -954,7 +989,7 @@ def test_checkout_product_with_verified_program_enrollment(
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -991,7 +1026,7 @@ def test_checkout_product_restores_paid_run_set_to_audit(user, user_client):
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -1033,7 +1068,7 @@ def test_checkout_product_paid_run_restore_blocked_uses_cart(
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -1177,7 +1212,7 @@ def test_checkout_product_with_unpaid_verified_program_enrollment_uses_cart(
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
 
@@ -1210,7 +1245,7 @@ def test_checkout_product_verified_program_shortcut_with_unusable_profile(
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -1243,7 +1278,7 @@ def test_checkout_product_with_existing_verified_run_enrollment(user, user_clien
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -1310,7 +1345,7 @@ def test_checkout_product_with_program_product_id_uses_cart(user, user_client):
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -2373,7 +2408,7 @@ def test_program_product_purchasing(user, user_drf_client):
     assert "no_checkout" in checkout_payload
 
     assert ProgramEnrollment.objects.filter(
-        user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     ).exists()
 
 
@@ -2477,9 +2512,10 @@ def test_checkout_result_routes_resolve_to_new_views(route):
     assert match.func.view_class is not CheckoutCallbackView
 
 
-def test_checkout_result_success_redirects_to_dashboard(user, client):
+def test_checkout_result_success_redirects_to_dashboard(settings, user, client):
     """Hitting the success endpoint redirects to the dashboard if unauthenticated."""
 
+    settings.MIT_LEARN_DASHBOARD_URL = "https://learn.example.com/dashboard"
     order = OrderFactory.create(purchaser=user, state=OrderStatus.PENDING)
 
     resp = client.get(
@@ -2490,10 +2526,7 @@ def test_checkout_result_success_redirects_to_dashboard(user, client):
     )
 
     assert resp.status_code == 302
-    assert resp.url == reverse("user-dashboard")
-    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
-        {"type": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING}
-    )
+    assert resp.url == "https://learn.example.com/dashboard"
     order.refresh_from_db()
     assert order.state == OrderStatus.PENDING
     assert not order.transactions.exists()
@@ -2530,10 +2563,11 @@ def test_checkout_result_success_redirects_to_learn(
 
 @pytest.mark.parametrize("is_anonymous", [True, False])
 def test_checkout_result_success_ignores_other_users_orders(
-    caplog, user, user_client, is_anonymous
+    settings, caplog, user, user_client, is_anonymous
 ):
     """Another user's reference number (or no login) gets the plain dashboard redirect."""
 
+    settings.MIT_LEARN_DASHBOARD_URL = "https://learn.example.com/dashboard"
     order = OrderFactory.create(state=OrderStatus.PENDING)
     client = Client() if is_anonymous else user_client
 
@@ -2546,10 +2580,7 @@ def test_checkout_result_success_ignores_other_users_orders(
         )
 
     assert resp.status_code == 302
-    assert resp.url == reverse("user-dashboard")
-    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
-        {"type": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING}
-    )
+    assert resp.url == "https://learn.example.com/dashboard"
     assert (
         f"CheckoutResultSuccessView: no matching order: order={order.reference_number} "
         f"user={None if is_anonymous else user.id}"
@@ -2618,6 +2649,88 @@ def test_checkout_result_cancel_redirects_to_cart(  # noqa: PLR0913
     ) in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("return_to", "expected_url"),
+    [
+        ("learn", "https://learn.example.com/cart?order_status=canceled"),
+        # The marker only picks between fixed destinations; it's never a URL.
+        ("https://evil.example.com", reverse("cart")),
+    ],
+)
+def test_checkout_result_cancel_return_marker(  # noqa: PLR0913
+    settings, mocker, user, user_client, return_to, expected_url
+):
+    """
+    A cancel URL marked as Learn's sends the learner back to Learn's cart; any
+    other marker value goes to this app's cart. Either way the checkout
+    session's expiry is still queued.
+    """
+
+    settings.MIT_LEARN_BASE_URL = "https://learn.example.com"
+    mock_expire = mocker.patch(
+        "ecommerce.views.legacy.expire_cancelled_stripe_checkout.delay"
+    )
+    order = OrderFactory.create(
+        purchaser=user,
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+    )
+
+    resp = user_client.get(
+        reverse(
+            "checkout-result-cancel",
+            kwargs={"reference_number": order.reference_number},
+        ),
+        {"token": sign_checkout_cancel(order.reference_number), "return": return_to},
+    )
+
+    assert resp.status_code == 302
+    assert resp.url == expected_url
+    mock_expire.assert_called_once_with(order.id)
+
+
+@pytest.mark.parametrize("route", ["checkout-result-success", "checkout-result-cancel"])
+def test_checkout_result_logged_out_learn_return_logs_in_on_learn(
+    settings, client, route
+):
+    """
+    A logged-out learner returning from a Learn-cart checkout logs in on Learn,
+    which sends them back to this page through this app's prefix.
+    """
+
+    settings.MIT_LEARN_API_BASE_URL = "https://api.learn.example.com/"
+    path = reverse(route, kwargs={"reference_number": "mitxonline-test-1"})
+
+    resp = client.get(path, {"return": "learn"})
+
+    assert resp.status_code == 302
+    login_url = urlparse(resp.url)
+    assert f"{login_url.scheme}://{login_url.netloc}{login_url.path}" == (
+        "https://api.learn.example.com/login"
+    )
+    assert parse_qs(login_url.query)["next"] == [f"/mitxonline{path}?return=learn"]
+
+
+def test_checkout_result_cancel_logged_out_logs_in(client):
+    """
+    A logged-out learner cancelling a checkout from this app's cart logs in
+    first, then comes back to the same cancel URL.
+    """
+
+    order = OrderFactory.create()
+    cancel_url = reverse(
+        "checkout-result-cancel",
+        kwargs={"reference_number": order.reference_number},
+    )
+
+    resp = client.get(cancel_url, {"token": "x"})
+
+    assert resp.status_code == 302
+    login_url = urlparse(resp.url)
+    assert login_url.path == reverse("gateway-login")
+    assert parse_qs(login_url.query)["next"] == [f"{cancel_url}?token=x"]
+
+
 def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):
     """
     A learner who's already paying for the basket is sent to the Learn
@@ -2644,15 +2757,16 @@ def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):
     )
 
 
-def test_checkout_interstitial_checkout_unavailable(mocker, user_client):
-    """A learner whose earlier checkout couldn't be checked goes back to the cart."""
+@pytest.mark.parametrize("refusal", ["checkout_unavailable", "order_cancelled"])
+def test_checkout_interstitial_payment_error(mocker, user_client, refusal):
+    """
+    A learner whose earlier checkout couldn't be checked, or whose order was
+    cancelled while its payment page opened, goes back to the cart.
+    """
 
     mocker.patch(
         "ecommerce.api.generate_checkout_payload",
-        return_value={
-            "checkout_unavailable": True,
-            "error": USER_MSG_TYPE_PAYMENT_ERROR,
-        },
+        return_value={refusal: True, "error": USER_MSG_TYPE_PAYMENT_ERROR},
     )
 
     resp = user_client.get(reverse("checkout_interstitial_page"))

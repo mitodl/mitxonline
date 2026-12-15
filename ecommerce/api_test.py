@@ -6,6 +6,7 @@ import random
 import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
+from unittest.mock import call
 from urllib.parse import parse_qs, urljoin
 from zoneinfo import ZoneInfo
 
@@ -39,7 +40,10 @@ from zeal import zeal_context
 from b2b.constants import CONTRACT_MEMBERSHIP_CODE
 from b2b.factories import ContractPageFactory
 from compliance.exceptions import ExportComplianceDataError
-from courses.constants import ENROLL_CHANGE_STATUS_REFUNDED
+from courses.constants import (
+    ENROLL_CHANGE_STATUS_REFUNDED,
+    PROGRAM_ENROLLMENT_UPGRADE_MODE,
+)
 from courses.factories import (
     CourseRunEnrollmentFactory,
     CourseRunFactory,
@@ -70,6 +74,7 @@ from ecommerce.api import (
     establish_basket_for_request,
     expire_stripe_checkout_session,
     find_order_for_stripe_payment_intent,
+    find_order_for_stripe_payment_record,
     find_paid_program_order_for_zero_value_order,
     fulfill_completed_order,
     fulfill_order_from_cybersource_transaction,
@@ -105,6 +110,8 @@ from ecommerce.constants import (
     STRIPE_CHECKOUT_SESSION_STATUS_OPEN,
     STRIPE_ERROR_CODE_RESOURCE_MISSING,
     STRIPE_EVENT_CHARGE_REFUND_UPDATED,
+    STRIPE_EVENT_CHECKOUT_SESSION_ASYNC_PAYMENT_SUCCEEDED,
+    STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED,
     STRIPE_EVENT_CHECKOUT_SESSION_EXPIRED,
     STRIPE_EVENT_REFUND_UPDATED,
     STRIPE_OBJECT_CHECKOUT_SESSION,
@@ -125,6 +132,7 @@ from ecommerce.constants import (
     TRANSACTION_TYPE_PAYMENT,
     TRANSACTION_TYPE_REFUND,
     ZERO_PAYMENT_DATA,
+    DiscountApplication,
 )
 from ecommerce.exceptions import (
     VerifiedProgramCourseNotInProgramError,
@@ -1075,6 +1083,152 @@ def test_downgrade_learner_from_order_downgrades_active_enrollment(mocker, user)
     assert kwargs["change_status"] == ENROLL_CHANGE_STATUS_REFUNDED
 
 
+def test_downgrade_learner_from_order_unenrolls_when_no_audit_track(mocker, user):
+    """
+    If the run has no audit mode, the refunded learner should be unenrolled
+    rather than downgraded to an audit enrollment.
+    """
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", return_value=enrollment
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    create_run_enrollments_mock.assert_not_called()
+    deactivate_mock.assert_called_once_with(enrollment, ENROLL_CHANGE_STATUS_REFUNDED)
+
+
+def test_downgrade_learner_from_order_unenroll_falls_back_when_edx_fails(mocker, user):
+    """If edX rejects the unenrollment, the local enrollment is still deactivated."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", side_effect=[None, enrollment]
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    assert deactivate_mock.call_args_list == [
+        call(enrollment, ENROLL_CHANGE_STATUS_REFUNDED),
+        call(enrollment, ENROLL_CHANGE_STATUS_REFUNDED, keep_failed_enrollments=True),
+    ]
+
+
+def test_downgrade_learner_from_order_mixed_audit_and_non_audit_runs(mocker, user):
+    """Audit runs are downgraded while runs with no audit track are unenrolled."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    audit_enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    no_audit_enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    # Modes are shared between runs, so unlink rather than delete the audit mode.
+    no_audit_enrollment.run.enrollment_modes.remove(
+        *no_audit_enrollment.run.enrollment_modes.filter(
+            mode_slug=EDX_ENROLLMENT_AUDIT_MODE
+        )
+    )
+    for enrollment in (audit_enrollment, no_audit_enrollment):
+        LineFactory.create(
+            order=order, purchased_object=enrollment.run, product_version=version
+        )
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", return_value=no_audit_enrollment
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    deactivate_mock.assert_called_once_with(
+        no_audit_enrollment, ENROLL_CHANGE_STATUS_REFUNDED
+    )
+    _, kwargs = create_run_enrollments_mock.call_args
+    assert kwargs["runs"] == [audit_enrollment.run]
+
+
+def test_downgrade_learner_from_order_keeps_run_covered_by_other_order(mocker, user):
+    """A refund doesn't unenroll a run another fulfilled order still covers."""
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    orders = [
+        OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+        for _ in range(2)
+    ]
+    for order in orders:
+        LineFactory.create(
+            order=order, purchased_object=enrollment.run, product_version=version
+        )
+
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=orders[0].id)
+
+    deactivate_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("has_audit", [True, False])
+def test_downgrade_learner_from_order_keeps_run_covered_by_program_purchase(
+    mocker, user, has_audit
+):
+    """A refunded course order leaves a run alone while a program purchase covers it."""
+    run = CourseRunFactory.create()
+    if not has_audit:
+        run.enrollment_modes.remove(
+            *run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE)
+        )
+    CourseRunEnrollmentFactory.create(user=user, run=run, active=True)
+    program = ProgramFactory.create()
+    program.add_requirement(run.course)
+    course_order = make_purchase(user, run, Decimal("500.00")).order
+    make_purchase(user, program, Decimal("1000.00"))
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=course_order.id)
+
+    create_run_enrollments_mock.assert_not_called()
+    deactivate_mock.assert_not_called()
+
+
+def test_downgrade_learner_from_order_skips_b2b_enrollment(mocker, user):
+    """B2B-provisioned enrollments are left to their contract."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(
+        user=user, active=True, b2b_contract=ContractPageFactory.create()
+    )
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=order.id)
+
+    deactivate_mock.assert_not_called()
+
+
 def test_downgrade_learner_from_order_skips_unenrolled_learner(mocker, user):
     """
     If the learner has unenrolled entirely (inactive enrollment) before the
@@ -1704,7 +1858,7 @@ def test_create_verified_program_course_run_enrollment(
     (program, _, _, courserun, _) = bootstrapped_verified_program
 
     ProgramEnrollmentFactory.create(
-        program=program, user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        program=program, user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
 
     request = RequestFactory().get("/")
@@ -1749,7 +1903,7 @@ def test_create_verified_program_course_run_order(
     )
     (program, prog_product, _, courserun, cr_product) = bootstrapped_verified_program
     ProgramEnrollmentFactory.create(
-        program=program, user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        program=program, user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
     basket = Basket.objects.create(user=user)
     BasketItem.objects.create(basket=basket, product=prog_product, quantity=1)
@@ -1792,7 +1946,7 @@ def test_create_vpcro_no_product(bootstrapped_verified_program, user):
 
     (program, _, _, courserun, cr_product) = bootstrapped_verified_program
     ProgramEnrollmentFactory.create(
-        program=program, user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        program=program, user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
     cr_product.is_active = False
     cr_product.save()
@@ -1820,7 +1974,7 @@ def test_create_vpcro_no_program(bootstrapped_verified_program, user):
     with pytest.raises(VerifiedProgramNoEnrollmentError) as exc:
         create_verified_program_course_run_enrollment(request, courserun, program)
 
-    assert "No verified enrollment" in str(exc.value)
+    assert "No upgraded enrollment" in str(exc.value)
 
 
 def test_create_vpcro_run_not_in_program(bootstrapped_verified_program, user):
@@ -1831,7 +1985,7 @@ def test_create_vpcro_run_not_in_program(bootstrapped_verified_program, user):
     """
     (program, _, _, _, _) = bootstrapped_verified_program
     ProgramEnrollmentFactory.create(
-        program=program, user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        program=program, user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
     other_run = CourseRunFactory.create()
 
@@ -1861,7 +2015,7 @@ def test_create_vpcro_bad_basket(
     (program, _, _, courserun, _) = bootstrapped_verified_program
 
     prog_enrollment = ProgramEnrollmentFactory.create(
-        program=program, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        program=program, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
 
     request = RequestFactory().get("/")
@@ -1902,27 +2056,23 @@ def test_create_vpcro_bad_basket(
 
 
 @pytest.mark.parametrize(
-    "better_discount",
+    ("new_amount", "is_valid", "expected"),
     [
-        True,
-        False,
+        (60, True, DiscountApplication.APPLIED),
+        # A tie replaces the applied discount.
+        (50, True, DiscountApplication.APPLIED),
+        (10, True, DiscountApplication.NOT_BETTER),
+        (60, False, DiscountApplication.NOT_VALID),
     ],
 )
-@pytest.mark.parametrize(
-    "is_valid",
-    [
-        True,
-        False,
-    ],
-)
-@pytest.mark.parametrize("_count", range(100))
-def test_apply_discount_to_basket(user, better_discount, is_valid, _count):
+def test_apply_discount_to_basket(user, new_amount, is_valid, expected):
     """
     Test that applying a discount to a basket works as expected.
 
     A new discount should only apply if it's valid (not expired, not finaid unless
-    the flag is set, applies to the user/product in the basket) and it provides
-    a better discount than anything else that's applied already.
+    the flag is set, applies to the user/product in the basket) and it prices the
+    item at or below what the discount that's applied already charges. The return
+    value says which of those happened.
     """
 
     run = CourseRunFactory.create()
@@ -1942,19 +2092,40 @@ def test_apply_discount_to_basket(user, better_discount, is_valid, _count):
     )
 
     new_discount = UnlimitedUseDiscountFactory.create(
-        amount=(60 if better_discount else 10), discount_type="percent-off"
+        amount=new_amount, discount_type="percent-off"
     )
 
     if not is_valid:
         new_discount.activation_date = now_in_utc() + timedelta(days=30)
         new_discount.save()
 
-    apply_discount_to_basket(basket, new_discount)
+    assert apply_discount_to_basket(basket, new_discount) == expected
 
-    if better_discount and is_valid:
-        assert basket.discounts.filter(redeemed_discount=new_discount).exists()
-    else:
-        assert basket.discounts.filter(redeemed_discount=existing_discount).exists()
+    applied = (
+        new_discount if expected == DiscountApplication.APPLIED else existing_discount
+    )
+    assert basket.discounts.get().redeemed_discount == applied
+
+
+def test_apply_discount_to_basket_compares_line_totals(user):
+    """A weaker discount doesn't win on a multi-unit line."""
+    basket, _ = Basket.objects.get_or_create(user=user)
+    BasketItem.objects.create(
+        basket=basket, product=ProductFactory.create(), quantity=2
+    )
+    existing_discount = UnlimitedUseDiscountFactory.create(
+        amount=50, discount_type="percent-off"
+    )
+    BasketDiscount.objects.create(
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+        redeemed_discount=existing_discount,
+        redeemed_basket=basket,
+    )
+    weaker = UnlimitedUseDiscountFactory.create(amount=10, discount_type="percent-off")
+
+    assert apply_discount_to_basket(basket, weaker) == DiscountApplication.NOT_BETTER
+    assert basket.discounts.get().redeemed_discount == existing_discount
 
 
 def test_apply_discount_to_basket_prefers_a_full_credit_discount(user):
@@ -2846,6 +3017,56 @@ def test_cull_stale_pending_orders_checks_stripe(mocker, settings, user, stripe_
         mock_fulfill.assert_not_called()
 
 
+@pytest.mark.django_db(transaction=True)
+def test_cull_stale_pending_orders_fulfills_paid_order_outside_transaction(
+    mocker, settings
+):
+    """
+    The cull runs from a Celery task, which isn't in a transaction. Fulfilling a
+    paid stale order there should work, so its row lock needs a transaction of
+    its own. The other tests can't catch this: each runs in a transaction.
+    """
+    settings.PENDING_ORDER_CULL_AGE_DAYS = 60
+    mocker.patch(
+        "ecommerce.api.process_stripe_checkout_session_status",
+        return_value={
+            "status": STRIPE_OVERALL_CHECKOUT_STATUS_PAID,
+            "transaction": {
+                "id": "cs_test_stale_paid",
+                "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+                "payment_status": STRIPE_PAYMENT_STATUS_PAID,
+                "payment_record": STRIPE_TEST_PAYMENT_RECORD_ID,
+                "amount_total": 1000,
+            },
+        },
+    )
+    mocker.patch("ecommerce.api.sync_hubspot_deal")
+    mock_receipt = mocker.patch("ecommerce.models.send_ecommerce_order_receipt")
+
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    TransactionFactory.create(
+        order=order,
+        transaction_id="cs_test_stale_paid",
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+        data={"object": STRIPE_OBJECT_CHECKOUT_SESSION, "id": "cs_test_stale_paid"},
+    )
+    Order.objects.filter(pk=order.pk).update(
+        created_on=now_in_utc() - timedelta(days=61)
+    )
+
+    cull_stale_pending_orders()
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.FULFILLED
+    assert order.transactions.get().amount == Decimal("10.00")
+    assert find_order_for_stripe_payment_record(STRIPE_TEST_PAYMENT_RECORD_ID) == order
+    mock_receipt.delay.assert_called_once_with(order.id)
+
+
 def test_log_stripe_event():
     """Test that the event logging functionality works as expected."""
 
@@ -2929,13 +3150,14 @@ class MockedCheckoutSessionClient:
     cancel_reason = ""
     reference_number = ""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         session_status,
         payment_status,
         payment_intent_status,
         cancel_reason,
         ref_no,
+        payment_record_id="",
     ):
         """Set up the session with the noted statuses."""
 
@@ -2945,9 +3167,14 @@ class MockedCheckoutSessionClient:
         # These get ignored later on if expand doesn't get set.
         self.payment_intent_status = payment_intent_status
         self.cancel_reason = cancel_reason
+        # Only returned when retrieved with a preview API version, like Stripe.
+        self.payment_record_id = payment_record_id
+        self.retrieve_options = None
 
-    def retrieve(self, session_id, options=None):
+    def retrieve(self, session_id, params=None, options=None):
         """Retrieve the (fake) checkout session."""
+
+        self.retrieve_options = options
 
         session = stripe_checkout_session()
         session.id = session_id
@@ -2955,10 +3182,15 @@ class MockedCheckoutSessionClient:
         session.payment_status = self.payment_status
         session.client_reference_id = self.reference_number
 
+        if self.payment_record_id and str(
+            (options or {}).get("stripe_version", "")
+        ).endswith(".preview"):
+            session.payment_record = self.payment_record_id
+
         if (
-            isinstance(options, dict)
-            and "expand" in options
-            and "payment_intent" in options["expand"]
+            isinstance(params, dict)
+            and "expand" in params
+            and "payment_intent" in params["expand"]
             and len(self.payment_intent_status) > 0
         ):
             session.payment_intent = stripe_payment_intent()
@@ -3124,6 +3356,73 @@ def test_process_stripe_checkout_completed(  # noqa: PLR0913
         assert updated_order.state == OrderStatus.CANCELED
     else:
         assert updated_order.state == OrderStatus.ERRORED
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED,
+        STRIPE_EVENT_CHECKOUT_SESSION_ASYNC_PAYMENT_SUCCEEDED,
+    ],
+)
+@pytest.mark.parametrize("payment_method_types_enabled", [True, False])
+def test_process_stripe_checkout_completed_custom_payment_method(
+    mocker,
+    settings,
+    bootstrapped_verified_program,
+    payment_method_types_enabled,
+    event_type,
+):
+    """
+    A custom payment method (e.g. PayPal) checkout has no PaymentIntent, just a
+    PaymentRecord. The order should be fulfilled, and the PaymentRecord saved
+    with the payment so the refund can be matched to it later. The PaymentRecord
+    is only on preview API versions, so it's only requested if custom payment
+    method types are turned on. Delayed payments are fulfilled from the async
+    payment succeeded event the same way.
+    """
+
+    settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = (
+        payment_method_types_enabled
+    )
+    *_, cr_product = bootstrapped_verified_program
+    order_line = LineFactory.create(
+        product_version=Version.objects.get_for_object(cr_product).get(),
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+    )
+    cs_client = MockedCheckoutSessionClient(
+        STRIPE_CHECKOUT_SESSION_STATUS_COMPLETE,
+        STRIPE_PAYMENT_STATUS_PAID,
+        "",
+        "",
+        order_line.order.reference_number,
+        payment_record_id=STRIPE_TEST_PAYMENT_RECORD_ID,
+    )
+    mocker.patch(
+        "ecommerce.api._get_stripe_checkout_session_v1", return_value=cs_client
+    )
+
+    event = _configure_checkout_session_object(order_line)
+    event.type = event_type
+    updated_order = process_stripe_checkout_completed(event)
+
+    assert updated_order.state == OrderStatus.FULFILLED
+    payment_data = updated_order.transactions.get(
+        transaction_type=TRANSACTION_TYPE_PAYMENT
+    ).data
+    if payment_method_types_enabled:
+        assert cs_client.retrieve_options["stripe_version"].endswith(".preview")
+        assert (
+            payment_data["data"]["object"]["payment_record"]
+            == STRIPE_TEST_PAYMENT_RECORD_ID
+        )
+        assert (
+            find_order_for_stripe_payment_record(STRIPE_TEST_PAYMENT_RECORD_ID)
+            == updated_order
+        )
+    else:
+        assert cs_client.retrieve_options is None
+        assert "payment_record" not in payment_data["data"]["object"]
 
 
 @pytest.mark.parametrize("state", [OrderStatus.PENDING, OrderStatus.CANCELED])
@@ -3365,6 +3664,7 @@ def test_revalidation_passes_a_resolvable_program_child_purchase_discount(
 
 
 STRIPE_TEST_PAYMENT_INTENT_ID = "pi_1GszsK2eZvKYlo2CfhZyoZLp"
+STRIPE_TEST_PAYMENT_RECORD_ID = "pr_test_65Vn0dl402JSKo4eCDq41Ae4ZdXmfNLVJQ"
 
 
 def _stripe_payment_transaction_data(data_shape, payment_intent_id):
@@ -3375,7 +3675,32 @@ def _stripe_payment_transaction_data(data_shape, payment_intent_id):
     - session: a CheckoutSession with an unexpanded PaymentIntent
     - session_expanded: a CheckoutSession with the PaymentIntent expanded
       (from the pending order check)
+    - record_event / record_session: the event or CheckoutSession for a custom
+      payment method payment, which has a PaymentRecord and no PaymentIntent
+      (payment_intent_id is used as the PaymentRecord ID)
     """
+
+    if data_shape == "record_event":
+        return {
+            "id": f"evt_{uuid.uuid4().hex}",
+            "object": "event",
+            "data": {
+                "object": {
+                    "id": "cs_test",
+                    "object": "checkout.session",
+                    "payment_intent": None,
+                    "payment_record": payment_intent_id,
+                }
+            },
+        }
+
+    if data_shape == "record_session":
+        return {
+            "id": f"cs_{uuid.uuid4().hex}",
+            "object": "checkout.session",
+            "payment_intent": None,
+            "payment_record": payment_intent_id,
+        }
 
     if data_shape == "event":
         return {
@@ -3433,6 +3758,7 @@ def _configure_refund_event(
     *,
     status="succeeded",
     payment_intent_id=STRIPE_TEST_PAYMENT_INTENT_ID,
+    payment_record_id=None,
     amount=1000,
 ):
     """Generate a Stripe refund event."""
@@ -3440,6 +3766,7 @@ def _configure_refund_event(
     refund = stripe_refund()
     refund.status = status
     refund.payment_intent = payment_intent_id
+    refund.payment_record = payment_record_id
     refund.amount = amount
 
     event = stripe_event()
@@ -3458,6 +3785,112 @@ def test_find_order_for_stripe_payment_intent(data_shape):
     _create_stripe_order_with_payment(payment_intent_id="pi_someotherintent")
 
     assert find_order_for_stripe_payment_intent(STRIPE_TEST_PAYMENT_INTENT_ID) == order
+
+
+@pytest.mark.parametrize("data_shape", ["record_event", "record_session"])
+def test_find_order_for_stripe_payment_record(data_shape):
+    """The order should be found from the PaymentRecord of a custom payment."""
+
+    order = _create_stripe_order_with_payment(
+        data_shape=data_shape, payment_intent_id=STRIPE_TEST_PAYMENT_RECORD_ID
+    )
+    _create_stripe_order_with_payment(
+        data_shape=data_shape, payment_intent_id="pr_test_someotherrecord"
+    )
+    _create_stripe_order_with_payment()
+
+    assert find_order_for_stripe_payment_record(STRIPE_TEST_PAYMENT_RECORD_ID) == order
+    assert find_order_for_stripe_payment_record("pr_test_nomatch") is None
+
+
+@pytest.mark.parametrize(
+    ("paid_session_payment", "find_order", "payment_id"),
+    [
+        (
+            {"payment_intent": None, "payment_record": STRIPE_TEST_PAYMENT_RECORD_ID},
+            find_order_for_stripe_payment_record,
+            STRIPE_TEST_PAYMENT_RECORD_ID,
+        ),
+        (
+            {"payment_intent": {"id": STRIPE_TEST_PAYMENT_INTENT_ID}},
+            find_order_for_stripe_payment_intent,
+            STRIPE_TEST_PAYMENT_INTENT_ID,
+        ),
+    ],
+)
+def test_stripe_order_fulfilled_from_session_can_be_found_for_refund(
+    paid_session_payment, find_order, payment_id
+):
+    """
+    The pending and stale order checks fulfill an order with its CheckoutSession,
+    which has the same ID as the session logged at checkout. The paid session
+    should replace that one, since only it has the PaymentIntent or
+    PaymentRecord that refunds are matched on.
+    """
+
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    session = {
+        "id": "cs_test_fulfilled_from_session",
+        "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+    }
+    order.get_object_flow().create_transaction(
+        {**session, "payment_intent": None},
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+    )
+    assert find_order(payment_id) is None
+
+    PendingOrder.objects.get(pk=order.id).get_object_flow().fulfill(
+        {
+            **session,
+            **paid_session_payment,
+            "payment_status": STRIPE_PAYMENT_STATUS_PAID,
+            "amount_total": 1000,
+        }
+    )
+
+    assert find_order(payment_id) == order
+    assert order.transactions.count() == 1
+    assert order.transactions.get().amount == Decimal("10.00")
+
+
+def test_stripe_order_cancelled_from_session_records_no_amount():
+    """
+    The pending order check cancels an order whose CheckoutSession expired, and
+    passes that session along. Nothing was paid, so the transaction logged at
+    checkout shouldn't pick up the session's total as its amount.
+    """
+
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    session = {
+        "id": "cs_test_cancelled_from_session",
+        "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+        "payment_intent": None,
+        "amount_total": 1000,
+    }
+    order.get_object_flow().create_transaction(
+        {**session, "status": "open", "payment_status": STRIPE_PAYMENT_STATUS_UNPAID},
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+    )
+
+    PendingOrder.objects.get(pk=order.id).get_object_flow().cancel(
+        api_response_data={
+            **session,
+            "status": "expired",
+            "payment_status": STRIPE_PAYMENT_STATUS_UNPAID,
+        }
+    )
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.CANCELED
+    assert order.transactions.get().amount == Decimal(0)
 
 
 def test_find_order_for_stripe_payment_intent_no_match():
@@ -3496,6 +3929,36 @@ def test_process_stripe_refund_updated(
     assert refund_transaction.amount == Decimal(amount) / 100
     assert refund_transaction.data == event.data.object.to_dict(for_json=True)
 
+    downgrade_task_mock.assert_called_once_with(order.id)
+
+
+def test_process_stripe_refund_updated_payment_record(
+    mocker, django_capture_on_commit_callbacks
+):
+    """
+    A refund for a custom payment method (e.g. PayPal) has a PaymentRecord and
+    no PaymentIntent; it should refund the order paid with that PaymentRecord.
+    """
+
+    downgrade_task_mock = mocker.patch(
+        "ecommerce.tasks.perform_downgrade_from_order.delay"
+    )
+    order = _create_stripe_order_with_payment(
+        data_shape="record_event", payment_intent_id=STRIPE_TEST_PAYMENT_RECORD_ID
+    )
+    event = _configure_refund_event(
+        payment_intent_id=None, payment_record_id=STRIPE_TEST_PAYMENT_RECORD_ID
+    )
+
+    with django_capture_on_commit_callbacks(execute=True):
+        result = process_stripe_refund_updated(event)
+
+    assert result == order
+    assert result.state == OrderStatus.REFUNDED
+    assert (
+        order.transactions.get(transaction_type=TRANSACTION_TYPE_REFUND).transaction_id
+        == event.data.object.id
+    )
     downgrade_task_mock.assert_called_once_with(order.id)
 
 
@@ -3577,8 +4040,17 @@ def test_process_stripe_refund_updated_wrong_order_state(
     downgrade_task_mock.assert_not_called()
 
 
-@pytest.mark.parametrize("payment_intent_id", [None, "pi_nomatchingorder"])
-def test_process_stripe_refund_updated_no_order(mocker, payment_intent_id):
+@pytest.mark.parametrize(
+    ("payment_intent_id", "payment_record_id"),
+    [
+        (None, None),
+        ("pi_nomatchingorder", None),
+        (None, "pr_test_nomatchingorder"),
+    ],
+)
+def test_process_stripe_refund_updated_no_order(
+    mocker, payment_intent_id, payment_record_id
+):
     """The refund should fail if there's no order for it."""
 
     downgrade_task_mock = mocker.patch(
@@ -3588,7 +4060,10 @@ def test_process_stripe_refund_updated_no_order(mocker, payment_intent_id):
 
     assert (
         process_stripe_refund_updated(
-            _configure_refund_event(payment_intent_id=payment_intent_id)
+            _configure_refund_event(
+                payment_intent_id=payment_intent_id,
+                payment_record_id=payment_record_id,
+            )
         )
         is False
     )
@@ -3727,19 +4202,26 @@ def test_generate_checkout_payload_compliance_data_error(
             "profile_incomplete": True,
             "error": USER_MSG_TYPE_PROFILE_INCOMPLETE,
             "missing_fields": ["last_name"],
+            "reason_code": "CS_701",
         }
     assert not PendingOrder.objects.filter(purchaser=user).exists()
 
 
 @pytest.mark.parametrize("get_url", [get_checkout_success_url, get_checkout_cancel_url])
 def test_get_checkout_return_url_cybersource(settings, get_url):
-    """CyberSource keeps returning to the callback route with no reference number."""
+    """
+    CyberSource keeps returning to the callback route on this app's host, with
+    no reference number, even for a checkout started from Learn.
+    """
 
     settings.SITE_BASE_URL = "https://mitxonline.example.com"
+    settings.MIT_LEARN_API_BASE_URL = "https://api.learn.example.com"
 
-    assert get_url(MITOL_PAYMENT_GATEWAY_CYBERSOURCE, "mitxonline-test-1") == urljoin(
-        settings.SITE_BASE_URL, reverse("checkout-result-callback")
-    )
+    assert get_url(
+        MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
+        "mitxonline-test-1",
+        return_to_learn=True,
+    ) == urljoin(settings.SITE_BASE_URL, reverse("checkout-result-callback"))
 
 
 @pytest.mark.parametrize(
@@ -3765,12 +4247,55 @@ def test_get_checkout_return_url_stripe(settings, get_url, route, path_part):
     )
     assert url.endswith(f"/checkout/result/{path_part}/{reference_number}/")
     # Only the cancel URL is signed, since only it changes anything.
-    tokens = parse_qs(query).get("token", [])
+    params = parse_qs(query)
+    tokens = params.get("token", [])
     if path_part == "cancel":
         assert len(tokens) == 1
         assert is_checkout_cancel_signed(reference_number, tokens[0])
     else:
         assert tokens == []
+    assert "return" not in params
+
+
+@pytest.mark.parametrize(
+    ("learn_api_base_url", "expected_base_url", "expected_return"),
+    [
+        (
+            "https://api.learn.example.com/",
+            "https://api.learn.example.com/mitxonline",
+            ["learn"],
+        ),
+        # Unset, the checkout returns like one from this app's own cart.
+        ("", "https://mitxonline.example.com", []),
+    ],
+)
+@pytest.mark.parametrize("path_part", ["success", "cancel"])
+def test_get_checkout_return_url_stripe_for_learn(
+    settings, learn_api_base_url, expected_base_url, expected_return, path_part
+):
+    """
+    A checkout started from Learn's cart returns through this app's prefix on
+    Learn's API host, with both return URLs marked as Learn's. Without that
+    host it returns to this app's host, unmarked.
+    """
+
+    settings.SITE_BASE_URL = "https://mitxonline.example.com"
+    settings.MIT_LEARN_API_BASE_URL = learn_api_base_url
+    reference_number = "mitxonline-test-1"
+    get_url = (
+        get_checkout_success_url if path_part == "success" else get_checkout_cancel_url
+    )
+
+    url, _, query = get_url(
+        MITOL_PAYMENT_GATEWAY_STRIPE, reference_number, return_to_learn=True
+    ).partition("?")
+
+    assert url == f"{expected_base_url}/checkout/result/{path_part}/{reference_number}/"
+    params = parse_qs(query)
+    assert params.pop("return", []) == expected_return
+    if path_part == "cancel":
+        assert is_checkout_cancel_signed(reference_number, params.pop("token")[0])
+    assert params == {}
 
 
 @pytest.mark.parametrize(
@@ -4370,7 +4895,7 @@ def test_generate_checkout_payload_cancelled_during_start_payment(
 
     order = Order.objects.get(purchaser=user)
     assert payload == {
-        "checkout_unavailable": True,
+        "order_cancelled": True,
         "error": USER_MSG_TYPE_PAYMENT_ERROR,
     }
     assert order.transactions.filter(
@@ -4423,7 +4948,7 @@ def test_generate_checkout_payload_superseded_while_opening(mocker, user, produc
 
     first_order = Order.objects.filter(purchaser=user).order_by("id").first()
     assert payload == {
-        "checkout_unavailable": True,
+        "order_cancelled": True,
         "error": USER_MSG_TYPE_PAYMENT_ERROR,
     }
     assert first_order.state == OrderStatus.CANCELED

@@ -1,5 +1,7 @@
 """Constants for ecommerce."""
 
+from enum import StrEnum
+
 from mitol.payment_gateway.api import ProcessorResponse
 from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
@@ -32,6 +34,25 @@ ALL_DISCOUNT_TYPES = [
     DISCOUNT_TYPE_PAID_AMOUNT_OFF,
 ]
 DISCOUNT_TYPES = list(zip(ALL_DISCOUNT_TYPES, ALL_DISCOUNT_TYPES))
+
+
+class DiscountApplication(StrEnum):
+    """What apply_discount_to_basket did with the discount it was given."""
+
+    APPLIED = "applied"
+    # Valid for the basket, but it would charge more for every item than the
+    # basket's current discount does.
+    NOT_BETTER = "not_better"
+    # Used when a basket item is tied to a contract (BasketItem.b2b_contract)
+    # and the basket holds that contract's code: any other discount isn't
+    # applied, even if it would be cheaper, because checkout rejects an item
+    # tied to a paid contract without its contract's code. Contract codes are
+    # free in practice, so nothing undercuts one. This rule defines concrete
+    # behavior in case the scenario ever arises unintentionally; if that flow
+    # is ever intended, this behavior is subject to change.
+    CONTRACT_CODE_KEPT = "contract_code_kept"
+    NOT_VALID = "not_valid"
+
 
 # paid-amount-off implies the program-child-purchase redemption type and a
 # stored amount of 0, so the randomized test factories and bulk code
@@ -212,6 +233,19 @@ CHECKOUT_CANCEL_ROUTE_MAP = {
 
 # Signs the order reference number in the Stripe cancel URL.
 CHECKOUT_CANCEL_SIGNING_SALT = "ecommerce.stripe-checkout-cancel"
+
+# MIT Learn's API host serves this app under this path, and its gateway strips
+# the prefix before the request reaches Django, so reverse() doesn't include it.
+# The same path as LEARN_API_MITXONLINE_PATH_PREFIX in ol-infrastructure, which
+# leaves off the leading slash.
+LEARN_API_MITXONLINE_PATH_PREFIX = "/mitxonline"
+
+# Query parameter on the Stripe return URLs of a checkout started from Learn's
+# cart, which go through Learn's API host. It sends the learner back to Learn's
+# cart on cancel, and a logged-out learner to log in on Learn rather than on
+# this app.
+CHECKOUT_RETURN_PARAM = "return"
+CHECKOUT_RETURN_LEARN = "learn"
 
 STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION = "Initial CheckoutSession"
 

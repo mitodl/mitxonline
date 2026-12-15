@@ -1,5 +1,6 @@
 """Tests for the migrate_edx_data management command"""
 
+import json
 import ssl
 from datetime import UTC, datetime
 from io import StringIO
@@ -22,8 +23,6 @@ from courses.factories import (
 from courses.management.commands import migrate_edx_data
 from courses.management.commands.migrate_edx_data import (
     MIGRATION_SCHEMA,
-    WAREHOUSE_STARROCKS,
-    WAREHOUSE_TRINO,
     Command,
     _warehouse_datetime,
     _warehouse_list,
@@ -45,7 +44,7 @@ pytestmark = pytest.mark.django_db
 
 
 class FakeCursor:
-    """Minimal stand-in for a Trino or pymysql DB-API cursor."""
+    """Minimal stand-in for a pymysql DB-API cursor."""
 
     def __init__(self, columns, rows, executed):
         self.description = [(col,) for col in columns]
@@ -65,7 +64,7 @@ class FakeCursor:
 
 
 class FakeConnection:
-    """Minimal stand-in for a Trino or pymysql DB-API connection."""
+    """Minimal stand-in for a pymysql DB-API connection."""
 
     def __init__(self, columns, rows):
         self._columns = columns
@@ -78,67 +77,11 @@ class FakeConnection:
 
 
 @pytest.fixture
-def trino_settings(settings):
-    """Read the migration tables from Trino"""
-    settings.EDX_MIGRATION_WAREHOUSE = WAREHOUSE_TRINO
-    settings.TRINO_HOST = "trino.example.com"
-    settings.TRINO_PORT = 443
-    settings.TRINO_USER = "reader"
-    settings.TRINO_PASSWORD = "secret"  # noqa: S105
-    settings.TRINO_CATALOG = "ol_data_lake_production"
-    return settings
-
-
-@pytest.fixture
 def starrocks_settings(settings):
     """Read the migration tables from StarRocks"""
-    settings.EDX_MIGRATION_WAREHOUSE = WAREHOUSE_STARROCKS
     settings.STARROCKS_HOST = "starrocks.example.com"
     settings.STARROCKS_USER = "reader"
     return settings
-
-
-def test_connect_rejects_unknown_warehouse(settings, mocker):
-    """An EDX_MIGRATION_WAREHOUSE other than trino or starrocks is an error"""
-    settings.EDX_MIGRATION_WAREHOUSE = "galaxy"
-    trino_connect = mocker.patch.object(migrate_edx_data.trino.dbapi, "connect")
-    starrocks_connect = mocker.patch.object(migrate_edx_data.pymysql, "connect")
-
-    with pytest.raises(CommandError, match="galaxy"):
-        Command()._connect_to_warehouse()  # noqa: SLF001
-
-    trino_connect.assert_not_called()
-    starrocks_connect.assert_not_called()
-
-
-@pytest.mark.parametrize("setting", ["TRINO_HOST", "TRINO_USER", "TRINO_CATALOG"])
-def test_connect_requires_trino_settings(trino_settings, mocker, setting):
-    """The command refuses to connect to Trino without a host, user and catalog"""
-    setattr(trino_settings, setting, None)
-    connect = mocker.patch.object(migrate_edx_data.trino.dbapi, "connect")
-
-    with pytest.raises(CommandError, match=setting):
-        Command()._connect_to_warehouse()  # noqa: SLF001
-
-    connect.assert_not_called()
-
-
-def test_connect_uses_trino_settings(trino_settings, mocker):
-    """With EDX_MIGRATION_WAREHOUSE=trino the connection is opened from the TRINO_* settings"""
-    trino_connect = mocker.patch.object(migrate_edx_data.trino.dbapi, "connect")
-    starrocks_connect = mocker.patch.object(migrate_edx_data.pymysql, "connect")
-
-    assert Command()._connect_to_warehouse() == trino_connect.return_value  # noqa: SLF001
-
-    trino_connect.assert_called_once_with(
-        host="trino.example.com",
-        port=443,
-        user="reader",
-        auth=mocker.ANY,
-        catalog="ol_data_lake_production",
-        schema=MIGRATION_SCHEMA,
-    )
-    starrocks_connect.assert_not_called()
 
 
 @pytest.mark.parametrize("setting", ["STARROCKS_HOST", "STARROCKS_USER"])
@@ -154,15 +97,11 @@ def test_connect_requires_starrocks_settings(starrocks_settings, mocker, setting
 
 
 def test_connect_uses_starrocks_settings(settings, mocker):
-    """With EDX_MIGRATION_WAREHOUSE=starrocks the connection is opened from the
-    STARROCKS_* settings
-    """
-    settings.EDX_MIGRATION_WAREHOUSE = WAREHOUSE_STARROCKS
+    """The connection is opened from the STARROCKS_* settings"""
     settings.STARROCKS_HOST = "starrocks.example.com"
     settings.STARROCKS_PORT = 9030
     settings.STARROCKS_USER = "reader"
     settings.STARROCKS_PASSWORD = "secret"  # noqa: S105
-    trino_connect = mocker.patch.object(migrate_edx_data.trino.dbapi, "connect")
     connect = mocker.patch.object(migrate_edx_data.pymysql, "connect")
 
     assert Command()._connect_to_warehouse() == connect.return_value  # noqa: SLF001
@@ -176,7 +115,6 @@ def test_connect_uses_starrocks_settings(settings, mocker):
         cursorclass=pymysql.cursors.SSCursor,
         init_command="SET time_zone = '+00:00', query_timeout = 86400",
     )
-    trino_connect.assert_not_called()
 
 
 @pytest.mark.usefixtures("starrocks_settings")
@@ -195,17 +133,11 @@ def test_connect_verifies_certificate_and_hostname(mocker):
     assert conn.ctx.check_hostname is True
 
 
-@pytest.mark.parametrize(
-    ("warehouse_settings", "placeholders"),
-    [("trino_settings", "?, ?"), ("starrocks_settings", "%s, %s")],
-)
-def test_course_certificates_query_binds_readable_ids(
-    request, warehouse_settings, placeholders
-):
-    """Course run readable ids are bound as parameters in the driver's paramstyle,
+@pytest.mark.usefixtures("starrocks_settings")
+def test_course_certificates_query_binds_readable_ids():
+    """Course run readable ids are bound as parameters in pymysql's paramstyle,
     and the table is qualified with its catalog and schema
     """
-    request.getfixturevalue(warehouse_settings)
     conn = FakeConnection(columns=[], rows=[])
 
     Command()._migrate_course_certificates(  # noqa: SLF001
@@ -218,7 +150,7 @@ def test_course_certificates_query_binds_readable_ids(
         f"FROM ol_data_lake_production.{MIGRATION_SCHEMA}.edxorg_to_mitxonline_enrollments "
         in query
     )
-    assert f"courserun_readable_id IN ({placeholders})" in query
+    assert "courserun_readable_id IN (%s, %s)" in query
     assert args == ["course-v1:MITx+1+1T2024", "course-v1:MITx+2'x"]
 
 
@@ -227,7 +159,6 @@ def test_course_certificates_query_binds_readable_ids(
     [
         ('["Jane Doe", "John Roe"]', ["Jane Doe", "John Roe"]),
         (b'["Jane Doe"]', ["Jane Doe"]),
-        (["Jane Doe"], ["Jane Doe"]),
         (None, []),
     ],
 )
@@ -844,7 +775,7 @@ def test_handle_rejects_edxorg_only_type_for_platform(mocker):
     connect.assert_not_called()
 
 
-@pytest.mark.usefixtures("trino_settings")
+@pytest.mark.usefixtures("starrocks_settings")
 @pytest.mark.parametrize(
     ("method", "table", "expected_where"),
     [
@@ -912,7 +843,7 @@ def test_platform_course_runs_match_signatories(has_matching_signatory):
                 None,
                 None,
                 False,
-                [signatory_name],
+                json.dumps([signatory_name]),
             )
         ],
     )
@@ -1032,7 +963,7 @@ def test_platform_program_certificates_apply_certificate_changed():
     assert certificate.is_revoked is True
 
 
-@pytest.mark.usefixtures("trino_settings")
+@pytest.mark.usefixtures("starrocks_settings")
 @pytest.mark.parametrize(
     ("platform", "revision_filter"),
     [
@@ -1184,7 +1115,7 @@ def test_course_runs_dry_run_does_not_write():
                 "course-v1:xPRO+PCC",
                 "Course",
                 f"course-v1:xPRO+PCC+{run}",
-                [signatory.name],
+                json.dumps([signatory.name]),
             )
             for run in ["R1", "R2"]
         ],

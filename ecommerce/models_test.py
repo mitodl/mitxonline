@@ -18,6 +18,7 @@ from reversion.models import Version
 from b2b.factories import ContractPageFactory
 from compliance.api import ExportComplianceResult
 from compliance.exceptions import ExportComplianceDataError, ExportComplianceError
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.factories import (
     BlockedCountryFactory,
     CourseRunEnrollmentFactory,
@@ -299,6 +300,27 @@ def test_order_refund(settings):
 
     assert fulfilled_order.state == OrderStatus.REFUNDED
     assert fulfilled_order.transactions.count() == 2
+
+
+@pytest.mark.parametrize("send_email", [True, False])
+def test_order_refund_send_email(
+    mocker, django_capture_on_commit_callbacks, send_email
+):
+    """The refund email is only queued when send_email is on"""
+    mock_email = mocker.patch("ecommerce.models.send_order_refund_email.delay")
+    order = OrderFactory.create(state=OrderStatus.FULFILLED)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        order.get_object_flow().refund(
+            api_response_data={"id": "45678"},
+            amount=0,
+            reason="Test refund",
+            send_email=send_email,
+        )
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.REFUNDED
+    assert mock_email.called is send_email
 
 
 def test_basket_order_equivalency(user, basket, unlimited_discount):
@@ -1008,7 +1030,7 @@ def test_process_transaction_line_hooks(mocker, user, user_drf_client):
         redeemed_discount=discount,
     )
 
-    result = user_drf_client.get(reverse("v0:baskets_api-checkout"))
+    result = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert result.status_code == 200
 
@@ -2189,7 +2211,7 @@ def test_link_b2b_course_run_contracts_skips_programs(user):
     contract = ContractPageFactory.create()
     program = ProgramFactory.create(b2b_only=True)
     program_enrollment = ProgramEnrollmentFactory.create(
-        user=user, program=program, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        user=user, program=program, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
 
     line = make_purchase(user, program, Decimal("0.00"))
@@ -2302,3 +2324,32 @@ def test_line_product_resolves_its_own_courseware_when_the_ids_disagree(
 
     with django_assert_num_queries(1):
         assert line.product.purchasable_object == snapshotted
+
+
+@pytest.mark.parametrize(
+    "readable_id", ["program-v1:MITx+DEDP.1", "program-1", "program-v1:MITx+DEDP-2"]
+)
+def test_program_readable_id_from_code_reads_program_codes(readable_id):
+    """program_readable_id_from_code reads back the program in a program code."""
+    code = Discount.make_program_discount_code(readable_id)
+
+    assert Discount.program_readable_id_from_code(code) == readable_id
+
+
+FIXED_UUID = "1af81f22-a6a3-4193-8e51-709d951fdae5"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "program-v1:MITx+DEDP-SPRING",
+        f"program-v1:MITx+DEDP{FIXED_UUID}",
+        f"program-v1:MITx+DEDP-{FIXED_UUID}-extra",
+        f"program-v1:MITx+DEDP-{FIXED_UUID.upper()}",
+        f"-{FIXED_UUID}",
+        "",
+    ],
+)
+def test_program_readable_id_from_code_rejects_other_codes(code):
+    """A code without the program code's exact form names no program."""
+    assert Discount.program_readable_id_from_code(code) is None

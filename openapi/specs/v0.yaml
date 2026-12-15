@@ -2337,8 +2337,14 @@ paths:
   /api/v0/baskets/add_discount/:
     post:
       operationId: baskets_add_discount_create
-      description: Creates or updates a basket for the current user, adding the discount
-        if valid.
+      description: 'Creates or updates a basket for the current user, adding the discount
+        if it''s valid for the basket and prices some item at or below what the basket''s
+        current discount charges for it. `discount_result` says which happened: `applied`,
+        or `not_better` when the basket keeps its current discount. `contract_code_kept`
+        means a basket item is tied to a B2B contract and the basket keeps that contract''s
+        code, whatever the submitted code would charge. A code that doesn''t exist
+        and a code that isn''t valid for the basket both get the same 404; a request
+        without `discount_code` gets a 400.'
       parameters:
       - in: query
         name: discount_code
@@ -2352,12 +2358,26 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/BasketWithProduct'
+                $ref: '#/components/schemas/AddDiscountResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddDiscountError'
+          description: ''
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddDiscountError'
           description: ''
   /api/v0/baskets/checkout/:
-    get:
-      operationId: baskets_checkout_retrieve
-      description: Returns the payload necessary to start the payment process.
+    post:
+      operationId: baskets_checkout_create
+      description: Creates a pending order from the user's basket and returns the
+        payload necessary to start the payment process. A basket that costs nothing
+        is fulfilled instead, and the response sets `no_checkout`.
       tags:
       - baskets
       responses:
@@ -2371,12 +2391,22 @@ paths:
           content:
             application/json:
               schema:
-                oneOf:
-                - $ref: '#/components/schemas/CheckoutPayload'
-                - type: string
-                  enum:
-                  - No basket
-          description: ''
+                $ref: '#/components/schemas/CheckoutError'
+          description: The checkout was refused; `error` says why.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutError'
+          description: The order was cancelled while its payment page was being opened,
+            by a newer checkout or by staff. Checking out again starts a new order.
+        '502':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutError'
+          description: Stripe couldn't be reached to close an earlier payment page,
+            so no new one was opened. Try again later.
   /api/v0/baskets/clear/:
     delete:
       operationId: baskets_clear_destroy
@@ -2460,91 +2490,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BasketWithProduct'
-          description: ''
-  /api/v0/change-emails/:
-    post:
-      operationId: change_emails_create
-      description: Viewset for creating and updating email change requests
-      tags:
-      - change-emails
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestCreateRequest'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestCreateRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestCreateRequest'
-        required: true
-      responses:
-        '201':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChangeEmailRequestCreate'
-          description: ''
-  /api/v0/change-emails/{code}/:
-    put:
-      operationId: change_emails_update
-      description: Viewset for creating and updating email change requests
-      parameters:
-      - in: path
-        name: code
-        schema:
-          type: string
-        required: true
-      tags:
-      - change-emails
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestUpdateRequest'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestUpdateRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/ChangeEmailRequestUpdateRequest'
-        required: true
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChangeEmailRequestUpdate'
-          description: ''
-    patch:
-      operationId: change_emails_partial_update
-      description: Viewset for creating and updating email change requests
-      parameters:
-      - in: path
-        name: code
-        schema:
-          type: string
-        required: true
-      tags:
-      - change-emails
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/PatchedChangeEmailRequestUpdateRequest'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/PatchedChangeEmailRequestUpdateRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/PatchedChangeEmailRequestUpdateRequest'
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChangeEmailRequestUpdate'
           description: ''
   /api/v0/countries/:
     get:
@@ -4245,6 +4190,8 @@ paths:
         This is to prevent issues with Open edX OAuth client that expect an edx_username to be present
       tags:
       - userinfo
+      security:
+      - {}
       responses:
         '200':
           content:
@@ -4278,6 +4225,8 @@ paths:
       description: User retrieve and update viewsets for the current user
       tags:
       - users
+      security:
+      - {}
       responses:
         '200':
           content:
@@ -4314,6 +4263,8 @@ paths:
       description: User retrieve and update viewsets for the current user
       tags:
       - users
+      security:
+      - {}
       responses:
         '200':
           content:
@@ -4384,6 +4335,61 @@ components:
       - Identity provider deleted
       - Contract variant set added
       - Contract variant set changed
+    AddDiscountError:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+      - error
+    AddDiscountResponse:
+      type: object
+      description: |-
+        The basket after a discount code was submitted, plus what happened to the
+        code. A code that isn't valid for the basket gets the same 404 as an
+        unknown code, so "not_valid" never appears here.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        user:
+          type: integer
+          nullable: true
+        anonymous_id:
+          type: string
+          format: uuid
+          nullable: true
+        basket_items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BasketItemWithProduct'
+          readOnly: true
+        total_price:
+          type: string
+          format: decimal
+          readOnly: true
+          description: Get total price of all items in basket before discounts
+        discounted_price:
+          type: string
+          format: decimal
+          readOnly: true
+          description: Get total price after any discounts are applied
+        discounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/BasketDiscountDetail'
+          readOnly: true
+        discount_result:
+          allOf:
+          - $ref: '#/components/schemas/DiscountResultEnum'
+          readOnly: true
+      required:
+      - basket_items
+      - discount_result
+      - discounted_price
+      - discounts
+      - id
+      - total_price
     AssignRevokeCodeRequestRequest:
       type: object
       description: Serializer for the assign_code request body.
@@ -4756,6 +4762,7 @@ components:
       properties:
         basket:
           type: integer
+          readOnly: true
         product:
           type: integer
         id:
@@ -4928,46 +4935,42 @@ components:
       - one-time
       - one-time-per-user
       - unlimited
-    ChangeEmailRequestCreate:
+    CheckoutError:
       type: object
-      description: Serializer for starting a user email change
+      description: Why a checkout was refused. Only error is always there.
       properties:
-        new_email:
+        error:
+          allOf:
+          - $ref: '#/components/schemas/ErrorEnum'
+          description: |-
+            Why the checkout was refused.
+
+            * `enroll-blocked` - enroll-blocked
+            * `enroll-compliance-declined` - enroll-compliance-declined
+            * `enroll-duplicated` - enroll-duplicated
+            * `course-non-upgradable` - course-non-upgradable
+            * `discount-invalid` - discount-invalid
+            * `b2b-error-missing-enrollment-code` - b2b-error-missing-enrollment-code
+            * `b2b-invalid-basket` - b2b-invalid-basket
+            * `basket-empty` - basket-empty
+            * `profile-incomplete` - profile-incomplete
+            * `payment-pending-processing` - payment-pending-processing
+            * `payment-error` - payment-error
+        order_id:
+          type: integer
+          description: With a payment-pending-processing error, the ID of the order
+            being paid for.
+        missing_fields:
+          type: array
+          items:
+            type: string
+          description: With a profile-incomplete error, the profile fields to fix.
+        reason_code:
           type: string
-          format: email
+          description: 'The support code: CS_700 with an enroll-compliance-declined
+            error, CS_701 with a profile-incomplete error.'
       required:
-      - new_email
-    ChangeEmailRequestCreateRequest:
-      type: object
-      description: Serializer for starting a user email change
-      properties:
-        new_email:
-          type: string
-          format: email
-          minLength: 1
-        password:
-          type: string
-          writeOnly: true
-          minLength: 1
-      required:
-      - new_email
-      - password
-    ChangeEmailRequestUpdate:
-      type: object
-      description: Serializer for confirming a user email change
-      properties:
-        confirmed:
-          type: boolean
-      required:
-      - confirmed
-    ChangeEmailRequestUpdateRequest:
-      type: object
-      description: Serializer for confirming a user email change
-      properties:
-        confirmed:
-          type: boolean
-      required:
-      - confirmed
+      - error
     CheckoutPayload:
       type: object
       description: Serializes the payload for the checkout data.
@@ -4992,51 +4995,17 @@ components:
         payload:
           readOnly: true
           default: {}
-          description: The data for the form.
+          description: The data for the form. Empty for a redirect.
         order_id:
           type: integer
           readOnly: true
-          default: 0
-          description: If the order was automatically completed, the ID of the new
-            order.
-        error:
-          allOf:
-          - $ref: '#/components/schemas/ErrorEnum'
-          readOnly: true
-          description: |-
-            Error message for the order, if there is one.
-
-            * `enroll-blocked` - enroll-blocked
-            * `enroll-compliance-declined` - enroll-compliance-declined
-            * `enroll-duplicated` - enroll-duplicated
-            * `course-non-upgradable` - course-non-upgradable
-            * `discount-invalid` - discount-invalid
-            * `b2b-error-missing-enrollment-code` - b2b-error-missing-enrollment-code
-            * `b2b-invalid-basket` - b2b-invalid-basket
-            * `basket-empty` - basket-empty
-            * `profile-incomplete` - profile-incomplete
-            * `payment-pending-processing` - payment-pending-processing
-            * `payment-error` - payment-error
-        missing_fields:
-          type: array
-          items:
-            type: string
-          readOnly: true
-          description: With a profile-incomplete error, the profile fields to fix.
-        reason_code:
-          type: string
-          readOnly: true
-          nullable: true
-          description: With an enroll-compliance-declined error, the support code
-            (CS_700).
+          description: 'The ID of the order: already fulfilled if no_checkout is set,
+            otherwise pending until the payment goes through.'
       required:
-      - error
       - method
-      - missing_fields
       - no_checkout
       - order_id
       - payload
-      - reason_code
       - url
     CompanySizeEnum:
       enum:
@@ -6053,6 +6022,20 @@ components:
       - redeemed_by
       - redeemed_discount
       - redeemed_order
+    DiscountResultEnum:
+      enum:
+      - applied
+      - not_better
+      - contract_code_kept
+      type: string
+      description: |-
+        * `applied` - applied
+        * `not_better` - not_better
+        * `contract_code_kept` - contract_code_kept
+      x-enum-descriptions:
+      - applied
+      - not_better
+      - contract_code_kept
     DiscountSource:
       type: object
       description: The prior purchase a discount credits.
@@ -8293,12 +8276,6 @@ components:
             type: string
       required:
       - config
-    PatchedChangeEmailRequestUpdateRequest:
-      type: object
-      description: Serializer for confirming a user email change
-      properties:
-        confirmed:
-          type: boolean
     PatchedDiscountProductRequest:
       type: object
       properties:
@@ -8527,23 +8504,9 @@ components:
       type: object
       description: Serializer for users
       properties:
-        username:
-          type: string
-          nullable: true
-          minLength: 1
-          maxLength: 30
         name:
           type: string
           maxLength: 255
-        email:
-          type: string
-          format: email
-          nullable: true
-          minLength: 1
-        password:
-          type: string
-          writeOnly: true
-          minLength: 1
         legal_address:
           allOf:
           - $ref: '#/components/schemas/LegalAddressRequest'
@@ -8552,9 +8515,6 @@ components:
           allOf:
           - $ref: '#/components/schemas/UserProfileRequest'
           nullable: true
-        is_active:
-          type: boolean
-          default: true
     PatchedV0DiscountRequest:
       type: object
       description: Serializes a discount.
@@ -9601,6 +9561,7 @@ components:
           readOnly: true
         username:
           type: string
+          readOnly: true
           nullable: true
           maxLength: 30
         name:
@@ -9609,6 +9570,7 @@ components:
         email:
           type: string
           format: email
+          readOnly: true
           nullable: true
         legal_address:
           allOf:
@@ -9653,7 +9615,7 @@ components:
           readOnly: true
         is_active:
           type: boolean
-          default: true
+          readOnly: true
         b2b_organizations:
           type: array
           items:
@@ -9674,9 +9636,11 @@ components:
       - b2b_organizations
       - compliance_missing_fields
       - created_on
+      - email
       - global_id
       - grants
       - id
+      - is_active
       - is_anonymous
       - is_authenticated
       - is_editor
@@ -9684,6 +9648,7 @@ components:
       - is_superuser
       - legal_address
       - updated_on
+      - username
     UserContractPage:
       type: object
       description: |-
@@ -10070,23 +10035,9 @@ components:
       type: object
       description: Serializer for users
       properties:
-        username:
-          type: string
-          nullable: true
-          minLength: 1
-          maxLength: 30
         name:
           type: string
           maxLength: 255
-        email:
-          type: string
-          format: email
-          nullable: true
-          minLength: 1
-        password:
-          type: string
-          writeOnly: true
-          minLength: 1
         legal_address:
           allOf:
           - $ref: '#/components/schemas/LegalAddressRequest'
@@ -10095,9 +10046,6 @@ components:
           allOf:
           - $ref: '#/components/schemas/UserProfileRequest'
           nullable: true
-        is_active:
-          type: boolean
-          default: true
       required:
       - legal_address
     V0Discount:

@@ -1,5 +1,6 @@
 """Ecommerce APIs"""
 
+import contextlib
 import logging
 import uuid
 from dataclasses import dataclass
@@ -20,7 +21,11 @@ from mitol.common.utils.datetime import now_in_utc
 from mitol.olposthog.features import is_enabled
 from mitol.payment_gateway.api import CartItem as GatewayCartItem
 from mitol.payment_gateway.api import Order as GatewayOrder
-from mitol.payment_gateway.api import PaymentGateway, ProcessorResponse
+from mitol.payment_gateway.api import (
+    PaymentGateway,
+    ProcessorResponse,
+    StripePaymentGateway,
+)
 from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
     MITOL_PAYMENT_GATEWAY_STRIPE,
@@ -38,6 +43,7 @@ from courses.api import (
 from courses.constants import (
     ENROLL_CHANGE_STATUS_DEFERRED,
     ENROLL_CHANGE_STATUS_REFUNDED,
+    PROGRAM_ENROLLMENT_UPGRADE_MODE,
 )
 from courses.models import CourseRunEnrollment, PaidCourseRun, PaidProgram, Program
 from courses.utils import is_uai_course_run, is_xpro_course_run
@@ -49,8 +55,11 @@ from ecommerce.constants import (
     CHECKOUT_CANCEL_ROUTE_MAP,
     CHECKOUT_CANCEL_SIGNING_SALT,
     CHECKOUT_RESULT_ROUTES_WITH_REFERENCE,
+    CHECKOUT_RETURN_LEARN,
+    CHECKOUT_RETURN_PARAM,
     CHECKOUT_SUCCESS_ROUTE_MAP,
     DISCOUNT_TYPE_PERCENT_OFF,
+    LEARN_API_MITXONLINE_PATH_PREFIX,
     PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
     PAYMENT_TYPE_SALES,
     REDEMPTION_TYPE_INTERNAL,
@@ -81,6 +90,7 @@ from ecommerce.constants import (
     STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
     TRANSACTION_TYPE_PAYMENT,
     ZERO_PAYMENT_DATA,
+    DiscountApplication,
 )
 from ecommerce.discount_sources import (
     double_spent_source_line_ids,
@@ -135,12 +145,35 @@ from openedx.tasks import create_user_from_id
 log = logging.getLogger(__name__)
 
 
-def _get_checkout_return_url(route_map, gateway_type, reference_number):
+def _returns_through_learn(gateway_type, return_to_learn):
+    """
+    Whether a checkout's return URLs go through MIT Learn and are marked as
+    Learn's.
+
+    That takes a Stripe checkout started from Learn's cart and Learn's API host
+    being set. Any other checkout returns like one from this app's own cart: to
+    this app's host, unmarked.
+    """
+
+    return bool(
+        return_to_learn
+        and gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE
+        and settings.MIT_LEARN_API_BASE_URL
+    )
+
+
+def _get_checkout_return_url(
+    route_map, gateway_type, reference_number, *, return_to_learn=False
+):
     """
     Build an absolute return URL for the gateway from the given route map.
 
     Routes that identify the order in the URL get the reference number built
     in; the others (CyberSource's callback) are returned as-is.
+
+    A return through MIT Learn (see _returns_through_learn) uses this app's
+    prefix on Learn's API host, where the learner has Learn's session rather
+    than this app's own.
     """
 
     route = route_map[gateway_type]
@@ -154,36 +187,67 @@ def _get_checkout_return_url(route_map, gateway_type, reference_number):
     else:
         path = reverse(route)
 
+    if _returns_through_learn(gateway_type, return_to_learn):
+        learn_api_base_url = settings.MIT_LEARN_API_BASE_URL.rstrip("/")
+        return f"{learn_api_base_url}{LEARN_API_MITXONLINE_PATH_PREFIX}{path}"
+
     return urljoin(settings.SITE_BASE_URL, path)
 
 
-def get_checkout_success_url(gateway_type, reference_number=None):
-    """Get the success endpoint for the gateway type."""
+def get_checkout_success_url(
+    gateway_type, reference_number=None, *, return_to_learn=False
+):
+    """
+    Get the success endpoint for the gateway type.
+
+    Set return_to_learn for a checkout started from MIT Learn's cart.
+    """
 
     if gateway_type not in CHECKOUT_SUCCESS_ROUTE_MAP:
         msg = f"Gateway {gateway_type} has no success route mapped"
         raise ValidationError(msg)
 
-    return _get_checkout_return_url(
-        CHECKOUT_SUCCESS_ROUTE_MAP, gateway_type, reference_number
+    url = _get_checkout_return_url(
+        CHECKOUT_SUCCESS_ROUTE_MAP,
+        gateway_type,
+        reference_number,
+        return_to_learn=return_to_learn,
     )
 
+    if _returns_through_learn(gateway_type, return_to_learn):
+        url = f"{url}?{urlencode({CHECKOUT_RETURN_PARAM: CHECKOUT_RETURN_LEARN})}"
 
-def get_checkout_cancel_url(gateway_type, reference_number=None):
-    """Get the cancel endpoint for the gateway type."""
+    return url
+
+
+def get_checkout_cancel_url(
+    gateway_type, reference_number=None, *, return_to_learn=False
+):
+    """
+    Get the cancel endpoint for the gateway type.
+
+    Set return_to_learn for a checkout started from MIT Learn's cart, so a
+    cancelled Stripe checkout sends the learner back to that cart.
+    """
 
     if gateway_type not in CHECKOUT_CANCEL_ROUTE_MAP:
         msg = f"Gateway {gateway_type} has no cancel route mapped"
         raise ValidationError(msg)
 
     url = _get_checkout_return_url(
-        CHECKOUT_CANCEL_ROUTE_MAP, gateway_type, reference_number
+        CHECKOUT_CANCEL_ROUTE_MAP,
+        gateway_type,
+        reference_number,
+        return_to_learn=return_to_learn,
     )
 
     if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
         # Cancelling expires the session, so only the URL Stripe was given can
         # do it, not a link to the (guessable) reference number.
-        url = f"{url}?{urlencode({'token': sign_checkout_cancel(reference_number)})}"
+        params = {"token": sign_checkout_cancel(reference_number)}
+        if _returns_through_learn(gateway_type, return_to_learn):
+            params[CHECKOUT_RETURN_PARAM] = CHECKOUT_RETURN_LEARN
+        url = f"{url}?{urlencode(params)}"
 
     return url
 
@@ -297,6 +361,7 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     gateway_type=None,
     raise_compliance_data_errors=False,
     raise_compliance_declines=False,
+    return_to_learn=False,
 ):
     """
     Generate the checkout payload for the current basket.
@@ -322,6 +387,8 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
       returning a profile_incomplete payload (default False)
     - raise_compliance_declines: raise ExportComplianceError rather than
       returning a compliance_declined payload (default False)
+    - return_to_learn: the checkout was started from MIT Learn's cart, so
+      Stripe returns the learner through Learn (default False)
     """
     if basket is None:
         basket = establish_basket(request)
@@ -408,8 +475,12 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     start_payment_args = (
         gateway_type,
         gateway_order,
-        get_checkout_success_url(gateway_type, order.reference_number),
-        get_checkout_cancel_url(gateway_type, order.reference_number),
+        get_checkout_success_url(
+            gateway_type, order.reference_number, return_to_learn=return_to_learn
+        ),
+        get_checkout_cancel_url(
+            gateway_type, order.reference_number, return_to_learn=return_to_learn
+        ),
     )
     try:
         payload = PaymentGateway.start_payment(
@@ -454,10 +525,11 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
         if not still_pending:
             expire_cancelled_stripe_checkout.delay(order.id)
             return {
-                "checkout_unavailable": True,
+                "order_cancelled": True,
                 "error": USER_MSG_TYPE_PAYMENT_ERROR,
             }
 
+    payload["order_id"] = order.id
     return payload
 
 
@@ -934,22 +1006,23 @@ def _check_stale_stripe_orders(orders):  # noqa: C901
             )
             continue
 
-        locked_order = Order.objects.select_for_update().get(pk=order.id)
-        if locked_order.state in [
-            OrderStatus.FULFILLED,
-            OrderStatus.CANCELED,
-            OrderStatus.ERRORED,
-            OrderStatus.REFUNDED,
-            OrderStatus.DECLINED,
-        ]:
-            continue
-
-        log.debug(
-            "Stale order %s was paid in Stripe, fulfilling it",
-            locked_order.reference_number,
-        )
-
+        # The row lock only works inside a transaction, and the Celery task
+        # that runs this isn't in one.
         with transaction.atomic():
+            locked_order = Order.objects.select_for_update().get(pk=order.id)
+            if locked_order.state in [
+                OrderStatus.FULFILLED,
+                OrderStatus.CANCELED,
+                OrderStatus.ERRORED,
+                OrderStatus.REFUNDED,
+                OrderStatus.DECLINED,
+            ]:
+                continue
+
+            log.debug(
+                "Stale order %s was paid in Stripe, fulfilling it",
+                locked_order.reference_number,
+            )
             fulfill_completed_order(locked_order, session["transaction"])
 
     return keep_ids
@@ -1226,10 +1299,45 @@ def record_order_refund(
     return refund_transaction
 
 
+def _deactivate_refunded_enrollment(enrollment):
+    """
+    Deactivate one enrollment for a refund. If edX refuses the unenrollment,
+    deactivate the local record anyway so the learner isn't left enrolled here.
+    """
+    if deactivate_run_enrollment(enrollment, ENROLL_CHANGE_STATUS_REFUNDED) is None:
+        deactivate_run_enrollment(
+            enrollment,
+            ENROLL_CHANGE_STATUS_REFUNDED,
+            keep_failed_enrollments=True,
+        )
+
+
+def _run_covered_by_other_purchase(order, run):
+    """
+    Whether the purchaser is still entitled to the run through a different
+    fulfilled order: one that includes the run itself, or a program purchase
+    whose program (or a nested one) contains the run's course.
+    """
+    for other in Order.objects.filter(
+        purchaser=order.purchaser, state=OrderStatus.FULFILLED
+    ).exclude(pk=order.pk):
+        if run in other.purchased_runs:
+            return True
+        if any(
+            program.courses_qset_recursive.filter(id=run.course_id).exists()
+            for program in other.purchased_programs
+        ):
+            return True
+    return False
+
+
 def downgrade_learner_from_order(order_id):
     """
     Pulls the learner's enrollments from a specified order and downgrades them
-    to audit.
+    to audit. A run with no audit track is unenrolled instead. A run the learner
+    is still entitled to through another fulfilled order or a fulfilled program
+    purchase is left alone, and B2B-provisioned enrollments are never unenrolled
+    here, since their contract governs them.
     """
 
     order = Order.objects.get(pk=order_id)
@@ -1242,16 +1350,33 @@ def downgrade_learner_from_order(order_id):
         run
         for run in order.enrolled_paid_runs
         if CourseRunEnrollment.objects.filter(user=order.purchaser, run=run).exists()
+        and not _run_covered_by_other_purchase(order, run)
     ]
 
     if not active_runs:
+        return
+
+    # Runs with no audit track have nothing to downgrade to, so the learner
+    # should end up with no active enrollment rather than an audit one.
+    audit_runs = [run for run in active_runs if run.has_free_audit]
+    non_audit_runs = [run for run in active_runs if not run.has_free_audit]
+
+    for run in non_audit_runs:
+        # B2B-provisioned enrollments are governed by their contract, not by
+        # this payment (same rule as the program refund path).
+        for enrollment in CourseRunEnrollment.objects.filter(
+            user=order.purchaser, run=run, b2b_contract__isnull=True
+        ):
+            _deactivate_refunded_enrollment(enrollment)
+
+    if not audit_runs:
         return
 
     # Forcing the enrollment here - if the refund comes after the end date
     # for the course for whatever reason, we still want to revert the mode.
     create_run_enrollments(
         user=order.purchaser,
-        runs=active_runs,
+        runs=audit_runs,
         keep_failed_enrollments=True,
         mode=EDX_ENROLLMENT_AUDIT_MODE,
         change_status=ENROLL_CHANGE_STATUS_REFUNDED,
@@ -1261,7 +1386,8 @@ def downgrade_learner_from_order(order_id):
 
 def downgrade_enrollments_from_order(order_id):
     """
-    Downgrade all enrollments tied to a refunded order back to audit -
+    Downgrade all enrollments tied to a refunded order back to audit (or
+    unenroll them, where there is no audit track or nothing else covers them) -
     course-run enrollments (via downgrade_learner_from_order) and, for a
     program purchase, the ProgramEnrollment and the program's course-run
     enrollments that are verified only because of it (via
@@ -1286,18 +1412,8 @@ def unenroll_learner_from_order(order_id):
 
     for run in order.enrolled_paid_runs:
         for enrollment in run.enrollments.filter(user=order.purchaser).all():
-            try:
-                if (
-                    deactivate_run_enrollment(enrollment, ENROLL_CHANGE_STATUS_REFUNDED)
-                    is None
-                ):
-                    deactivate_run_enrollment(
-                        enrollment,
-                        ENROLL_CHANGE_STATUS_REFUNDED,
-                        keep_failed_enrollments=True,
-                    )
-            except ObjectDoesNotExist:  # noqa: PERF203
-                pass
+            with contextlib.suppress(ObjectDoesNotExist):
+                _deactivate_refunded_enrollment(enrollment)
 
 
 def _retrieve_pending_cybersource_orders(orders):
@@ -1921,7 +2037,9 @@ def get_auto_apply_discounts_for_basket(basket_id: int) -> QuerySet[Discount]:
     return _discounts_offered_to(basket.user, flexible_price_discounts)
 
 
-def apply_discount_to_basket(basket: Basket, discount: Discount, *, allow_finaid=False):
+def apply_discount_to_basket(
+    basket: Basket, discount: Discount, *, allow_finaid=False
+) -> DiscountApplication:
     """
     Apply a discount to a basket.
 
@@ -1934,17 +2052,23 @@ def apply_discount_to_basket(basket: Basket, discount: Discount, *, allow_finaid
     - The discount is not a discount marked as financial assistance
       (``payment_type``), unless allow_finaid is set
     - The discount prices some basket item at or below that item's current
-      discounted price
+      discounted price (comparing line totals, so quantity counts)
+    - The discount doesn't replace a contract's code while a basket item is
+      tied to that contract, unless it's a code for the same contract: checkout
+      rejects an item tied to a paid contract without its code
+      (``b2b.api.validate_basket_for_b2b_purchase``)
 
     For the single-item baskets checkout builds -- ``_create_basket_from_product``
     and ``create_basket_with_products`` in ecommerce/views/v0 empty the basket
     before adding, unless ENABLE_MULTIPLE_CART_ITEMS is on, which it is not by
     default -- the cheapest applicable discount wins whatever order the
-    candidates arrive in: no class of discount outranks another, so a user-tied
-    discount, a financial assistance tier discount, an automatic discount and a
-    typed-in code all compete on price alone, and a candidate that ties the
-    applied price replaces it, which is why the basket view applies the code the
-    learner typed in last. With several items the rule is bullet 3 exactly: a
+    candidates arrive in, except that a tied contract's code stays (bullet 4):
+    otherwise no class of discount outranks another, so a user-tied discount, a
+    financial assistance tier discount, an automatic discount and a typed-in
+    code all compete on price alone, and a candidate that ties the applied price
+    replaces it, which is why the basket view applies the code the learner typed
+    in last. Those views tie an item to a contract only after every other
+    discount is applied. With several items bullet 3 applies as written: a
     candidate is kept when it prices *some* item at or below the applied price,
     so which candidates survive, and the basket total, depend on the order they
     arrive in.
@@ -1957,31 +2081,53 @@ def apply_discount_to_basket(basket: Basket, discount: Discount, *, allow_finaid
         discount (Discount): The Discount to apply to the basket.
     Keyword Args:
         allow_finaid (bool): Allow a financial assistance discount through.
+    Returns:
+        DiscountApplication: APPLIED if the basket now carries the discount,
+        NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3,
+        CONTRACT_CODE_KEPT if it failed bullet 4.
     """
-    if discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
-        defaults = {
-            "redeemed_discount": discount,
-            "redemption_date": now_in_utc(),
-        }
+    if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
+        return DiscountApplication.NOT_VALID
 
-        if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
-            found_better = False
-
-            for item in basket.basket_items.all():
-                test_price = discount.discount_product(item.product, basket.user)
-                if test_price is not None and item.discounted_price >= test_price:
-                    found_better = True
-                    break
-
-            if not found_better:
-                return
-
-        BasketDiscount.objects.update_or_create(
-            redeemed_by=basket.user,
-            redeemed_basket=basket,
-            defaults=defaults,
-            create_defaults=defaults,
+    if (
+        basket.discounts.filter(
+            redeemed_discount__b2b_contract__in=basket.basket_items.values(
+                "b2b_contract"
+            )
         )
+        .exclude(redeemed_discount__b2b_contract=discount.b2b_contract_id)
+        .exists()
+    ):
+        return DiscountApplication.CONTRACT_CODE_KEPT
+
+    defaults = {
+        "redeemed_discount": discount,
+        "redemption_date": now_in_utc(),
+    }
+
+    if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
+        found_better = False
+
+        for item in basket.basket_items.all():
+            test_price = discount.discount_product(item.product, basket.user)
+            # test_price is a unit price; discounted_price is the line total.
+            if (
+                test_price is not None
+                and item.discounted_price >= test_price * item.quantity
+            ):
+                found_better = True
+                break
+
+        if not found_better:
+            return DiscountApplication.NOT_BETTER
+
+    BasketDiscount.objects.update_or_create(
+        redeemed_by=basket.user,
+        redeemed_basket=basket,
+        defaults=defaults,
+        create_defaults=defaults,
+    )
+    return DiscountApplication.APPLIED
 
 
 def create_verified_program_discount(program):
@@ -2029,7 +2175,7 @@ def create_verified_program_discount(program):
         discount_type=DISCOUNT_TYPE_PERCENT_OFF,
         redemption_type=REDEMPTION_TYPE_INTERNAL,
         payment_type=PAYMENT_TYPE_SALES,
-        discount_code=f"{program.readable_id}-{uuid.uuid4()}",
+        discount_code=Discount.make_program_discount_code(program.readable_id),
         is_bulk=True,
     )
 
@@ -2040,13 +2186,13 @@ def create_verified_program_discount(program):
 
 def _get_verified_program_course_run_product_and_discount(user, courserun, program):
     """
-    Validate a program-verified course run enrollment and return what's needed
+    Validate an upgraded-program course run enrollment and return what's needed
     to make its zero-value order.
 
     Args:
     - user: The learner.
     - courserun: The course run to purchase.
-    - program: The program the learner has a verified enrollment in.
+    - program: The program the learner has an upgraded enrollment in.
     Returns:
     - tuple of (Product, Discount): the run's active product and the program's
       internal discount
@@ -2059,9 +2205,9 @@ def _get_verified_program_course_run_product_and_discount(user, courserun, progr
     """
 
     if not program.enrollments.filter(
-        user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE, active=True
+        user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE, active=True
     ).exists():
-        msg = f"No verified enrollment for {user} for program {program}"
+        msg = f"No upgraded enrollment for {user} for program {program}"
         raise VerifiedProgramNoEnrollmentError(msg)
 
     # The program's internal discount prices whatever it is attached to, so
@@ -2091,7 +2237,7 @@ def _get_verified_program_course_run_product_and_discount(user, courserun, progr
 def create_verified_program_course_run_order(user, courserun, program):
     """
     Create a verified course run enrollment, backed by a zero-value order, for
-    a learner with a verified enrollment in the program.
+    a learner with an upgraded enrollment in the program.
 
     This is the same order create_verified_program_course_run_enrollment makes,
     but built straight from the run's product rather than through the user's
@@ -2248,7 +2394,7 @@ def create_verified_program_course_run_enrollment(request, courserun, program):
     Create a verified course run enrollment in a course that is associated with
     a program for the specified learner.
 
-    If the learner has a verified enrollment in the program, and they're enrolling
+    If the learner has an upgraded enrollment in the program, and they're enrolling
     in a course run that's for a course within the program, they'll need a
     matching verified enrollment in the course run too. We want verified
     enrollments to have corresponding orders within the system. So, this takes
@@ -2610,6 +2756,33 @@ def supersede_open_stripe_checkouts(order, *, since=None) -> dict | None:
     return None
 
 
+def _retrieve_stripe_checkout_session(session_id: str):
+    """
+    Retrieve a CheckoutSession with its PaymentIntent expanded.
+
+    Custom payment methods (e.g. PayPal) don't create a PaymentIntent; the
+    session links to a PaymentRecord instead, but only on a preview API
+    version. Refund events for those payments only carry the PaymentRecord, so
+    we need it to find the order later.
+    """
+
+    retrieve_kwargs = {}
+    if settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES:
+        retrieve_kwargs["options"] = {
+            "stripe_version": StripePaymentGateway._get_preview_api_version()  # noqa: SLF001
+        }
+
+    return _get_stripe_checkout_session_v1().retrieve(
+        session_id,
+        {
+            "expand": [
+                "payment_intent",
+            ],
+        },
+        **retrieve_kwargs,
+    )
+
+
 def process_stripe_checkout_session_status(checkout_session: dict | str):
     """
     Process the provided Stripe CheckoutSession and provide its status.
@@ -2628,8 +2801,6 @@ def process_stripe_checkout_session_status(checkout_session: dict | str):
     - something, dunno yet
     """
 
-    stripe_checkout_session_client = _get_stripe_checkout_session_v1()
-
     if isinstance(checkout_session, dict):
         session_id = checkout_session.get("id")
     else:
@@ -2639,16 +2810,7 @@ def process_stripe_checkout_session_status(checkout_session: dict | str):
         msg = "checkout session ID not found"
         raise ValueError(msg)
 
-    # Call this directly so we can tell the client to expand payment_intent.
-
-    cs = stripe_checkout_session_client.retrieve(
-        session_id,
-        {
-            "expand": [
-                "payment_intent",
-            ],
-        },
-    )
+    cs = _retrieve_stripe_checkout_session(session_id)
 
     # The session itself has two status fields: status and payment_status
     # status is the session status - open, complete, expired
@@ -2662,6 +2824,7 @@ def process_stripe_checkout_session_status(checkout_session: dict | str):
         "action_reason": "",
         "checkout_session_id": cs.id,
         "payment_intent_id": "",
+        "payment_record_id": getattr(cs, "payment_record", None) or "",
         "transaction": cs.to_dict(for_json=True),
     }
 
@@ -2792,8 +2955,17 @@ def process_stripe_checkout_completed(event):
         )
     else:
         basket = Basket.objects.filter(user=order.purchaser).first()
+        payment_data = event.to_dict(for_json=True)
 
-        fulfill_completed_order(order, event.to_dict(for_json=True), basket)
+        # Webhook events use the account's API version, which doesn't include
+        # the session's PaymentRecord, so copy it over from the session we
+        # just retrieved. Refunds for custom payment methods are matched on it.
+        if status_obj["payment_record_id"]:
+            payment_data["data"]["object"]["payment_record"] = status_obj[
+                "payment_record_id"
+            ]
+
+        fulfill_completed_order(order, payment_data, basket)
 
         order.refresh_from_db()
 
@@ -2907,16 +3079,43 @@ def find_order_for_stripe_payment_intent(payment_intent_id: str) -> Order | None
     - Order, or None if no order has a transaction for the PaymentIntent
     """
 
+    return _find_stripe_order_for_payment(
+        Q(data__data__object__payment_intent=payment_intent_id)
+        | Q(data__payment_intent=payment_intent_id)
+        | Q(data__payment_intent__id=payment_intent_id)
+    )
+
+
+def find_order_for_stripe_payment_record(payment_record_id: str) -> Order | None:
+    """
+    Find the order that was paid for with the given Stripe PaymentRecord.
+
+    Payments made with a custom payment method (e.g. PayPal) don't have a
+    PaymentIntent; Stripe links the CheckoutSession to a PaymentRecord instead.
+    The ID is in data.object.payment_record when the transaction data is the
+    checkout.session.completed Event, or payment_record for a CheckoutSession.
+
+    Args:
+    - payment_record_id (str): the Stripe PaymentRecord ID
+    Returns:
+    - Order, or None if no order has a transaction for the PaymentRecord
+    """
+
+    return _find_stripe_order_for_payment(
+        Q(data__data__object__payment_record=payment_record_id)
+        | Q(data__payment_record=payment_record_id)
+    )
+
+
+def _find_stripe_order_for_payment(match: Q) -> Order | None:
+    """Return the order for the newest Stripe payment transaction that matches."""
+
     payment_transaction = (
         Transaction.objects.filter(
             transaction_type=TRANSACTION_TYPE_PAYMENT,
             order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
         )
-        .filter(
-            Q(data__data__object__payment_intent=payment_intent_id)
-            | Q(data__payment_intent=payment_intent_id)
-            | Q(data__payment_intent__id=payment_intent_id)
-        )
+        .filter(match)
         .select_related("order")
         .order_by("-created_on")
         .first()
@@ -2972,24 +3171,26 @@ def process_stripe_refund_updated(event: stripe.Event):  # noqa: PLR0911
         )
         return True
 
-    payment_intent_id = refund.get("payment_intent")
-
-    if not payment_intent_id:
+    # Refunds for custom payment methods (e.g. PayPal) have a PaymentRecord
+    # instead of a PaymentIntent.
+    if payment_id := refund.get("payment_intent"):
+        order = find_order_for_stripe_payment_intent(payment_id)
+    elif payment_id := refund.get("payment_record"):
+        order = find_order_for_stripe_payment_record(payment_id)
+    else:
         log.error(
-            "process_stripe_refund_updated: refund %s (event %s) has no PaymentIntent",
+            "process_stripe_refund_updated: refund %s (event %s) has no PaymentIntent or PaymentRecord",
             refund_id,
             event.id,
         )
         return False
 
-    order = find_order_for_stripe_payment_intent(payment_intent_id)
-
     if not order:
         log.error(
-            "process_stripe_refund_updated: refund %s (event %s) is for PaymentIntent %s, which doesn't match any order",
+            "process_stripe_refund_updated: refund %s (event %s) is for payment %s, which doesn't match any order",
             refund_id,
             event.id,
-            payment_intent_id,
+            payment_id,
         )
         return False
 

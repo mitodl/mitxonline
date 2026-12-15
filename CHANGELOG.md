@@ -4,6 +4,51 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [2026.12.10.1] - 2026-12-10
+
+### Changes
+
+- **Update dependency redis** (#4036) by 29139614+renovate[bot]@users.noreply.github.com
+- **Remove the legacy email/password login and registration flow** (#4402) by rhysyngsun@users.noreply.github.com
+- **Ensure the BasketItems viewset only works on the user's own items** (#4399) by jkachel@mit.edu
+
+## [2026.12.7.1] - 2026-12-07
+
+### Changes
+
+- **fix: Make `add_discount` API not error on every call; provide slightly better response info** (#4391) by christopher.chudzicki@gmail.com
+- **Refresh pytest-split durations and balance shards with least_duration** (#4392) by christopher.chudzicki@gmail.com
+- **check for free audit mode before downgrading on refund** (#4376) by collinp@mit.edu
+- **Remove unused openedx helpers** (#4347) by asad.ali@arbisoft.com
+- **Update dependency mitol-django-scim to v2026.12.2** (#4395) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency prek to v0.5.12** (#4394) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency astral-sh/uv to v0.13.10** (#4393) by 29139614+renovate[bot]@users.noreply.github.com
+- **fix: return a 403 for invalid checkout callbacks** (#4390) by jkachel@mit.edu
+- **chore: keep the test suite passing with the next lockfile refresh** (#4217) by 1447295+shaidar@users.noreply.github.com
+- **Make v0 basket and product responses match the OpenAPI spec** (#4385) by christopher.chudzicki@gmail.com
+- **fix: show the error when a coupon code is rejected on the cart** (#4387) by asad.ali@arbisoft.com
+- **Stop the UserOrganization admin loading every User** (#4339) by 41908054+Ardiea@users.noreply.github.com
+- **fix: show a no-access page instead of looping for non-staff users** (#4388) by asad.ali@arbisoft.com
+- **fix: stop learners paying twice for the same Stripe checkout** (#4337) by 88967643+Anas12091101@users.noreply.github.com
+- **feat: add a --platform option to migrate_edx_data for the xPRO migration** (#4320) by rlougee@mit.edu
+- **Remove unused ecommerce and HubSpot sync leftovers** (#4344) by asad.ali@arbisoft.com
+- **Remove unused courses helpers, serializers and methods** (#4349) by asad.ali@arbisoft.com
+
+## [2026.12.3.1] - 2026-12-03
+
+### Changes
+
+- **Add zero-value/B2B filters and add-to-cart link to Product admin** (#4384) by jkachel@mit.edu
+- **revoke course reevaluate program cert** (#4368) by collinp@mit.edu
+- **Remove two Celery tasks that nothing queues or schedules** (#4348) by asad.ali@arbisoft.com
+- **Remove three unused flexible pricing serializers** (#4345) by asad.ali@arbisoft.com
+- **Show a short clone error instead of Studio's error page** (#4333) by tmacey@mit.edu
+- **Build the production image in CI and smoke-test it** (#4365) by tmacey@mit.edu
+- **Test course run selection in the verifiable credential backfill** (#4341) by ahiguera@mit.edu
+- **Add Optibot configuration** (#4383) by tmacey@mit.edu
+- **Move four mitol packages off the pkg_resources namespace** (#4364) by tmacey@mit.edu
+- **Let staff correct an organization's courseware ID prefix before it has runs** (#4334) by tmacey@mit.edu
+
 ## [2026.12.2.1] - 2026-12-02
 
 ### Changes
