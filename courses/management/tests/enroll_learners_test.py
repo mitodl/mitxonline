@@ -58,7 +58,6 @@ class TestBulkEnrollInlineUsers:
             [("a@b.com", "run-1"), ("c@d.com", "run-1")],
             mode="audit",
             keep_failed_enrollments=False,
-            skip_compliance_check=False,
             skip_enrollment_emails=False,
         )
         output = out.getvalue()
@@ -86,7 +85,6 @@ class TestBulkEnrollInlineUsers:
             [("a@b.com", "run-1")],
             mode="audit",
             keep_failed_enrollments=True,
-            skip_compliance_check=False,
             skip_enrollment_emails=False,
         )
 
@@ -161,7 +159,6 @@ class TestBulkEnrollCSV:
             [("a@b.com", "run-1"), ("c@d.com", "run-1")],
             mode="audit",
             keep_failed_enrollments=False,
-            skip_compliance_check=False,
             skip_enrollment_emails=False,
         )
         assert "2 succeeded" in out.getvalue()
@@ -182,7 +179,6 @@ class TestBulkEnrollCSV:
             [("a@b.com", "run-1")],
             mode="audit",
             keep_failed_enrollments=False,
-            skip_compliance_check=False,
             skip_enrollment_emails=False,
         )
 
@@ -202,7 +198,6 @@ class TestBulkEnrollCSV:
             [("a@b.com", "run-1"), ("c@d.com", "run-2")],
             mode="audit",
             keep_failed_enrollments=False,
-            skip_compliance_check=False,
             skip_enrollment_emails=False,
         )
 
@@ -247,7 +242,6 @@ class TestBulkEnrollCSV:
             [("a@b.com", "run-1")],
             mode="audit",
             keep_failed_enrollments=False,
-            skip_compliance_check=False,
             skip_enrollment_emails=False,
         )
 
@@ -336,32 +330,27 @@ class TestBulkEnrollNoArgs:
 
 @pytest.mark.django_db()
 class TestSkipComplianceCheck:
-    """Tests for --skip-compliance-check flag"""
+    """Tests for the deprecated --skip-compliance-check flag"""
 
-    def test_flag_is_passed_through_and_warns(self, mock_bulk_enroll):
-        """The flag should reach bulk_enroll_learners and warn on stderr"""
-        out = StringIO()
-        err = StringIO()
+    def test_flag_is_still_accepted(self, mock_bulk_enroll):
+        """
+        The check is always skipped now (see export_compliance_skip_test.py),
+        but the old flag is still accepted so existing scripts keep working.
+        """
         call_command(
             "enroll_learners",
             "--users=a@b.com",
             "--run=run-1",
             "--commit",
             "--skip-compliance-check",
-            stdout=out,
-            stderr=err,
+            stdout=StringIO(),
         )
 
         mock_bulk_enroll.assert_called_once_with(
             [("a@b.com", "run-1")],
             mode="audit",
             keep_failed_enrollments=False,
-            skip_compliance_check=True,
             skip_enrollment_emails=False,
-        )
-        assert (
-            "Export compliance checks will be SKIPPED for these enrollments."
-            in err.getvalue()
         )
 
 
@@ -384,6 +373,5 @@ class TestSkipEnrollmentEmails:
             [("a@b.com", "run-1")],
             mode="audit",
             keep_failed_enrollments=False,
-            skip_compliance_check=False,
             skip_enrollment_emails=True,
         )

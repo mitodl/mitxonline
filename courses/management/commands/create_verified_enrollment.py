@@ -19,7 +19,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
-from courses.api import create_run_enrollments
+from courses.api import create_run_enrollments, skip_export_compliance_check
 from courses.exceptions import CountryBlockedError
 from courses.models import CourseRun, PaidCourseRun
 from ecommerce.api import fulfill_completed_order
@@ -69,6 +69,7 @@ class Command(BaseCommand):
         )
         super().add_arguments(parser)
 
+    @skip_export_compliance_check()
     def handle(self, *args, **options):  # noqa: ARG002, C901
         """Handle command execution"""
         user = fetch_user(options["user"])

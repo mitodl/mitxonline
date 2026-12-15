@@ -52,6 +52,7 @@ from courses.api import (
     VERIFIABLE_CREDENTIAL_STATUS_ENABLED,
     VERIFIABLE_CREDENTIAL_STATUS_NO_CRITERIA,
     ProgramCertificateSkipReason,
+    _export_compliance_check_skipped,
     _has_earned_program_cert,
     check_course_modes,
     check_enrollment_eligibility,
@@ -82,6 +83,7 @@ from courses.api import (
     reconcile_verified_program_enrollments,
     rerun_course_run,
     revoke_program_certificates_if_requirements_unmet,
+    skip_export_compliance_check,
     summarize_verifiable_credential_certificate_statuses,
     sync_course_mode,
     sync_course_runs,
@@ -2139,6 +2141,53 @@ def test_create_run_enrollments_skips_exports_check_when_requested(
         == f"Skipping export compliance check for user={user.id} run={run.courseware_id}"
         for record in caplog.records
     )
+
+
+def test_skip_export_compliance_check_context(settings, mocker, caplog, user):
+    """
+    Inside skip_export_compliance_check(), run and program enrollments skip the
+    check and log it. Afterwards, the check runs again.
+    """
+    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
+    run, other_run = CourseRunFactory.create_batch(2)
+    program = ProgramFactory.create()
+    patched_verify = mocker.patch(
+        "courses.api.verify_user_with_exports",
+        return_value=ExportComplianceResult(
+            decision="REJECT", reason_code=102, request_id="req-123", raw={}
+        ),
+    )
+    mocker.patch("courses.api.enroll_in_edx_course_runs")
+    mocker.patch("courses.tasks.subscribe_edx_course_emails.delay")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="courses.api"),
+        skip_export_compliance_check(),
+    ):
+        run_enrollments, _ = create_run_enrollments(
+            user, [run], mode=EDX_ENROLLMENT_AUDIT_MODE
+        )
+        program_enrollments = create_program_enrollments(user, [program])
+
+    patched_verify.assert_not_called()
+    assert len(run_enrollments) == 1
+    assert len(program_enrollments) == 1
+    assert (
+        f"Skipping export compliance check for user={user.id} courseware_object={run}"
+        in caplog.messages
+    )
+
+    with pytest.raises(ExportComplianceError):
+        create_run_enrollments(user, [other_run], mode=EDX_ENROLLMENT_AUDIT_MODE)
+    patched_verify.assert_called_once()
+
+
+def test_skip_export_compliance_check_resets_after_error():
+    """The skip ends with the block, even when the block raises."""
+    with pytest.raises(RuntimeError), skip_export_compliance_check():
+        raise RuntimeError
+
+    assert _export_compliance_check_skipped.get() is False
 
 
 def test_create_run_enrollments_skip_enrollment_emails(

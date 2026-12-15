@@ -15,6 +15,7 @@ from reversion.models import Version
 
 from cms.api import create_default_courseware_page
 from cms.models import CertificatePage, SignatoryPage
+from courses.api import skip_export_compliance_check
 from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.models import (
     Course,
@@ -1620,6 +1621,7 @@ class Command(BaseCommand):
             ),
         )
 
+    @skip_export_compliance_check()
     def handle(self, *args, **options):  # pylint: disable=unused-argument # noqa: ARG002
         migrate_type = options.get("type")
         platform = options.get("platform", PLATFORM_EDXORG)

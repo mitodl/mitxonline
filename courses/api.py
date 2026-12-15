@@ -8,6 +8,8 @@ import logging
 import re
 import time
 from collections import Counter, defaultdict, namedtuple
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -132,6 +134,30 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+# Set by skip_export_compliance_check() for the enrollments made inside it.
+_export_compliance_check_skipped = ContextVar(
+    "export_compliance_check_skipped", default=False
+)
+
+
+@contextmanager
+def skip_export_compliance_check():
+    """
+    Skip the export compliance check for every enrollment made inside the
+    block, including the ones made deep inside order fulfillment.
+
+    For operator-run management commands only; use it as a decorator on
+    handle(). Like skip_compliance_check=True, it records no
+    ExportComplianceLog, so the learner's next self-service enrollment is
+    screened as usual.
+    """
+    token = _export_compliance_check_skipped.set(True)
+    try:
+        yield
+    finally:
+        _export_compliance_check_skipped.reset(token)
+
 
 UserEnrollments = namedtuple(  # noqa: PYI024
     "UserEnrollments",
@@ -610,6 +636,14 @@ def upgrade_audit_run_enrollments_for_program_purchase(user, program):
 
 def _verify_exports_compliance_for_enrollment(user, courseware_object) -> None:
     """Verify users with CyberSource before creating enrollments."""
+    if _export_compliance_check_skipped.get():
+        log.warning(
+            "Skipping export compliance check for user=%s courseware_object=%s",
+            user.id,
+            courseware_object,
+        )
+        return
+
     if not is_enabled(
         features.EXPORT_COMPLIANCE_CHECK_ENABLED,
         default=False,
