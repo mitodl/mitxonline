@@ -40,6 +40,7 @@ from courses.factories import (
     ProgramFactory,
 )
 from courses.models import CourseRun
+from ecommerce.models import UserDiscount
 from users.factories import UserFactory
 from variants.factories import CourseSupportedVariantFactory
 from variants.models import SupportedVariant
@@ -354,6 +355,28 @@ def test_expire_unused_enrollment_codes(mocker, dry_run):
     assert all(deleted for _, deleted in expired)
     assert redeemed.discount_code not in [code for code, _ in expired]
     assert contract.get_discounts().distinct().count() == (3 if dry_run else 1)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_expire_unused_enrollment_codes_keeps_reserved_and_assigned(mocker, dry_run):
+    """A code reserved for a learner, or assigned by email, is not expired."""
+
+    mocker.patch("b2b.tasks.queue_contract_sheet_update_post_save.delay")
+    contract = ContractPageFactory.create(
+        membership_type=CONTRACT_MEMBERSHIP_CODE, max_learners=3
+    )
+    add_courseware_to_contract(contract, _source_run().course, skip_edx=True)
+    ensure_enrollment_codes_exist(contract)
+    reserved, assigned, free = contract.get_discounts().distinct().order_by("id")
+    UserDiscount.objects.create(discount=reserved, user=UserFactory.create())
+    DiscountContractAttachmentRedemption.objects.create(
+        discount=assigned, contract=contract, assigned_email="bob@example.com"
+    )
+
+    expired = expire_unused_enrollment_codes(contract, dry_run=dry_run)
+
+    assert [code for code, _ in expired] == [free.discount_code]
+    assert contract.get_discounts().distinct().count() == (3 if dry_run else 2)
 
 
 def _bilingual_source_course():

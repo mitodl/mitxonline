@@ -507,7 +507,7 @@ def expire_unused_enrollment_codes(
 
     Each code is detached from the contract's products, and deleted if it
     applies to nothing else. Codes redeemed to enroll or to join the contract
-    are left alone.
+    are left alone, as are codes reserved for a learner or assigned to one.
 
     Returns (code, deleted) for each code; with dry_run, what would happen.
     """
@@ -515,7 +515,11 @@ def expire_unused_enrollment_codes(
     contract_products = list(contract.get_products())
     expired = []
 
-    for discount in list(contract.get_unused_discounts()):
+    # Assigned codes (emailed, for attaching or enrolling) already count as
+    # used; a code reserved for a learner at basket time does too.
+    unused = contract.get_unused_discounts().filter(user_discount_discount__isnull=True)
+
+    for discount in list(unused):
         deleted = not discount.products.exclude(product__in=contract_products).exists()
 
         if not dry_run:
