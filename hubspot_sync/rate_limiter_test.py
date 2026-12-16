@@ -93,8 +93,9 @@ class TestHubSpotRateLimiter:
                 self.rate_limiter.wait_for_rate_limit()
             return [call.args[0] for call in mock_sleep.call_args_list]
 
-        # The first call doesn't sleep, and the fourth is over the cap of three.
-        assert sleeps(1000.0, 4) == pytest.approx([0.1, 0.2, 1.0])
+        # The first call doesn't sleep. The last two are over the cap of three, and
+        # are still spaced from each other.
+        assert sleeps(1000.0, 5) == pytest.approx([0.1, 0.2, 1.0, 1.1])
         # Earlier calls stop counting once their window has passed.
         assert sleeps(1010.0, 4) == pytest.approx([0.1, 0.2, 1.0])
         # A call already far enough after the last one doesn't sleep, and the next
