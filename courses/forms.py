@@ -9,6 +9,8 @@ from webpack_loader import utils as webpack_loader_utils
 from courses.models import (
     Course,
     CourseRun,
+    CourseRunEnrollment,
+    PaidCourseRun,
     Program,
     ProgramRequirement,
     ProgramRequirementNodeType,
@@ -16,6 +18,7 @@ from courses.models import (
 from courses.requirement_tree import programs_requiring, validate_requirement_tree
 from courses.serializers.v1.programs import ProgramRequirementTreeSerializer
 from courses.widgets import ProgramRequirementsInput
+from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE
 
 #: Courseware ID suffix of the runs offered by the admin "enroll in runs" page
 ADMIN_ENROLL_RUN_SUFFIX = "0T2026"
@@ -195,6 +198,59 @@ class ProgramAdminForm(ModelForm):
         ]
 
 
+PAID_RUN_AUDIT_WARNING = (
+    "Setting a paid enrollment to audit leaves the paid order in place, so "
+    "while the run can still be upgraded the learner can switch back to "
+    "verified from the dashboard without paying again. To take the paid seat "
+    "away, refund the order instead, or, if the run came free with a program, "
+    'use the "Undo verification from program entitlement" action.'
+)
+
+#: Checkbox staff tick on the enrollment change page to set a paid enrollment
+#: to audit anyway
+CONFIRM_PAID_AUDIT_FIELD = "confirm_paid_audit"
+
+
+class CourseRunEnrollmentAdminForm(ModelForm):
+    """
+    Admin form for a course run enrollment.
+
+    Setting a paid enrollment to audit needs staff to confirm it: the paid
+    order stays in place, so the learner sees "Upgrade" on the dashboard while
+    the order still counts as a purchase of the run.
+    """
+
+    confirm_paid_audit = forms.BooleanField(
+        required=False,
+        label="Set to audit even though the learner paid",
+        help_text="Needed only to change this paid enrollment to audit.",
+    )
+
+    class Meta:
+        model = CourseRunEnrollment
+        fields = "__all__"  # noqa: DJ007
+
+    def clean(self):
+        cleaned_data = super().clean()
+        enrollment = self.instance
+        if (
+            enrollment.pk
+            and enrollment.enrollment_mode != EDX_ENROLLMENT_AUDIT_MODE
+            and cleaned_data.get("enrollment_mode") == EDX_ENROLLMENT_AUDIT_MODE
+            and not cleaned_data.get(CONFIRM_PAID_AUDIT_FIELD)
+            and PaidCourseRun.fulfilled_paid_course_run_exists(
+                enrollment.user, enrollment.run
+            )
+        ):
+            self.add_error(
+                "enrollment_mode",
+                "This learner paid for this course run. "
+                f"{PAID_RUN_AUDIT_WARNING} To set it to audit anyway, tick "
+                f'"{self.fields[CONFIRM_PAID_AUDIT_FIELD].label}" and save again.',
+            )
+        return cleaned_data
+
+
 class AdminEnrollUserInRunsForm(forms.Form):
     """
     Admin form for enrolling one user in any of the course runs whose
@@ -209,6 +265,14 @@ class AdminEnrollUserInRunsForm(forms.Form):
         queryset=CourseRun.objects.none(),
         widget=forms.CheckboxSelectMultiple,
         help_text=f"Course runs ending in {ADMIN_ENROLL_RUN_SUFFIX}",
+    )
+    include_paid = forms.BooleanField(
+        required=False,
+        label="Move paid enrollments to audit too",
+        help_text=(
+            "By default, a run the user paid for is skipped so their verified "
+            "enrollment stays in place."
+        ),
     )
 
     def __init__(self, *args, **kwargs):
