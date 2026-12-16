@@ -331,8 +331,8 @@ class BasketItemSerializer(serializers.ModelSerializer):
 
         product = validated_data.get("product")
 
-        # Hold the same basket row lock as create() so concurrent PATCHes can't
-        # both pass the duplicate check and leave duplicate products in the basket.
+        # Hold the basket row lock so concurrent PATCHes can't both pass the
+        # duplicate check and leave duplicate products in the basket.
         with transaction.atomic():
             try:
                 models.Basket.objects.select_for_update().get(pk=instance.basket_id)

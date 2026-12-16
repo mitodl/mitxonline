@@ -1163,8 +1163,21 @@ def assess_basket_tax(request, basket: Basket) -> int | None:
             # request waited for it is the one used. A rate with no version,
             # or changed without a revision, raises TaxRateVersionError, as
             # calculate_tax does.
-            rate_version = current_version_for_rate(tax_rate)
-            flag_version = determination.location_flag_version
+            try:
+                rate_version = current_version_for_rate(tax_rate)
+            except TaxRateVersionError:
+                # A basket that costs nothing has no tax to get wrong, so a
+                # rate we can't tax on mustn't block it (free B2B and
+                # verified-program enrollments); it's left untaxed.
+                if basket_charges_user(basket):
+                    raise
+                log.warning(
+                    "Basket %s costs nothing; skipping its unassessable tax rate",
+                    basket.id,
+                )
+                tax_rate = None
+            else:
+                flag_version = determination.location_flag_version
 
         basket.tax_assessed_on = now_in_utc()
         basket.tax_rate_version = rate_version
@@ -1212,6 +1225,16 @@ def assess_basket_tax_for_display(request, basket: Basket) -> None:
         log.exception(
             "Couldn't assess the tax on basket %s; showing the last assessment",
             basket.id,
+        )
+        # The rollback undid what was saved, but not what locate_basket set on
+        # this instance; reload so the cart's location matches its tax.
+        basket.refresh_from_db(
+            fields=[
+                *basket.LOCATION_FIELDS,
+                "tax_assessed_on",
+                "tax_rate_version",
+                "tax_location_flag_version",
+            ]
         )
 
 

@@ -485,6 +485,42 @@ def test_create_basket_from_product_survives_an_unversioned_rate(
     assert BasketItem.objects.filter(basket__user=user, product=product).exists()
 
 
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize("endpoint", ["list", "create_with_products", "add_discount"])
+def test_cart_endpoints_survive_an_unversioned_rate(
+    user_drf_client, user, taxed_locale, endpoint
+):
+    """
+    Every endpoint that answers with a cart shows it, rather than failing,
+    when the rate can't be assessed.
+    """
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    TaxRate.objects.filter(pk=taxed_locale.pk).update(tax_rate=Decimal(20))
+    if endpoint == "list":
+        BasketItemFactory.create(
+            basket=BasketFactory.create(user=user), product=product
+        )
+        resp = user_drf_client.get(reverse("v0:baskets_api-list"))
+    elif endpoint == "create_with_products":
+        resp = user_drf_client.post(
+            reverse("v0:baskets_api-create_with_products"),
+            data={"product_ids": [{"product_id": product.id, "quantity": 1}]},
+            format="json",
+        )
+    else:
+        BasketItemFactory.create(
+            basket=BasketFactory.create(user=user), product=product
+        )
+        discount = DiscountFactory.create()
+        resp = user_drf_client.post(
+            f"{reverse('v0:baskets_api-add_discount')}"
+            f"?discount_code={discount.discount_code}"
+        )
+
+    assert resp.status_code == 200
+
+
 def test_create_basket_with_products_taxes_the_basket(user_drf_client, taxed_locale):
     """Creating a basket from several products answers with it taxed."""
     with reversion.create_revision():

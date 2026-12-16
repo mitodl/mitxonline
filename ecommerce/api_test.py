@@ -61,6 +61,7 @@ from ecommerce.api import (
     apply_discount_to_basket,
     apply_user_discounts,
     assess_basket_tax,
+    assess_basket_tax_for_display,
     auto_refund_request,
     check_and_process_pending_orders_for_resolution,
     check_basket_discounts_for_validity,
@@ -175,6 +176,7 @@ from ecommerce.models import (
     Basket,
     BasketDiscount,
     BasketItem,
+    BasketItemTax,
     DiscountProduct,
     DiscountRedemption,
     FulfilledOrder,
@@ -6634,6 +6636,61 @@ def test_assess_basket_tax_rejects_unversioned_rate(user, taxed_locale):
 
     with pytest.raises(TaxRateVersionError):
         _assess_tax(basket)
+
+
+def test_assess_basket_tax_free_basket_ignores_unversioned_rate(user, taxed_locale):
+    """A basket that costs nothing isn't blocked by a rate we can't tax on."""
+
+    basket = _located_basket(user)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("0.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    TaxRate.objects.filter(pk=taxed_locale.pk).update(tax_rate=Decimal("20"))
+
+    assert _assess_tax(basket) is None
+
+    assert basket.tax_rate_version_id is None
+    assert not BasketItemTax.objects.filter(basket_item__basket=basket).exists()
+
+
+def test_generate_checkout_payload_free_basket_ignores_unversioned_rate(
+    mocker, user, taxed_locale
+):
+    """Free checkouts go ahead in a country whose rate is broken."""
+
+    basket = _located_basket(user)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("0.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    TaxRate.objects.filter(pk=taxed_locale.pk).update(tax_rate=Decimal("20"))
+
+    payload = _checkout(mocker, user)
+
+    assert not payload.get("checkout_unavailable")
+    assert PendingOrder.objects.filter(purchaser=user).exists()
+
+
+def test_assess_basket_tax_for_display_restores_the_basket_on_rate_error(
+    user, taxed_locale
+):
+    """
+    A failed assessment leaves the instance as the database has it, not with
+    the location the rolled-back attempt set.
+    """
+
+    basket = _located_basket(user, "PK")
+    BasketItemFactory.create(
+        basket=basket, product=ProductFactory.create(price=Decimal("100.00"))
+    )
+    TaxRate.objects.filter(pk=taxed_locale.pk).update(tax_rate=Decimal("20"))
+
+    # The request finds the user in India (LOCATION_FORCE_COUNTRY), where the
+    # rate can't be assessed.
+    assess_basket_tax_for_display(authed_request(user), basket)
+
+    assert basket.location_country_code == "PK"
+    assert basket.tax_rate_version_id is None
+    assert Basket.objects.get(pk=basket.pk).location_country_code == "PK"
 
 
 def test_generate_checkout_payload_unversioned_rate_is_unavailable(
