@@ -98,7 +98,8 @@ export class App extends React.Component<Props, void> {
       return <div className="app" />
     }
 
-    const showHeader = !this.isEcomServiceMode() && !this.isCheckoutRelatedPage()
+    const showHeader =
+      !this.isEcomServiceMode() && !this.isCheckoutRelatedPage()
 
     return (
       <div className="app" aria-flowto="notifications-container">
