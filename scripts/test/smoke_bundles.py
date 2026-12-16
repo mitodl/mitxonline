@@ -47,7 +47,8 @@ def checked_page(context, base_url):
             problems.append(f"{response.status} for {response.url}")
 
     def on_request_failed(request):
-        # A dropped or truncated response, which never reaches on_response.
+        # A dropped response never reaches on_response, and a truncated one
+        # arrives there as a 200.
         if request.url.startswith(f"{base_url}/static/"):
             problems.append(f"{request.failure} for {request.url}")
 
@@ -62,7 +63,8 @@ def checked_page(context, base_url):
     )
     try:
         yield page
-        # The elements asserted on render before the API responses arrive.
+        # The elements asserted on render before the API responses arrive. This
+        # covers the page load only: a click needs its own expect_response.
         page.wait_for_load_state("networkidle")
         page.wait_for_timeout(SETTLE_MS)
     except (AssertionError, PlaywrightError) as error:
@@ -130,7 +132,7 @@ def check_staff_dashboard(context, base_url):
         expect(
             page.get_by_role("heading", name="MITx Online Staff Dashboard")
         ).to_be_visible()
-        # Through the router and the data provider, not only the first render.
+        # Through the router and an API request, not only the first render.
         with page.expect_response(
             lambda response: urlsplit(response.url).path.endswith("/discounts/")
         ) as discounts:
