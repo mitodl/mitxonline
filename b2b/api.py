@@ -1798,7 +1798,7 @@ def _get_or_create_contract_discount(
     # The user's own reservation comes first, then a single-use code they
     # attached to the contract with before codes were reserved, then codes
     # nobody has reserved. Codes reserved for someone else are out, as are
-    # single-use codes someone else attached with.
+    # single-use codes someone else attached with or was emailed.
     reserved_for_user = applicable_discounts_qs.filter(
         discount__user_discount_discount__user=user
     ).first()
@@ -1821,8 +1821,10 @@ def _get_or_create_contract_discount(
     if attached_by_user:
         return _reserve_contract_discount(attached_by_user.discount, user)
 
+    # A code emailed to someone who hasn't joined yet is theirs too; handing it
+    # to another member would lock the invitee out when they open the link.
     attached_to_others = DiscountContractAttachmentRedemption.objects.filter(
-        contract=contract, user__isnull=False
+        Q(user__isnull=False) | ~Q(assigned_email=""), contract=contract
     ).values_list("discount_id", flat=True)
     unreserved = (
         applicable_discounts_qs.filter(discount__user_discount_discount__isnull=True)

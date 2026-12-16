@@ -4206,6 +4206,29 @@ def test_get_or_create_contract_discount_respects_attached_codes(public_contract
     assert attached.user_discount_discount.get().user == user_a
 
 
+def test_get_or_create_contract_discount_skips_codes_pending_for_an_invitee(
+    public_contract_run,
+):
+    """A code emailed to someone who hasn't joined yet isn't given to a member."""
+
+    contract = public_contract_run["contract"]
+    contract.max_learners = 5
+    contract.save()
+    product = public_contract_run["product"]
+    invited = _attach_bulk_discount(contract, product)
+    other = _attach_bulk_discount(contract, product)
+    for code in (invited, other):
+        code.redemption_type = REDEMPTION_TYPE_ONE_TIME
+        code.save()
+    member = _make_contract_user({"c": contract}, ["c"])
+    DiscountContractAttachmentRedemption.objects.create(
+        discount=invited, contract=contract, assigned_email="bob@example.com"
+    )
+
+    assert _get_or_create_contract_discount(product, contract, member) == other
+    assert not invited.user_discount_discount.exists()
+
+
 def test_get_or_create_contract_discount_skips_attached_code_reserved_for_another(
     public_contract_run,
 ):
