@@ -5231,8 +5231,8 @@ def test_restore_paid_course_run_enrollment_resets_edx_retries(
     restore_paid_course_run_enrollment(user, run)
 
     enrollment.refresh_from_db()
-
     assert enrollment.edx_enrollment_retry_count == (5 if edx_enrolled else 0)
+
 
 def _stripe_refund_response(status="succeeded", **overrides):
     """A ProcessorResponse like the one StripePaymentGateway.perform_refund returns."""
