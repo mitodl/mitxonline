@@ -51,7 +51,7 @@ def mailgun():
 def posted_fields(mailgun):
     """The form fields of the one request made to Mailgun"""
     (call,) = mailgun.calls
-    return parse_qs(call.request.body)
+    return parse_qs(call.request.body, keep_blank_values=True)
 
 
 def test_enrollment_code_email(mailgun):
@@ -80,11 +80,30 @@ def test_enrollment_code_email_rejected(mailgun):
 
 
 @pytest.mark.parametrize(
+    ("email", "expected_to"),
+    [
+        ("x@müller.de", "x@xn--mller-kva.de"),
+        # IDNA 2003 turned this into strasse.de, which is another domain.
+        ("x@straße.de", "x@xn--strae-oqa.de"),
+    ],
+)
+def test_non_ascii_domain(mailgun, email, expected_to):
+    """A non-ASCII recipient domain is encoded with IDNA 2008"""
+    assert send_email_helper(email, *CODE_EMAIL_ARGS) == "abc.123@mail.example.com"
+    assert posted_fields(mailgun)["to"] == [expected_to]
+
+
+@pytest.mark.parametrize(
     ("name", "expected_to"),
     [
         ("Ada Lovelace", "Ada Lovelace <ada@example.com>"),
         ("Lovelace, Ada", '"Lovelace, Ada" <ada@example.com>'),
         ("Zoë Müller", "=?utf-8?b?Wm/DqyBNw7xsbGVy?= <ada@example.com>"),
+        # Long enough for email header folding, which would add a line break.
+        (
+            f"Ada {'Lovelace ' * 12}King",
+            f"Ada {'Lovelace ' * 12}King <ada@example.com>",
+        ),
     ],
 )
 def test_learner_name_in_recipient(mailgun, name, expected_to):
