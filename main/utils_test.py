@@ -1,6 +1,8 @@
 """Utils tests"""
 
 from datetime import date, datetime
+from threading import Timer
+from time import monotonic
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -166,15 +168,21 @@ def test_date_to_datetime():
 
 
 def test_get_redis_lock():
-    """Only one holder at a time gets the lock, and releasing it frees it"""
+    """A second caller waits for the lock, and gets it when it is released"""
     name = f"test-lock-{uuid4()}"
     holder = get_redis_lock(name, expire=30)
     waiter = get_redis_lock(name, expire=30)
 
     assert holder.acquire(blocking=False)
-    # Waits in redis (BLPOP), as create_edx_user does.
+    start = monotonic()
     assert not waiter.acquire(timeout=1)
+    assert monotonic() - start >= 0.9
 
-    holder.release()
-    assert waiter.acquire(timeout=1)
+    release = Timer(0.5, holder.release)
+    release.start()
+    start = monotonic()
+    assert waiter.acquire(timeout=8)
+    # Woken by the release, not by its own timeout.
+    assert monotonic() - start < 6
+    release.join()
     waiter.release()

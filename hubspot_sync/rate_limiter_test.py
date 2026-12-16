@@ -78,18 +78,26 @@ class TestHubSpotRateLimiter:
         assert "Rate limiting: sleeping for" in mock_log.call_args[0][0]
 
     def test_throttles_in_redis(self, mocker):
-        """The Lua script spaces calls out, then holds them to the next window"""
-        mocker.patch("hubspot_sync.rate_limiter.time.time", return_value=1000.0)
+        """The Lua script spaces calls out, and caps how many fit in a window"""
+        mock_time = mocker.patch("hubspot_sync.rate_limiter.time.time")
         mocker.patch("hubspot_sync.rate_limiter.random.uniform", return_value=0)
         mock_sleep = mocker.patch("hubspot_sync.rate_limiter.time.sleep")
         self.rate_limiter.min_delay_ms = 100
         self.rate_limiter._max_requests_per_second = 3  # noqa: SLF001
         self.rate_limiter._redis_key = f"test-rate-limit-{uuid4()}"  # noqa: SLF001
 
-        for _ in range(5):
-            self.rate_limiter.wait_for_rate_limit()
+        def sleeps(now, calls):
+            mock_time.return_value = now
+            mock_sleep.reset_mock()
+            for _ in range(calls):
+                self.rate_limiter.wait_for_rate_limit()
+            return [call.args[0] for call in mock_sleep.call_args_list]
 
-        # The first call doesn't sleep. The fourth is over the cap of three.
-        assert [call.args[0] for call in mock_sleep.call_args_list] == pytest.approx(
-            [0.1, 0.2, 1.0, 1.1]
-        )
+        # The first call doesn't sleep, and the fourth is over the cap of three.
+        assert sleeps(1000.0, 4) == pytest.approx([0.1, 0.2, 1.0])
+        # Earlier calls stop counting once their window has passed.
+        assert sleeps(1010.0, 4) == pytest.approx([0.1, 0.2, 1.0])
+        # A call already far enough after the last one doesn't sleep, and the next
+        # one is spaced from it.
+        assert sleeps(1020.0, 1) == []
+        assert sleeps(1020.5, 2) == pytest.approx([0.1])
