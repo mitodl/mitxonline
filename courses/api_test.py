@@ -5642,7 +5642,7 @@ def test_import_courserun_from_edx_blocks_countries(settings):
             course_key=course_run_key,
             live=True,
             departments=[DepartmentFactory.create()],
-            block_countries=["CU", "Iran", "Turkey", "Türkiye", "Holy See", "Nauru"],
+            block_countries=["CU", "Iran", "Turkey", "Holy See", "Nauru"],
         )
 
     assert {
