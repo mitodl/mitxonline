@@ -1,7 +1,11 @@
 # ruff: noqa: PLC0415
+import logging
+
 import stripe
 
 from main.celery import app
+
+log = logging.getLogger(__name__)
 
 
 @app.task
@@ -51,15 +55,28 @@ def send_order_refund_email(order_id):
     send_ecommerce_refund_message(order)
 
 
+def _run_logging_failure(check):
+    """Run a check; log, don't raise, if it fails, so the next check still runs."""
+    try:
+        check()
+    except Exception:
+        log.exception("Discount redemption check %s failed", check.__name__)
+
+
 @app.task(acks_late=True)
-def perform_check_for_duplicate_discount_redemptions():
+def perform_discount_redemption_checks():
+    """
+    Run the checks that log discounts redeemed more than they allow: one-time
+    codes used twice and paid-amount-off sources spent twice. Each check runs
+    even if the other fails.
+    """
     from ecommerce.api import (
         check_for_double_spent_sources,
         check_for_duplicate_discount_redemptions,
     )
 
-    check_for_duplicate_discount_redemptions()
-    check_for_double_spent_sources()
+    _run_logging_failure(check_for_duplicate_discount_redemptions)
+    _run_logging_failure(check_for_double_spent_sources)
 
 
 @app.task(acks_late=True)
