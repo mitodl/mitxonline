@@ -9,8 +9,9 @@ from ecommerce.models import Order, OrderStatus
 
 def _refund_row_mismatch(refund_request_row):
     """
-    Check that the row's order exists and was placed by the row's learner.
-    Return a reason to fail the row, or None if it matches.
+    Check that the row's order exists, was placed by the row's learner, and has
+    a payment the gateway can refund. Return a reason to fail the row, or None
+    if it's fine to refund.
     """
     reference_number = refund_request_row.order_ref_num
     order = (
@@ -30,6 +31,12 @@ def _refund_row_mismatch(refund_request_row):
             f"order {reference_number}"
         )
 
+    if not _has_gateway_refundable_payment(order):
+        return (
+            f"The payment for order {reference_number} can't be refunded "
+            "through the payment gateway - it needs a manual refund."
+        )
+
     return None
 
 
@@ -46,16 +53,6 @@ class RefundPlugin:
             return RefundResult(ResultType.FAILED, mismatch)
 
         reference_number = refund_request_row.order_ref_num
-        order = Order.objects.filter(
-            reference_number=reference_number, state=OrderStatus.FULFILLED
-        ).first()
-        if order is None or not _has_gateway_refundable_payment(order):
-            return RefundResult(
-                ResultType.FAILED,
-                f"The payment for order {reference_number} can't be refunded "
-                "through the payment gateway - it needs a manual refund.",
-            )
-
         refund_success, message = refund_order(
             reference_number=reference_number, unenroll=True
         )

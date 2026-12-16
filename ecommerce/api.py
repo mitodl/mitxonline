@@ -1033,17 +1033,24 @@ def _check_stale_stripe_orders(orders):  # noqa: C901
 
 def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs):  # noqa: RUF013
     """
-    A function that performs refund for a given order id
+    Refund a fulfilled order through the payment gateway the order was paid with
+    (``order.gateway_type``, falling back to ECOMMERCE_DEFAULT_PAYMENT_GATEWAY).
 
     Args:
-       order_id (int): Id or reference_number of the order which is being refunded
+       order_id (int): Id of the order which is being refunded
        reference_number (str): Reference number of the order
-       kwargs (dict): Dictionary of the other attributes that are passed e.g. refund amount, refund reason, unenroll
-       If no refund_amount is provided it will use refund amount from Transaction obj
-       unenroll will never be performed if the refund fails
+       kwargs (dict): Other attributes: refund_amount, refund_reason, unenroll.
+         CyberSource: if no refund_amount is provided, the amount from the
+         Transaction obj is used.
+         Stripe: only a full refund of order.total_price_paid is supported, so
+         refund_amount must be omitted or equal to it.
+         unenroll will never be performed if the refund fails. For a Stripe
+         refund that is still pending, it happens later, when Stripe's webhook
+         records the refund.
 
     Returns:
-        bool : A boolean identifying if an order refund was successful
+        tuple: (success, message). For a Stripe refund that Stripe hasn't
+        finished yet, success is True and message is STRIPE_REFUND_PENDING_MESSAGE.
     """
     refund_amount = kwargs.get("refund_amount")
     refund_reason = kwargs.get("refund_reason", "")
