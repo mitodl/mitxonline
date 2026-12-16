@@ -54,6 +54,7 @@ from courses.models import PaidCourseRun, PaidProgram
 from ecommerce.api import (
     ANONYMOUS_BASKET_SESSION_KEY,
     _cancel_if_no_stripe_session,
+    _has_gateway_refundable_payment,
     _retrieve_pending_cybersource_orders,
     apply_discount_to_basket,
     apply_user_discounts,
@@ -128,6 +129,7 @@ from ecommerce.constants import (
     STRIPE_PAYMENT_STATUS_NPR,
     STRIPE_PAYMENT_STATUS_PAID,
     STRIPE_PAYMENT_STATUS_UNPAID,
+    STRIPE_REFUND_PENDING_MESSAGE,
     STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
     TRANSACTION_TYPE_PAYMENT,
     TRANSACTION_TYPE_REFUND,
@@ -3739,7 +3741,13 @@ STRIPE_TEST_PAYMENT_INTENT_ID = "pi_1GszsK2eZvKYlo2CfhZyoZLp"
 STRIPE_TEST_PAYMENT_RECORD_ID = "pr_test_65Vn0dl402JSKo4eCDq41Ae4ZdXmfNLVJQ"
 
 
-def _stripe_payment_transaction_data(data_shape, payment_intent_id):
+def _stripe_payment_transaction_data(
+    data_shape,
+    payment_intent_id,
+    *,
+    payment_status="paid",
+    amount_total=1000,
+):
     """
     Return payment transaction data for a Stripe order.
 
@@ -3783,6 +3791,9 @@ def _stripe_payment_transaction_data(data_shape, payment_intent_id):
                     "id": "cs_test",
                     "object": "checkout.session",
                     "payment_intent": payment_intent_id,
+                    "payment_status": payment_status,
+                    "amount_total": amount_total,
+                    "currency": "usd",
                 }
             },
         }
@@ -3792,12 +3803,18 @@ def _stripe_payment_transaction_data(data_shape, payment_intent_id):
             "id": f"cs_{uuid.uuid4().hex}",
             "object": "checkout.session",
             "payment_intent": payment_intent_id,
+            "payment_status": payment_status,
+            "amount_total": amount_total,
+            "currency": "usd",
         }
 
     return {
         "id": f"cs_{uuid.uuid4().hex}",
         "object": "checkout.session",
         "payment_intent": {"id": payment_intent_id, "object": "payment_intent"},
+        "payment_status": payment_status,
+        "amount_total": amount_total,
+        "currency": "usd",
     }
 
 
@@ -3806,6 +3823,7 @@ def _create_stripe_order_with_payment(
     state=OrderStatus.FULFILLED,
     data_shape="event",
     payment_intent_id=STRIPE_TEST_PAYMENT_INTENT_ID,
+    **data_kwargs,
 ):
     """Create a Stripe order with a payment transaction for the PaymentIntent."""
 
@@ -3814,7 +3832,9 @@ def _create_stripe_order_with_payment(
         gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
         total_price_paid=Decimal("10.00"),
     )
-    data = _stripe_payment_transaction_data(data_shape, payment_intent_id)
+    data = _stripe_payment_transaction_data(
+        data_shape, payment_intent_id, **data_kwargs
+    )
     TransactionFactory.create(
         order=order,
         transaction_id=data["id"],
@@ -5212,3 +5232,385 @@ def test_restore_paid_course_run_enrollment_resets_edx_retries(
 
     enrollment.refresh_from_db()
     assert enrollment.edx_enrollment_retry_count == (5 if edx_enrolled else 0)
+
+
+def _stripe_refund_response(status="succeeded", **overrides):
+    """A ProcessorResponse like the one StripePaymentGateway.perform_refund returns."""
+
+    refund = stripe_refund()
+    refund.status = status
+    refund.amount = 1000
+    state = {
+        "succeeded": ProcessorResponse.STATE_ACCEPTED,
+        "pending": ProcessorResponse.STATE_PENDING,
+        "requires_action": ProcessorResponse.STATE_PENDING,
+        "canceled": ProcessorResponse.STATE_CANCELLED,
+        "failed": ProcessorResponse.STATE_ERROR,
+    }[status]
+
+    return ProcessorResponse(
+        state=state,
+        message=f"Stripe refund {refund.id} status: {status}",
+        response_code=status,
+        transaction_id=refund.id,
+        response_data=refund.to_dict(for_json=True),
+        **overrides,
+    )
+
+
+@pytest.fixture
+def stripe_refund_gateway(mocker):
+    """Mock the Stripe client call; returns the mock for PaymentGateway.start_refund."""
+
+    mocker.patch("ecommerce.tasks.perform_downgrade_from_order.delay")
+    return mocker.patch(
+        "mitol.payment_gateway.api.PaymentGateway.start_refund",
+        return_value=_stripe_refund_response("succeeded"),
+    )
+
+
+@pytest.mark.parametrize("data_shape", ["event", "session", "session_expanded"])
+def test_refund_order_stripe_succeeded(
+    settings,
+    stripe_refund_gateway,
+    data_shape,
+    django_capture_on_commit_callbacks,
+    mocker,
+):
+    """A succeeded Stripe refund is recorded now; the order's gateway is used, not the default."""
+
+    settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY = MITOL_PAYMENT_GATEWAY_CYBERSOURCE
+    downgrade_mock = mocker.patch("ecommerce.tasks.perform_downgrade_from_order.delay")
+    order = _create_stripe_order_with_payment(data_shape=data_shape)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        result = refund_order(
+            order_id=order.id, refund_reason="Learner asked", unenroll=True
+        )
+
+    assert result == (True, "")
+    assert stripe_refund_gateway.call_args.args[0] == MITOL_PAYMENT_GATEWAY_STRIPE
+    refund_request = stripe_refund_gateway.call_args.args[1]
+    assert refund_request.transaction_id == STRIPE_TEST_PAYMENT_INTENT_ID
+    assert refund_request.refund_amount == Decimal("10.00")
+    # Our free-text reason is not passed to Stripe as its refund reason.
+    assert "refund_reason" not in stripe_refund_gateway.call_args.kwargs
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.REFUNDED
+    refund_transaction = order.transactions.get(
+        transaction_type=TRANSACTION_TYPE_REFUND
+    )
+    assert refund_transaction.transaction_id == "re_1Nispe2eZvKYlo2Cd31jOCgZ"
+    assert refund_transaction.amount == Decimal("10.00")
+    assert refund_transaction.reason == "Learner asked"
+    assert refund_transaction.data["object"] == "refund"
+    downgrade_mock.assert_called_once_with(order.id)
+
+
+@pytest.mark.parametrize("status", ["pending", "requires_action"])
+def test_refund_order_stripe_pending(stripe_refund_gateway, status):
+    """A refund Stripe hasn't finished isn't recorded; the webhook does that."""
+
+    stripe_refund_gateway.return_value = _stripe_refund_response(status)
+    order = _create_stripe_order_with_payment()
+
+    assert refund_order(order_id=order.id, unenroll=True) == (
+        True,
+        STRIPE_REFUND_PENDING_MESSAGE,
+    )
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.FULFILLED
+    assert not order.transactions.filter(
+        transaction_type=TRANSACTION_TYPE_REFUND
+    ).exists()
+
+
+@pytest.mark.parametrize("status", ["failed", "canceled"])
+def test_refund_order_stripe_unsuccessful(stripe_refund_gateway, status):
+    """Failed or canceled Stripe refunds return a failure and change nothing."""
+
+    stripe_refund_gateway.return_value = _stripe_refund_response(status)
+    order = _create_stripe_order_with_payment()
+
+    success, message = refund_order(order_id=order.id)
+
+    assert success is False
+    assert "was not successful" in message
+    order.refresh_from_db()
+    assert order.state == OrderStatus.FULFILLED
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        InvalidRequestError(
+            "Charge ch_123 has already been refunded.", param="payment_intent"
+        ),
+        APIConnectionError("no connection"),
+    ],
+)
+def test_refund_order_stripe_api_error(stripe_refund_gateway, error):
+    """Stripe errors (including an already-refunded PaymentIntent) return a failure."""
+
+    stripe_refund_gateway.side_effect = error
+    order = _create_stripe_order_with_payment()
+
+    success, message = refund_order(order_id=order.id)
+
+    assert success is False
+    assert str(error) in message
+    order.refresh_from_db()
+    assert order.state == OrderStatus.FULFILLED
+
+
+def test_refund_order_stripe_no_payment_intent(stripe_refund_gateway):
+    """Orders with no PaymentIntent can't be refunded through the gateway."""
+
+    order = _create_stripe_order_with_payment(payment_intent_id=None)
+
+    success, message = refund_order(order_id=order.id)
+
+    assert success is False
+    assert "no Stripe PaymentIntent" in message
+    stripe_refund_gateway.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("refund_amount", "allowed"),
+    [(None, True), (10.0, True), ("10.00", True), (5.0, False), (11, False)],
+)
+def test_refund_order_stripe_amount(stripe_refund_gateway, refund_amount, allowed):
+    """Only a refund of the full order total is allowed for Stripe orders."""
+
+    order = _create_stripe_order_with_payment()
+
+    success, message = refund_order(order_id=order.id, refund_amount=refund_amount)
+
+    assert success is allowed
+    if not allowed:
+        assert "only a full refund" in message
+        stripe_refund_gateway.assert_not_called()
+
+
+@pytest.mark.parametrize("webhook_first", [True, False])
+def test_refund_order_stripe_webhook_race(
+    mocker,
+    stripe_refund_gateway,
+    webhook_first,
+    django_capture_on_commit_callbacks,
+):
+    """
+    refund_order and process_stripe_refund_updated recording the same refund,
+    in either order, makes one refund transaction and one downgrade.
+    """
+
+    downgrade_mock = mocker.patch("ecommerce.tasks.perform_downgrade_from_order.delay")
+    order = _create_stripe_order_with_payment()
+    event = _configure_refund_event()
+
+    def run_webhook():
+        process_stripe_refund_updated(event)
+
+    def webhook_lands_during_refund(*_args, **_kwargs):
+        run_webhook()
+        return _stripe_refund_response("succeeded")
+
+    with django_capture_on_commit_callbacks(execute=True):
+        if webhook_first:
+            # The webhook lands while refund_order waits on Stripe.
+            stripe_refund_gateway.side_effect = webhook_lands_during_refund
+            result = refund_order(order_id=order.id, unenroll=True)
+        else:
+            result = refund_order(order_id=order.id, unenroll=True)
+            run_webhook()
+
+    assert result == (True, "")
+    order.refresh_from_db()
+    assert order.state == OrderStatus.REFUNDED
+    assert (
+        order.transactions.filter(transaction_type=TRANSACTION_TYPE_REFUND).count() == 1
+    )
+    downgrade_mock.assert_called_once_with(order.id)
+
+
+@pytest.mark.parametrize("data_shape", ["event", "session", "session_expanded"])
+def test_has_gateway_refundable_payment_stripe(data_shape):
+    """A paid Stripe card payment is refundable, whatever shape the data is in."""
+
+    order = _create_stripe_order_with_payment(data_shape=data_shape)
+
+    assert _has_gateway_refundable_payment(order) is True
+
+
+@pytest.mark.parametrize(
+    "data_kwargs",
+    [
+        {"payment_intent_id": None},
+        {"amount_total": 0},
+    ],
+)
+def test_has_gateway_refundable_payment_stripe_not_refundable(data_kwargs):
+    """No PaymentIntent or a $0 session isn't refundable."""
+
+    order = _create_stripe_order_with_payment(**data_kwargs)
+
+    assert _has_gateway_refundable_payment(order) is False
+
+
+def test_has_gateway_refundable_payment_stripe_stale_unpaid_status():
+    """
+    The order was only fulfilled because Stripe reported the payment, so a
+    stored session snapshot that still says unpaid (a delayed payment method
+    that settled before the webhook arrived) doesn't make it unrefundable.
+    """
+
+    order = _create_stripe_order_with_payment(payment_status="unpaid")
+
+    assert _has_gateway_refundable_payment(order) is True
+
+
+def test_has_gateway_refundable_payment_stripe_administrative():
+    """Administratively fulfilled orders aren't refundable."""
+
+    order = OrderFactory.create(
+        state=OrderStatus.FULFILLED, gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE
+    )
+    TransactionFactory.create(
+        order=order,
+        transaction_type=TRANSACTION_TYPE_PAYMENT,
+        data={**ADMIN_FULFILLED_PAYMENT_DATA},
+    )
+
+    assert _has_gateway_refundable_payment(order) is False
+
+
+def test_has_gateway_refundable_payment_stripe_card_with_payment_record():
+    """A PaymentRecord alone doesn't make a card payment non-refundable."""
+
+    order = _create_stripe_order_with_payment()
+    payment = order.transactions.get(transaction_type=TRANSACTION_TYPE_PAYMENT)
+    payment.data["data"]["object"]["payment_record"] = "pr_123"
+    payment.save()
+
+    assert _has_gateway_refundable_payment(order) is True
+
+
+def test_has_gateway_refundable_payment_stripe_ignores_cybersource_fields():
+    """Stripe orders are judged by Stripe data, not CyberSource's req_amount."""
+
+    order = _create_stripe_order_with_payment(payment_intent_id=None)
+    payment = order.transactions.get(transaction_type=TRANSACTION_TYPE_PAYMENT)
+    payment.data.update({"req_amount": 10, "req_currency": "USD"})
+    payment.save()
+
+    assert _has_gateway_refundable_payment(order) is False
+
+
+def test_auto_refund_request_stripe_refunds_and_approves(stripe_refund_gateway):
+    """A Stripe order is auto-refunded and the request approved."""
+
+    order = _create_stripe_order_with_payment()
+    request = _refund_request(order)
+
+    assert auto_refund_request(request.id) == (True, "")
+
+    request.refresh_from_db()
+    order.refresh_from_db()
+    assert request.status == RefundRequestStatus.APPROVED
+    assert order.state == OrderStatus.REFUNDED
+
+
+def test_auto_refund_request_stripe_pending_stays_approved(stripe_refund_gateway):
+    """A Stripe refund that's pending keeps the request approved."""
+
+    stripe_refund_gateway.return_value = _stripe_refund_response("pending")
+    order = _create_stripe_order_with_payment()
+    request = _refund_request(order)
+
+    assert auto_refund_request(request.id) == (True, "")
+
+    request.refresh_from_db()
+    order.refresh_from_db()
+    assert request.status == RefundRequestStatus.APPROVED
+    assert order.state == OrderStatus.FULFILLED
+
+
+def test_auto_refund_request_stripe_failure_reverts_to_pending(stripe_refund_gateway):
+    """A definite Stripe failure puts the request back to pending."""
+
+    stripe_refund_gateway.return_value = _stripe_refund_response("failed")
+    order = _create_stripe_order_with_payment()
+    request = _refund_request(order)
+
+    refunded, message = auto_refund_request(request.id)
+
+    assert refunded is False
+    assert message
+    request.refresh_from_db()
+    assert request.status == RefundRequestStatus.PENDING
+
+
+def _log_initial_stripe_session(order, session_id="cs_initial"):
+    """Log the unpaid CheckoutSession as checkout does, before the payment."""
+
+    return TransactionFactory.create(
+        order=order,
+        transaction_id=session_id,
+        transaction_type=TRANSACTION_TYPE_PAYMENT,
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+        data={
+            "id": session_id,
+            "object": "checkout.session",
+            "payment_intent": None,
+            "payment_status": "unpaid",
+            "amount_total": 1000,
+            "currency": "usd",
+        },
+    )
+
+
+def test_stripe_refund_uses_paid_transaction_not_initial_session(
+    stripe_refund_gateway,
+):
+    """The unpaid session logged at checkout (oldest row) isn't mistaken for the payment."""
+
+    order = OrderFactory.create(
+        state=OrderStatus.FULFILLED,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    _log_initial_stripe_session(order)
+    data = _stripe_payment_transaction_data("event", STRIPE_TEST_PAYMENT_INTENT_ID)
+    TransactionFactory.create(
+        order=order,
+        transaction_id=data["id"],
+        transaction_type=TRANSACTION_TYPE_PAYMENT,
+        data=data,
+    )
+
+    assert _has_gateway_refundable_payment(order) is True
+    assert refund_order(order_id=order.id) == (True, "")
+    refund_request = stripe_refund_gateway.call_args.args[1]
+    assert refund_request.transaction_id == STRIPE_TEST_PAYMENT_INTENT_ID
+
+
+def test_fulfillment_refreshes_reused_initial_session_transaction():
+    """Fulfilling from the session itself (same ID) stores the paid session data."""
+
+    order = OrderFactory.create(
+        state=OrderStatus.FULFILLED,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    _log_initial_stripe_session(order, session_id="cs_reused")
+    paid_session = _stripe_payment_transaction_data(
+        "session", STRIPE_TEST_PAYMENT_INTENT_ID
+    )
+    paid_session["id"] = "cs_reused"
+
+    order.get_object_flow().create_transaction(paid_session)
+
+    assert order.transactions.count() == 1
+    assert _has_gateway_refundable_payment(order) is True

@@ -168,6 +168,10 @@ CYBERSOURCE_CARD_TYPES = {
     "062": "China UnionPay",
 }
 
+STRIPE_REFUND_PENDING_MESSAGE = (
+    "Refund submitted to Stripe; the order is updated when Stripe confirms it"
+)
+
 REFUND_SUCCESS_STATES = [
     ProcessorResponse.STATE_ACCEPTED,
     ProcessorResponse.STATE_PENDING,

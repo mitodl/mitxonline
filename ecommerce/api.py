@@ -31,6 +31,7 @@ from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
     MITOL_PAYMENT_GATEWAY_STRIPE,
 )
+from mitol.payment_gateway.exceptions import InvalidStripeCheckoutSessionError
 
 from b2b.api import (
     get_active_contracts_from_basket_items,
@@ -87,6 +88,7 @@ from ecommerce.constants import (
     STRIPE_PAYMENT_INTENT_STATUS_SUCCEEDED,
     STRIPE_PAYMENT_STATUS_UNPAID,
     STRIPE_PAYMENT_STATUSES_GOOD,
+    STRIPE_REFUND_PENDING_MESSAGE,
     STRIPE_REFUND_STATUS_SUCCEEDED,
     STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
     TRANSACTION_TYPE_PAYMENT,
@@ -1031,17 +1033,24 @@ def _check_stale_stripe_orders(orders):  # noqa: C901
 
 def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs):  # noqa: RUF013
     """
-    A function that performs refund for a given order id
+    Refund a fulfilled order through the payment gateway the order was paid with
+    (``order.gateway_type``, falling back to ECOMMERCE_DEFAULT_PAYMENT_GATEWAY).
 
     Args:
-       order_id (int): Id or reference_number of the order which is being refunded
+       order_id (int): Id of the order which is being refunded
        reference_number (str): Reference number of the order
-       kwargs (dict): Dictionary of the other attributes that are passed e.g. refund amount, refund reason, unenroll
-       If no refund_amount is provided it will use refund amount from Transaction obj
-       unenroll will never be performed if the refund fails
+       kwargs (dict): Other attributes: refund_amount, refund_reason, unenroll.
+         CyberSource: if no refund_amount is provided, the amount from the
+         Transaction obj is used.
+         Stripe: only a full refund of order.total_price_paid is supported, so
+         refund_amount must be omitted or equal to it.
+         unenroll will never be performed if the refund fails. For a Stripe
+         refund that is still pending, it happens later, when Stripe's webhook
+         records the refund.
 
     Returns:
-        bool : A boolean identifying if an order refund was successful
+        tuple: (success, message). For a Stripe refund that Stripe hasn't
+        finished yet, success is True and message is STRIPE_REFUND_PENDING_MESSAGE.
     """
     refund_amount = kwargs.get("refund_amount")
     refund_reason = kwargs.get("refund_reason", "")
@@ -1060,7 +1069,12 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
         log.error(message)
         return False, message
 
-    order_recent_transaction = order.transactions.first()
+    gateway_type = order.gateway_type or settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
+
+    if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
+        order_recent_transaction = _get_stripe_payment_transaction(order)
+    else:
+        order_recent_transaction = order.transactions.first()
 
     if not order_recent_transaction:
         message = f"There is no associated transaction against order_id {order.id}"
@@ -1075,6 +1089,36 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
         log.error(message)
         return False, message
 
+    if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
+        return _refund_via_stripe(
+            order,
+            order_recent_transaction,
+            refund_amount=refund_amount,
+            refund_reason=refund_reason,
+            unenroll=unenroll,
+        )
+
+    return _refund_via_cybersource(
+        order,
+        order_recent_transaction,
+        gateway_type=gateway_type,
+        refund_amount=refund_amount,
+        refund_reason=refund_reason,
+        unenroll=unenroll,
+    )
+
+
+def _refund_via_cybersource(  # noqa: PLR0913
+    order,
+    order_recent_transaction,
+    *,
+    gateway_type,
+    refund_amount,
+    refund_reason,
+    unenroll,
+):
+    """Refund an order through the gateway it was paid with (CyberSource data)."""
+    message = ""
     transaction_dict = order_recent_transaction.data
 
     # Ensure the payment gateway can find the transaction ID — it may be stored
@@ -1098,11 +1142,11 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
         transaction_dict["req_amount"] = refund_amount
 
     refund_gateway_request = PaymentGateway.create_refund_request(
-        settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY, transaction_dict
+        gateway_type, transaction_dict
     )
 
     response = PaymentGateway.start_refund(
-        settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY,
+        gateway_type,
         refund_gateway_request,
     )
 
@@ -1125,6 +1169,97 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
     )
 
     return True, message
+
+
+def _refund_via_stripe(  # noqa: PLR0911
+    order,
+    order_recent_transaction,
+    *,
+    refund_amount,
+    refund_reason,
+    unenroll,
+):
+    """
+    Refund the whole of a Stripe order through its PaymentIntent.
+
+    Stripe may not finish the refund right away. If it hasn't, nothing is
+    recorded here and (True, message) is returned; the refund.updated webhook
+    (process_stripe_refund_updated) records it once it succeeds.
+
+    Only full refunds are supported. The refund reason sent to Stripe is always
+    the default (requested_by_customer); refund_reason is our own free-text
+    reason and is only stored on the refund transaction.
+    """
+    transaction_dict = order_recent_transaction.data
+    payment_intent_id = _stripe_payment_ids(transaction_dict).get("payment_intent")
+
+    if not payment_intent_id:
+        message = (
+            f"Order {order.reference_number} has no Stripe PaymentIntent, so this "
+            "type of payment can't be refunded through the payment gateway yet."
+        )
+        log.error(message)
+        return False, message
+
+    if refund_amount is not None and Decimal(str(refund_amount)) != Decimal(
+        order.total_price_paid
+    ):
+        message = (
+            f"Order {order.reference_number} was paid through Stripe, so only a "
+            f"full refund of {order.total_price_paid} is supported (requested "
+            f"{refund_amount})."
+        )
+        log.error(message)
+        return False, message
+
+    try:
+        refund_gateway_request = PaymentGateway.create_refund_request(
+            MITOL_PAYMENT_GATEWAY_STRIPE, transaction_dict
+        )
+        response = PaymentGateway.start_refund(
+            MITOL_PAYMENT_GATEWAY_STRIPE, refund_gateway_request
+        )
+    except (stripe.StripeError, InvalidStripeCheckoutSessionError, ValueError) as exc:
+        message = f"Stripe refund for order {order.reference_number} failed: {exc}"
+        log.exception(message)
+        return False, message
+
+    if response.state == ProcessorResponse.STATE_PENDING:
+        log.info(
+            "Stripe refund %s for order %s is %s; waiting for Stripe's webhook",
+            response.transaction_id,
+            order.reference_number,
+            response.response_code,
+        )
+        return True, STRIPE_REFUND_PENDING_MESSAGE
+
+    if response.state != ProcessorResponse.STATE_ACCEPTED:
+        message = f"Stripe refund for order {order.reference_number} was not successful: {response.message}"
+        log.error(message)
+        return False, message
+
+    # The refund has happened in Stripe, so it's a success from here on. The
+    # webhook may have recorded it already, so check under the order lock.
+    with transaction.atomic():
+        locked_order = Order.objects.select_for_update().get(pk=order.pk)
+
+        if locked_order.state == OrderStatus.REFUNDED:
+            log.info(
+                "Order %s was already recorded as refunded; not recording Stripe refund %s again",
+                order.reference_number,
+                response.transaction_id,
+            )
+            return True, ""
+
+        record_order_refund(
+            locked_order,
+            api_response_data=response.response_data,
+            amount=order.total_price_paid,
+            reason=refund_reason,
+            unenroll=unenroll,
+        )
+
+    return True, ""
 
 
 def auto_refund_request(refund_request_id: int) -> tuple[bool, str]:
@@ -1154,8 +1289,9 @@ def auto_refund_request(refund_request_id: int) -> tuple[bool, str]:
         if (
             refund_request.status != RefundRequestStatus.PENDING
             or not order.is_auto_refund_eligible
-            # Stripe, admin-fulfilled, PayPal and $0 orders can't be refunded
-            # through the gateway, so they go to support without an attempt.
+            # Admin-fulfilled, PayPal, custom-payment-method Stripe and $0
+            # orders can't be refunded through the gateway, so they go to
+            # support without an attempt.
             or order.total_price_paid <= 0
             or not _has_gateway_refundable_payment(order)
             # Claiming a request only protects that request. Another request
@@ -1177,6 +1313,9 @@ def auto_refund_request(refund_request_id: int) -> tuple[bool, str]:
         )
         if not refunded:
             raise Exception(message)  # noqa: TRY002, TRY301
+        # A Stripe refund that's still pending at Stripe also returns success.
+        # The request stays approved: the refund was approved and submitted, and
+        # the webhook finishes recording it.
     except Exception as exc:
         log.exception(
             "Automatic refund failed for refund request %s; leaving it pending",
@@ -1243,23 +1382,110 @@ def _zero_value_order_refund_message(order: Order) -> str:
     return f"{message}, which has no payment gateway transaction to refund - Finance needs to refund it manually."
 
 
+def _stripe_payment_ids(data: dict | None) -> dict:
+    """
+    Read the payment details out of Stripe payment transaction data.
+
+    The data is either the checkout.session.completed Event (the session is in
+    data.object) or a bare checkout.session. The PaymentIntent may be an ID or
+    an expanded object.
+
+    Returns:
+    - dict: payment_intent (str|None), payment_status, amount_total and
+      currency from the session; empty if the data isn't a checkout session
+    """
+    if not isinstance(data, dict):
+        return {}
+
+    session = data
+    if data.get("object") == "event":
+        session = (data.get("data") or {}).get("object")
+
+    if (
+        not isinstance(session, dict)
+        or session.get("object") != STRIPE_OBJECT_CHECKOUT_SESSION
+    ):
+        return {}
+
+    payment_intent = session.get("payment_intent")
+    if isinstance(payment_intent, dict):
+        payment_intent = payment_intent.get("id")
+
+    return {
+        "payment_intent": payment_intent or None,
+        "payment_status": session.get("payment_status"),
+        "amount_total": session.get("amount_total"),
+        "currency": session.get("currency"),
+    }
+
+
 def _has_gateway_refundable_payment(order: Order) -> bool:
     """
     Whether refund_order can refund the order's payment through the gateway.
 
-    Orders fulfilled administratively (ADMIN_FULFILLED_PAYMENT_DATA) and
-    PayPal payments have no CyberSource transaction refund_order can use.
+    What qualifies depends on the gateway the order was paid with.
     """
+    gateway_type = order.gateway_type or settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
+
+    if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
+        payment = _get_stripe_payment_transaction(order)
+        return _has_stripe_refundable_payment(payment.data if payment else {})
+
     payment = order.transactions.filter(
         transaction_type=TRANSACTION_TYPE_PAYMENT
     ).first()
-    data = payment.data if payment else {}
+    return _has_cybersource_refundable_payment(payment.data if payment else {})
+
+
+def _get_stripe_payment_transaction(order: Order) -> Transaction | None:
+    """
+    Find the transaction that holds a Stripe order's completed payment.
+
+    Checkout also logs the initial (unpaid) CheckoutSession as a payment
+    transaction, so the oldest payment transaction isn't necessarily the paid
+    one. This returns the newest one that is a refundable payment, or else the
+    newest payment transaction.
+    """
+    payments = list(
+        order.transactions.filter(transaction_type=TRANSACTION_TYPE_PAYMENT).order_by(
+            "-pk"
+        )
+    )
+    for payment in payments:
+        if _has_stripe_refundable_payment(payment.data):
+            return payment
+    return payments[0] if payments else None
+
+
+def _has_cybersource_refundable_payment(data: dict) -> bool:
+    """
+    Orders fulfilled administratively (ADMIN_FULFILLED_PAYMENT_DATA) and
+    PayPal payments have no CyberSource transaction refund_order can use.
+    """
     return (
         not data.get("is_administrative")
         and "paypal_token" not in data
         and "req_amount" in data
         and "req_currency" in data
     )
+
+
+def _has_stripe_refundable_payment(data: dict) -> bool:
+    """
+    A Stripe payment is refundable when it's a checkout session with a
+    PaymentIntent and a nonzero total. Payments without a PaymentIntent (custom
+    payment methods) aren't supported yet.
+
+    The session's stored payment_status isn't checked: orders are only
+    fulfilled once Stripe reports the payment, and the stored snapshot can
+    still say unpaid for a delayed payment method that settled before the
+    webhook arrived.
+    """
+    if data.get("is_administrative"):
+        return False
+
+    ids = _stripe_payment_ids(data)
+    return bool(ids.get("payment_intent") and (ids.get("amount_total") or 0) > 0)
 
 
 def record_order_refund(

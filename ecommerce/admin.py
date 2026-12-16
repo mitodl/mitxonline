@@ -27,7 +27,7 @@ from reversion.admin import VersionAdmin
 from viewflow import fsm
 
 from ecommerce.api import refund_order
-from ecommerce.constants import REDEMPTION_TYPE_INTERNAL
+from ecommerce.constants import REDEMPTION_TYPE_INTERNAL, STRIPE_REFUND_PENDING_MESSAGE
 from ecommerce.discount_sources import fulfilled_redemptions_funded_by
 from ecommerce.forms import AdminRefundOrderForm, StripePaymentMethodTypeAdminForm
 from ecommerce.models import (
@@ -551,7 +551,7 @@ class AdminRefundOrderView(LoginRequiredMixin, PermissionRequiredMixin, Template
     template_name = "refund_order_confirm.html"
     permission_required = "is_superuser"
 
-    def post(self, request):
+    def post(self, request):  # noqa: PLR0911
         try:
             refund_form = AdminRefundOrderForm(request.POST)
             order = FulfilledOrder.objects.get(pk=request.POST["order"])
@@ -563,7 +563,8 @@ class AdminRefundOrderView(LoginRequiredMixin, PermissionRequiredMixin, Template
                 refund_reason = refund_form.cleaned_data.get("refund_reason")
                 refund_amount = refund_form.cleaned_data.get("refund_amount")
 
-                # Call the refund CyberSource API with provided reason and amount
+                # Refund through the order's payment gateway with the provided
+                # reason and amount
                 try:
                     refund_api_success, refund_message = refund_order(
                         order_id=order.id,
@@ -590,6 +591,20 @@ class AdminRefundOrderView(LoginRequiredMixin, PermissionRequiredMixin, Template
                     messages.error(
                         request,
                         f"Order {order.reference_number} refund failed. {refund_message}".strip(),
+                    )
+                    return HttpResponseRedirect(
+                        reverse(
+                            "admin:ecommerce_fulfilledorder_change", args=(order.id,)
+                        )
+                    )
+
+                if refund_message == STRIPE_REFUND_PENDING_MESSAGE:
+                    # Stripe hasn't finished the refund, so the order isn't
+                    # refunded yet. The webhook records it and unenrolls.
+                    messages.success(
+                        request,
+                        f"Order {order.reference_number} refund was submitted and is waiting on Stripe. "
+                        "The order will be updated when Stripe confirms the refund.",
                     )
                     return HttpResponseRedirect(
                         reverse(
