@@ -773,7 +773,7 @@ def test_migrate_course_certificates_binds_courserun_filter():
 
 @pytest.mark.usefixtures("starrocks_settings")
 def test_migrate_enrollments_binds_courserun_filter():
-    """The future_enrollments migration uses the same bound filter"""
+    """The future_course_enrollments migration uses the same bound filter"""
     conn = FakeConnection(columns=["user_mitxonline_id"], rows=[])
 
     Command(stdout=StringIO())._migrate_enrollments(  # noqa: SLF001
@@ -844,6 +844,19 @@ def test_handle_rejects_edxorg_only_type_for_platform(mocker):
     connect.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "migrate_type", ["future_course_enrollments", "future_enrollments"]
+)
+def test_handle_runs_future_course_enrollments_by_either_name(mocker, migrate_type):
+    """future_enrollments is the old name of future_course_enrollments"""
+    mocker.patch.object(Command, "_connect_to_warehouse")
+    migrate = mocker.patch.object(Command, "_migrate_enrollments")
+
+    call_command("migrate_edx_data", platform="xpro", type=migrate_type)
+
+    migrate.assert_called_once()
+
+
 @pytest.mark.usefixtures("starrocks_settings")
 @pytest.mark.parametrize(
     ("method", "table", "expected_where"),
@@ -883,7 +896,7 @@ def _free_discount(**kwargs):
 
 @pytest.mark.usefixtures("starrocks_settings")
 def test_platform_enrollments_read_new_rows_of_the_platform():
-    """XPRO future enrollments read only the platform's new rows"""
+    """XPRO future course enrollments read only the platform's new rows"""
     conn = FakeConnection(columns=[], rows=[])
 
     Command(stdout=StringIO())._migrate_enrollments(  # noqa: SLF001

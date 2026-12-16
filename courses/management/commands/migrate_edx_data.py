@@ -67,8 +67,10 @@ MIGRATION_TABLE_TYPES = (
     "users",
     "course_certificates",
     "program_certificates",
-    "future_enrollments",
+    "future_course_enrollments",
 )
+# Old --type names, kept so existing commands still work
+TYPE_ALIASES = {"future_enrollments": "future_course_enrollments"}
 
 
 def _warehouse_table(table_name):
@@ -1433,7 +1435,7 @@ class Command(BaseCommand):
 
     def _migrate_enrollments(self, conn, options):  # noqa: C901, PLR0915
         """
-        Migrate the edX future enrollments from edX to MITx Online. Create Orders for the verified enrollments.
+        Migrate the future course run enrollments to MITx Online. Create Orders for the verified enrollments.
         """
         limit = options.get("limit")
         batch_size = options.get("batch_size", 1000)
@@ -1699,12 +1701,13 @@ class Command(BaseCommand):
                 "course_certificates",
                 "program_certificates",
                 "entitlements",
+                "future_course_enrollments",
                 "future_enrollments",
                 "repair_migrated_profiles",
                 "letter_grades",
             ],
             default="course_runs",
-            help="Choose which migration to run: course_runs, users, course_certificates, program_certificates, entitlements, future_enrollments, repair_migrated_profiles, letter_grades (default: course_runs)",
+            help="Choose which migration to run: course_runs, users, course_certificates, program_certificates, entitlements, future_course_enrollments (old name: future_enrollments), repair_migrated_profiles, letter_grades (default: course_runs)",
         )
         parser.add_argument("--dry-run", action="store_true")
         parser.add_argument(
@@ -1716,7 +1719,7 @@ class Command(BaseCommand):
             "--discount-code",
             type=str,
             help=(
-                "Required for future_enrollments of a platform other than edxorg: "
+                "Required for future_course_enrollments of a platform other than edxorg: "
                 "the discount code that makes each order free"
             ),
         )
@@ -1734,6 +1737,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):  # pylint: disable=unused-argument # noqa: ARG002
         migrate_type = options.get("type")
+        migrate_type = TYPE_ALIASES.get(migrate_type, migrate_type)
         platform = options.get("platform", PLATFORM_EDXORG)
         if platform != PLATFORM_EDXORG and migrate_type not in MIGRATION_TABLE_TYPES:
             msg = (
@@ -1777,8 +1781,8 @@ class Command(BaseCommand):
             )
             self._migrate_entitlements(conn, options)
 
-        if migrate_type == "future_enrollments":
-            self.stdout.write("Migrating the edX future enrollments  ...")
+        if migrate_type == "future_course_enrollments":
+            self.stdout.write("Migrating the edX future course enrollments ...")
             self._migrate_enrollments(conn, options)
 
         if migrate_type == "letter_grades":
