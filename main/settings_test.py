@@ -10,6 +10,7 @@ import pytest
 import tomllib
 from django.core import mail
 from django.core.exceptions import ImproperlyConfigured
+from django.db.utils import load_backend
 from mitol.common import envs
 
 
@@ -172,6 +173,41 @@ def test_db_ssl_enable(monkeypatch, settings_sandbox):
     # Disable it
     settings_vars = settings_sandbox.patch({"MITX_ONLINE_DB_DISABLE_SSL": "False"})
     assert settings_vars["DATABASES"]["default"]["OPTIONS"] == {"sslmode": "require"}
+
+
+def test_database_url_parsing(settings_sandbox):
+    """DATABASE_URL is parsed into the default database's connection settings"""
+    settings_vars = settings_sandbox.patch(
+        {
+            # The query string is dropped: OPTIONS is replaced by the SSL setting
+            "DATABASE_URL": "postgres://mxo:pw@db.example.com:5433/mitxonline?connect_timeout=5",  # pragma: allowlist secret
+            "MITX_ONLINE_DB_CONN_MAX_AGE": "60",
+        }
+    )
+    database = settings_vars["DATABASES"]["default"]
+    assert load_backend(database["ENGINE"]).DatabaseWrapper.vendor == "postgresql"
+    assert {
+        key: database[key]
+        for key in ("NAME", "USER", "PASSWORD", "HOST", "PORT", "CONN_MAX_AGE")
+    } == {
+        "NAME": "mitxonline",
+        "USER": "mxo",
+        "PASSWORD": "pw",  # pragma: allowlist secret
+        "HOST": "db.example.com",
+        "PORT": 5433,
+        "CONN_MAX_AGE": 60,
+    }
+    assert database["OPTIONS"] == {"sslmode": "require"}
+
+
+def test_database_url_sqlite(settings_sandbox):
+    """A sqlite DATABASE_URL selects the sqlite backend with the file as NAME"""
+    settings_vars = settings_sandbox.patch(
+        {"DATABASE_URL": "sqlite:////tmp/mitxonline.sqlite3"}
+    )
+    database = settings_vars["DATABASES"]["default"]
+    assert database["ENGINE"] == "django.db.backends.sqlite3"
+    assert database["NAME"] == "/tmp/mitxonline.sqlite3"  # noqa: S108
 
 
 @pytest.mark.skip("Not fully implemented")
