@@ -36,19 +36,20 @@ def test_assert_drf_json_equall():
     assert_drf_json_equal([2], [2])
 
 
+@pytest.mark.parametrize("ignore_order", [True, False])
 @pytest.mark.parametrize(
     ("obj1", "obj2"),
     [
         ({"a": 1}, {"a": 2}),
         ({"a": 1}, {"a": 1, "b": 2}),
-        ({"a": [{"b": 1}]}, {"a": [{"b": 2}]}),
+        ({"a": [{"b": 1}, {"b": 2}]}, {"a": [{"b": 1}, {"b": 3}]}),
         (2, "2"),
     ],
 )
-def test_assert_drf_json_equal_fails_on_difference(obj1, obj2):
+def test_assert_drf_json_equal_fails_on_difference(obj1, obj2, ignore_order):
     """assert_drf_json_equal must fail the test when the values differ"""
     with pytest.raises(pytest.fail.Exception, match="Values differ"):
-        assert_drf_json_equal(obj1, obj2)
+        assert_drf_json_equal(obj1, obj2, ignore_order=ignore_order)
 
 
 def test_assert_drf_json_equal_ignore_order():

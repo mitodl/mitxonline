@@ -200,14 +200,23 @@ def test_database_url_parsing(settings_sandbox):
     assert database["OPTIONS"] == {"sslmode": "require"}
 
 
-def test_database_url_sqlite(settings_sandbox):
-    """A sqlite DATABASE_URL selects the sqlite backend with the file as NAME"""
-    settings_vars = settings_sandbox.patch(
-        {"DATABASE_URL": "sqlite:////tmp/mitxonline.sqlite3"}
-    )
+def test_database_url_default(monkeypatch, settings_sandbox):
+    """Without a DATABASE_URL the default database is db.sqlite3 in the project root"""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("MITX_ONLINE_DB_CONN_MAX_AGE", raising=False)
+    settings_vars = settings_sandbox.reload()
     database = settings_vars["DATABASES"]["default"]
-    assert database["ENGINE"] == "django.db.backends.sqlite3"
-    assert database["NAME"] == "/tmp/mitxonline.sqlite3"  # noqa: S108
+    assert {
+        key: database[key]
+        for key in ("ENGINE", "NAME", "USER", "HOST", "PORT", "CONN_MAX_AGE")
+    } == {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": f"{settings_vars['BASE_DIR']}/db.sqlite3",
+        "USER": "",
+        "HOST": "",
+        "PORT": "",
+        "CONN_MAX_AGE": 0,
+    }
 
 
 @pytest.mark.skip("Not fully implemented")
