@@ -62,7 +62,7 @@ dependencies = [
     "urllib3>=2.0.0,<3",
     # Metadata-only stub; see shims/urllib3-future/pyproject.toml for why.
     "urllib3-future",
-    "user-util>=0.1.5,<0.2",
+    "user-util>=2.0.0,<3",
     "wagtail==7.3.4",
     "wagtail-metadata>=5.0.0,<6",
     "djangorestframework-api-key>=3.1.0,<4",

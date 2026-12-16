@@ -2396,7 +2396,7 @@ requires-dist = [
     { name = "ulid-py", specifier = ">=1.1.0,<2" },
     { name = "urllib3", specifier = ">=2.0.0,<3" },
     { name = "urllib3-future", directory = "shims/urllib3-future" },
-    { name = "user-util", specifier = ">=0.1.5,<0.2" },
+    { name = "user-util", specifier = ">=2.0.0,<3" },
     { name = "wagtail", specifier = "==7.3.4" },
     { name = "wagtail-metadata", specifier = ">=5.0.0,<6" },
 ]
@@ -4100,14 +4100,14 @@ wheels = [
 
 [[package]]
 name = "user-util"
-version = "0.1.5"
+version = "2.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bc/18/a251704c5c3ed28f0e35c42f1fbb88faf9f74cbb98529c0c9720b91d3b93/user_util-0.1.5.tar.gz", hash = "sha256:473f09023afd0a6e5321ef1da862a4bc8de9abc2bbab73a1483b9f9a646aa13c", size = 23410, upload-time = "2018-08-08T14:42:57.221Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d9/d0/e9842ec9dc0f7dbd971d53c81bd90f567f48e64436e96fb6768a5eca4916/user_util-2.0.0.tar.gz", hash = "sha256:100cdf0dda99ca20211146311dca783ab0440517517977fd3b98897a4b9a783b", size = 24409, upload-time = "2025-05-12T16:54:50.726Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5b/1d/38ccf86ffe62fc05ab4aa361efba47f84c9bde316dc1b28c5ba5abb429ed/user_util-0.1.5-py2.py3-none-any.whl", hash = "sha256:9a75a3fae1d0a44d240b4c5e33a071270c6f9f81e18962a6118b4de4af2c1d16", size = 4015, upload-time = "2018-08-08T14:42:56.253Z" },
+    { url = "https://files.pythonhosted.org/packages/91/27/d1ea6f409aec1fa56a0698ddd635ebadf0b1e6bfe52fab6755c2f9dfbee4/user_util-2.0.0-py2.py3-none-any.whl", hash = "sha256:348d6c337ed84650b0d6ab25c9590a36c381363729440979d7a7a6c77f05493a", size = 16849, upload-time = "2025-05-12T16:54:49.407Z" },
 ]
 
 [[package]]
