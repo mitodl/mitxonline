@@ -25,7 +25,7 @@ from courses.constants import (
 )
 from courses.models import Course, CourseRun, Program, ProgramRun
 from ecommerce import models
-from ecommerce.api import establish_basket_for_request
+from ecommerce.api import add_product_to_basket, establish_basket_for_request
 from ecommerce.constants import (
     CYBERSOURCE_CARD_TYPES,
     DISCOUNT_SOURCE_TYPES,
@@ -46,7 +46,6 @@ from ecommerce.models import (
 )
 from ecommerce.serializers import (
     DiscountShapeMixin,
-    NestedBasketSerializer,
     UserLocationFieldsMixin,
     discount_is_price_neutral,
 )
@@ -331,9 +330,9 @@ class BasketItemSerializer(serializers.ModelSerializer):
         # Lock the basket row so concurrent identical POSTs can't both insert.
         with transaction.atomic():
             basket = establish_basket_for_request(request, for_update=True)
-            item = BasketItem.objects.filter(basket=basket, product=product).first()
-            if item is None:
-                item = BasketItem.objects.create(basket=basket, product=product)
+            # Adds through the basket API so the basket hooks run; an item
+            # already in the basket is returned as it is.
+            item, _ = add_product_to_basket(request, basket, product)
 
         return item
 
@@ -432,11 +431,7 @@ class RedeemedDiscountSerializer(serializers.ModelSerializer):
 
 
 class BasketItemWithProductSerializer(serializers.ModelSerializer):
-    basket = NestedBasketSerializer(read_only=True)
-    product = serializers.SerializerMethodField()
-
-    def get_product(self, instance):
-        return ProductSerializer(instance=instance.product, context=self.context).data
+    product = ProductSerializer(read_only=True)
 
     class Meta:
         model = models.BasketItem

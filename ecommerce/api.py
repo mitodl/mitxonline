@@ -414,6 +414,9 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     if basket_location_is_stale(basket):
         locate_basket(request, basket)
 
+    # Anything fulfilled from here on got past the preflight duplicate checks.
+    checkout_started_on = now_in_utc()
+
     preflight_error = _run_checkout_preflight(
         request,
         basket,

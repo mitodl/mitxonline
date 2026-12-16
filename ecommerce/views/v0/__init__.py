@@ -27,7 +27,7 @@ from mitol.common.utils import now_in_utc
 from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.exceptions import ParseError, ValidationError
+from rest_framework.exceptions import ParseError
 from rest_framework.generics import CreateAPIView, RetrieveAPIView
 from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
@@ -59,8 +59,11 @@ from ecommerce.api import (
     generate_discount_code,
     get_auto_apply_discounts_for_basket,
     quote_user_price,
+    run_basket_post_update_hooks,
+    run_basket_pre_update_hooks,
 )
-from ecommerce.constants import DiscountApplication
+from ecommerce.constants import BASKET_UPDATE_ADD_ITEM, DiscountApplication
+from ecommerce.dataclasses import BasketUpdate
 from ecommerce.discount_sources import funds_fulfilled_redemption_exists
 from ecommerce.exceptions import ProductBlockedError
 from ecommerce.models import (
@@ -99,7 +102,7 @@ from ecommerce.serializers.v0 import (
     requests,
 )
 from ecommerce.tasks import process_refund_request
-from ecommerce.views.utils import AddBasketItemMixin, AttachDiscountProductMixin
+from ecommerce.views.utils import AttachDiscountProductMixin
 from flexiblepricing.models import FlexiblePriceTier
 from flexiblepricing.serializers import FlexiblePriceTierSerializer
 from hubspot_sync.task_helpers import sync_hubspot_cart_add
@@ -129,7 +132,7 @@ User = get_user_model()
         ),
     ],
 )
-class BasketItemViewSet(AddBasketItemMixin, ModelViewSet):
+class BasketItemViewSet(ModelViewSet):
     """ViewSet for handling BasketItem operations."""
 
     permission_classes = (IsAuthenticated,)
@@ -153,23 +156,35 @@ class BasketItemViewSet(AddBasketItemMixin, ModelViewSet):
 
     def perform_update(self, serializer):
         """
-        Refuse to move an item to another basket or change its product.
+        Save the update, running the basket hooks if it changes the item's product.
 
-        Those are the only fields an update could change, and either would
-        change a basket's contents without the basket API (and so without its
-        ownership check and hooks). Add a new item instead.
+        Changing the product puts a different product in the basket, so the
+        hooks see it as an addition. The basket itself can't be changed: it's
+        read-only on the serializer, so an item can't be moved to another one.
         """
 
         item = serializer.instance
-        for field in ("basket", "product"):
-            if field in serializer.validated_data and serializer.validated_data[
-                field
-            ] != getattr(item, field):
-                raise ValidationError(
-                    {field: "A basket item's basket and product can't be changed."}
-                )
+        product = serializer.validated_data.get("product")
+        if product is None or product == item.product:
+            serializer.save()
+            return
 
+        basket = item.basket
+        run_basket_pre_update_hooks(
+            self.request,
+            basket,
+            BasketUpdate(operation=BASKET_UPDATE_ADD_ITEM, product=product),
+        )
         serializer.save()
+        run_basket_post_update_hooks(
+            self.request,
+            basket,
+            BasketUpdate(
+                operation=BASKET_UPDATE_ADD_ITEM,
+                product=product,
+                basket_item=serializer.instance,
+            ),
+        )
 
 
 @extend_schema_view(

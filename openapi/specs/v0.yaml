@@ -4379,6 +4379,13 @@ components:
           items:
             $ref: '#/components/schemas/BasketDiscountDetail'
           readOnly: true
+        location_country_code:
+          type: string
+          readOnly: true
+        location_source:
+          allOf:
+          - $ref: '#/components/schemas/LocationSourceEnum'
+          readOnly: true
         discount_result:
           allOf:
           - $ref: '#/components/schemas/DiscountResultEnum'
@@ -4389,6 +4396,8 @@ components:
       - discounted_price
       - discounts
       - id
+      - location_country_code
+      - location_source
       - total_price
     AssignRevokeCodeRequestRequest:
       type: object
