@@ -29,12 +29,7 @@ from courses.models import (
     ProgramEnrollment,
 )
 from ecommerce.api import fulfill_completed_order
-from ecommerce.constants import (
-    PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
-    REDEMPTION_TYPE_ONE_TIME,
-    ZERO_PAYMENT_DATA,
-)
-from ecommerce.discounts import DiscountType
+from ecommerce.constants import ZERO_PAYMENT_DATA
 from ecommerce.models import Discount, Order, OrderStatus, PendingOrder, Product
 from openedx.api import repair_faulty_edx_user
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
@@ -87,13 +82,15 @@ def _platform_table(edxorg_table_name, platform):
     )
 
 
-def _select_all_query(edxorg_table_name, options):
+def _select_all_query(edxorg_table_name, options, condition=None):
     table, source_filter = _platform_table(
         edxorg_table_name, options.get("platform", PLATFORM_EDXORG)
     )
     query = f"SELECT * FROM {table}"  # noqa: S608
     if source_filter:
         query += f" WHERE {source_filter}"
+    if condition:
+        query += f" AND {condition}"
     if options.get("limit") is not None:
         query += f" LIMIT {int(options['limit'])}"
     return query
@@ -559,7 +556,22 @@ class Command(BaseCommand):
 
         cur = conn.cursor()
 
-        cur.execute(_select_all_query("edxorg_to_mitxonline_users", options))
+        condition, params = self._courserun_filter(options)
+        if condition:
+            if options.get("platform", PLATFORM_EDXORG) == PLATFORM_EDXORG:
+                msg = "--courserun-readable-ids is not available for edxorg users"
+                raise CommandError(msg)
+            # IN, not a join: a user enrolled in two of the runs would come back twice
+            table, source_filter = _platform_table(
+                "edxorg_to_mitxonline_enrollments", options["platform"]
+            )
+            condition = (
+                f"source_user_id IN (SELECT source_user_id FROM {table} "  # noqa: S608
+                f"WHERE {source_filter} AND {condition})"
+            )
+        cur.execute(
+            _select_all_query("edxorg_to_mitxonline_users", options, condition), params
+        )
         columns = [desc[0] for desc in cur.description]
 
         # e.g. {"Male": "m", "Female": "f"}
@@ -1383,167 +1395,36 @@ class Command(BaseCommand):
                 )
             )
 
-    def _migrate_platform_enrollments(self, conn, options):
-        table, source_filter = _platform_table(
-            "edxorg_to_mitxonline_enrollments", options["platform"]
-        )
-        query = (
-            "SELECT user_mitxonline_id, courserun_id, courserun_readable_id, "  # noqa: S608
-            f"courserunenrollment_enrollment_mode FROM {table} "
-            f"WHERE {source_filter} AND migration_status = 'new' "
-            "AND courseruncertificate_created_on IS NULL "
-            "AND user_mitxonline_id IS NOT NULL AND courserun_id IS NOT NULL"
-        )
-        courserun_filter, params = self._courserun_filter(options)
-        if courserun_filter:
-            query += f" AND {courserun_filter}"
-        if options.get("limit") is not None:
-            query += f" LIMIT {int(options['limit'])}"
-
-        cur = conn.cursor()
-        cur.execute(query, params)
-        columns = [desc[0] for desc in cur.description]
-
-        rows = []
-        while results := cur.fetchmany(options.get("batch_size", 1000)):
-            rows.extend(dict(zip(columns, r)) for r in results)
-
-        discount_code = options.get("discount_code")
-        if not discount_code:
-            self.stdout.write(
-                self.style.WARNING(
-                    f"Skipped {len(rows)} verified enrollments: each one needs an "
-                    "order, and --discount-code is not set"
-                )
-            )
-            return
-
-        discount, products = self._zero_total_products(
-            discount_code, {row["courserun_id"] for row in rows}
-        )
-        counts = self._create_zero_total_orders(
-            rows, discount, products, dry_run=options.get("dry_run")
-        )
-
-        prefix = "[DRY RUN] Would create" if options.get("dry_run") else "Created"
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"{prefix} {counts['orders']} orders and verified enrollments. "
-                f"Skipped {counts['existing_order']} with a fulfilled order, "
-                f"{counts['no_product']} in runs without a product, "
-                f"{counts['no_user']} without a user. "
-                f"{counts['failed']} failed."
-            )
-        )
-
-    def _create_zero_total_orders(self, rows, discount, products, *, dry_run):
-        users = User.objects.in_bulk({row["user_mitxonline_id"] for row in rows})
-        existing_orders = set(
-            Order.objects.filter(
-                state=OrderStatus.FULFILLED,
-                purchaser_id__in=users,
-                lines__purchased_content_type=ContentType.objects.get_for_model(
-                    CourseRun
-                ),
-                lines__purchased_object_id__in=products,
-            ).values_list("purchaser_id", "lines__purchased_object_id")
-        )
-
-        counts = Counter()
-        for row in rows:
-            user_run = (row["user_mitxonline_id"], row["courserun_id"])
-            user = users.get(row["user_mitxonline_id"])
-            product = products.get(row["courserun_id"])
-            if product is None:
-                counts["no_product"] += 1
-            elif user is None:
-                counts["no_user"] += 1
-            elif user_run in existing_orders:
-                counts["existing_order"] += 1
-            elif dry_run:
-                counts["orders"] += 1
-            else:
-                try:
-                    # Fulfillment creates the verified enrollment, so a failure
-                    # leaves neither the order nor the enrollment
-                    with transaction.atomic():
-                        order = PendingOrder.create_from_product(
-                            product, user, discount=discount
-                        )
-                        fulfill_completed_order(
-                            order,
-                            payment_data=ZERO_PAYMENT_DATA,
-                            already_enrolled=True,
-                        )
-                except Exception as e:  # noqa: BLE001
-                    counts["failed"] += 1
-                    self.stdout.write(
-                        self.style.ERROR(
-                            f"Failed to create the order for user {user.id} in "
-                            f"course run {row['courserun_readable_id']}: {e}"
-                        )
-                    )
-                else:
-                    counts["orders"] += 1
-            existing_orders.add(user_run)
-        return counts
-
-    @staticmethod
-    def _zero_total_products(discount_code, courserun_ids):
-        discount = (
-            Discount.objects.filter(discount_code=discount_code)
-            .exclude(payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE)
-            .first()
-        )
-        if discount is None:
-            msg = f"Discount code {discount_code} does not exist"
-            raise CommandError(msg)
-        # The first order would use up a one-time code
-        if discount.redemption_type == REDEMPTION_TYPE_ONE_TIME:
-            msg = f"Discount code {discount_code} is one-time"
-            raise CommandError(msg)
-
-        products = {
-            product.object_id: product
-            for product in Product.objects.filter(
-                content_type=ContentType.objects.get_for_model(CourseRun),
-                object_id__in=courserun_ids,
-            )
-        }
-        for courserun_id, product in products.items():
-            if not discount.check_validity_with_products([product]):
-                msg = (
-                    f"Discount code {discount_code} is not valid now for the "
-                    f"product of course run {courserun_id}"
-                )
-                raise CommandError(msg)
-            if DiscountType.get_discounted_price([discount], product) > 0:
-                msg = (
-                    f"Discount code {discount_code} does not make the product of "
-                    f"course run {courserun_id} free"
-                )
-                raise CommandError(msg)
-        return discount, products
-
     def _migrate_enrollments(self, conn, options):  # noqa: C901, PLR0915
         """
         Migrate the edX future enrollments from edX to MITx Online. Create Orders for the verified enrollments.
         """
-        if options.get("platform", PLATFORM_EDXORG) != PLATFORM_EDXORG:
-            self._migrate_platform_enrollments(conn, options)
-            return
-
         limit = options.get("limit")
         batch_size = options.get("batch_size", 1000)
         dry_run = options.get("dry_run")
 
         cur = conn.cursor()
 
+        table, source_filter = _platform_table(
+            "edxorg_to_mitxonline_enrollments",
+            options.get("platform", PLATFORM_EDXORG),
+        )
         query = (
-            f"SELECT * FROM {_warehouse_table('edxorg_to_mitxonline_enrollments')} "  # noqa: S608
+            f"SELECT * FROM {table} "  # noqa: S608
             "WHERE user_mitxonline_id IS NOT NULL AND courserun_id IS NOT NULL "
             "AND courseruncertificate_created_on IS NULL"
         )
+        code_discount = None
+        if source_filter:
+            query += f" AND {source_filter} AND migration_status = 'new'"
+            discount_code = options.get("discount_code")
+            code_discount = (
+                discount_code
+                and Discount.objects.filter(discount_code=discount_code).first()
+            )
+            if not code_discount:
+                msg = f"--platform {options['platform']} needs an existing --discount-code"
+                raise CommandError(msg)
         courserun_filter, params = self._courserun_filter(options)
         if courserun_filter:
             query += f" AND {courserun_filter}"
@@ -1653,7 +1534,11 @@ class Command(BaseCommand):
             unsynced_users = [
                 user
                 for user in all_users.values()
-                if not id_row_lookup.get(user.id, {}).get("openedxuser_has_been_synced")
+                # The platform tables have no sync or profile columns to repair from
+                if not source_filter
+                and not id_row_lookup.get(user.id, {}).get(
+                    "openedxuser_has_been_synced"
+                )
             ]
             self._bulk_create_legal_addresses(unsynced_users, id_row_lookup, batch_size)
             self._bulk_create_user_profiles(
@@ -1679,18 +1564,18 @@ class Command(BaseCommand):
                             id=product_version.field_dict.get("id")
                         ).first()
                         if product_version
-                        else None
+                        else source_filter
+                        and Product.objects.filter(
+                            content_type_id=courserun_ct_id,
+                            object_id=row["courserun_id"],
+                        ).first()
                     )
-                    discount = discounts.get(row.get("discount_id"))
+                    discount = discounts.get(row.get("discount_id"), code_discount)
 
-                    if not all([user, product_version, product]):
+                    if not all([user, product]):
                         missing = [
                             name
-                            for name, val in [
-                                ("user", user),
-                                ("product_version", product_version),
-                                ("product", product),
-                            ]
+                            for name, val in [("user", user), ("product", product)]
                             if not val
                         ]
                         self.stdout.write(
@@ -1704,6 +1589,9 @@ class Command(BaseCommand):
                         order = PendingOrder.create_from_product(
                             product, user, discount=discount
                         )
+                        if code_discount and order.total_price_paid:
+                            msg = f"the order total is {order.total_price_paid}, not 0"
+                            raise ValueError(msg)  # noqa: TRY301
                         fulfill_completed_order(
                             order,
                             payment_data=ZERO_PAYMENT_DATA,
@@ -1767,9 +1655,8 @@ class Command(BaseCommand):
             "--discount-code",
             type=str,
             help=(
-                "For future_enrollments of a platform other than edxorg: the "
-                "discount code that makes each verified enrollment's order free. "
-                "Without it, those enrollments are skipped."
+                "Required for future_enrollments of a platform other than edxorg: "
+                "the discount code that makes each order free"
             ),
         )
         parser.add_argument(
@@ -1830,7 +1717,7 @@ class Command(BaseCommand):
             self._migrate_entitlements(conn, options)
 
         if migrate_type == "future_enrollments":
-            self.stdout.write(f"Migrating the {platform} future enrollments ...")
+            self.stdout.write("Migrating the edX future enrollments  ...")
             self._migrate_enrollments(conn, options)
 
         if migrate_type == "letter_grades":
