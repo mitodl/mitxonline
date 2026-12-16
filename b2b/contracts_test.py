@@ -379,6 +379,23 @@ def test_expire_unused_enrollment_codes_keeps_reserved_and_assigned(mocker, dry_
     assert contract.get_discounts().distinct().count() == (3 if dry_run else 2)
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_expire_unused_enrollment_codes_takes_the_assignment_lock(mocker, dry_run):
+    """Expiring holds the assignment lock, so a reservation can't slip in; a dry run doesn't."""
+
+    mocker.patch("b2b.tasks.queue_contract_sheet_update_post_save.delay")
+    mock_lock = mocker.patch("b2b.contracts.lock_contract_for_code_assignment")
+    contract = ContractPageFactory.create(
+        membership_type=CONTRACT_MEMBERSHIP_CODE, max_learners=2
+    )
+    add_courseware_to_contract(contract, _source_run().course, skip_edx=True)
+    ensure_enrollment_codes_exist(contract)
+
+    expire_unused_enrollment_codes(contract, dry_run=dry_run)
+
+    assert mock_lock.called is (not dry_run)
+
+
 def _bilingual_source_course():
     """Create a course that supports en and fr, with a source run for each."""
 
