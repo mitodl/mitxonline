@@ -5627,6 +5627,30 @@ def test_import_courserun_from_edx_specific_course_pages(  # noqa: PLR0913
 
 
 @responses.activate
+def test_import_courserun_from_edx_blocks_countries(settings):
+    """Countries can be blocked by ISO code, or by a current or former name"""
+    course_run_key = "course-v1:MITxT+123.45+2T2022"
+    mocked_detail = _mock_edx_course_detail(course_run_key, settings)
+    for suffix in ("", "/"):
+        responses.get(
+            url=f"{settings.OPENEDX_API_BASE_URL}/api/courses/v1/courses/{course_run_key}{suffix}",
+            json=mocked_detail,
+        )
+
+    with patch("courses.api.get_edx_course_modes", return_value=[]):
+        courserun, _page, _product = import_courserun_from_edx(
+            course_key=course_run_key,
+            live=True,
+            departments=[DepartmentFactory.create()],
+            block_countries=["CU", "Iran", "Turkey", "Türkiye", "Holy See", "Nauru"],
+        )
+
+    assert {
+        blocked.country.code for blocked in courserun.course.blocked_countries.all()
+    } == {"CU", "IR", "TR", "VA", "NR"}
+
+
+@responses.activate
 def test_import_courserun_from_edx_pulls_enrollment_modes(settings):
     """Imported course runs should store enrollment modes from edX."""
     test_course_key = "course-v1:MITxT+123.45"
