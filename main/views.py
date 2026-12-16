@@ -15,7 +15,7 @@ from django.urls import reverse
 from django.views.decorators.cache import never_cache
 from rest_framework.pagination import LimitOffsetPagination
 
-from main.utils import learn_redirect
+from main.utils import get_learn_base_url, learn_redirect
 
 
 def get_base_context(request):  # noqa: ARG001
@@ -46,6 +46,24 @@ def dashboard(request, **kwargs):  # noqa: ARG001
     MITx Online dashboard.
     """
     return learn_redirect(request, settings.MIT_LEARN_DASHBOARD_URL)
+
+
+def learner_record(request, program_id, **kwargs):  # noqa: ARG001
+    """
+    Permanently redirect a learner's program record to MIT Learn, which replaced
+    the legacy MITx Online record page.
+    """
+    return learn_redirect(request, f"{get_learn_base_url()}/records/{program_id}")
+
+
+def shared_learner_record(request, share_uuid, **kwargs):  # noqa: ARG001
+    """
+    Permanently redirect a shared program record to MIT Learn, keeping links
+    that were already sent to partner schools working.
+    """
+    return learn_redirect(
+        request, f"{get_learn_base_url()}/records/shared/{share_uuid}"
+    )
 
 
 @never_cache

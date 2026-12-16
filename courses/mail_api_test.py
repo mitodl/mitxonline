@@ -21,7 +21,7 @@ from courses.messages import (
     PartnerSchoolSharingMessage,
 )
 from main import features
-from main.settings import SITE_BASE_URL
+from main.utils import get_learn_base_url
 
 pytestmark = pytest.mark.django_db
 
@@ -121,7 +121,7 @@ def test_send_partner_school_sharing_message(mocker, settings):
         program=record.program,
         email="scm@example.com",
     )
-    record_link = f"{SITE_BASE_URL}/records/shared/{record.share_uuid}"
+    record_link = f"{get_learn_base_url()}/records/shared/{record.share_uuid}"
 
     patched_get_message_sender = mocker.patch("courses.mail_api.get_message_sender")
     mock_sender = patched_get_message_sender.return_value.__enter__.return_value
@@ -145,7 +145,7 @@ def test_send_partner_school_sharing_message_all_recipients(mocker, settings):
             program=record.program,
             email=email,
         )
-    record_link = f"{SITE_BASE_URL}/records/shared/{record.share_uuid}"
+    record_link = f"{get_learn_base_url()}/records/shared/{record.share_uuid}"
 
     patched_get_message_sender = mocker.patch("courses.mail_api.get_message_sender")
     mock_sender = patched_get_message_sender.return_value.__enter__.return_value
@@ -187,7 +187,7 @@ def test_send_partner_school_sharing_message_falls_back_to_school_email(
     """With no per-program address the school's own email is used."""
     settings.FEATURES[features.ENABLE_PROGRAM_SPECIFIC_PATHWAY_SCHOOLS] = True
     record = LearnerProgramRecordShareFactory()
-    record_link = f"{SITE_BASE_URL}/records/shared/{record.share_uuid}"
+    record_link = f"{get_learn_base_url()}/records/shared/{record.share_uuid}"
 
     patched_get_message_sender = mocker.patch("courses.mail_api.get_message_sender")
     mock_sender = patched_get_message_sender.return_value.__enter__.return_value
@@ -216,7 +216,7 @@ def test_send_partner_school_sharing_message_flag_off_ignores_program_links(
         program=record.program,
         email="dept@example.com",
     )
-    record_link = f"{SITE_BASE_URL}/records/shared/{record.share_uuid}"
+    record_link = f"{get_learn_base_url()}/records/shared/{record.share_uuid}"
 
     patched_get_message_sender = mocker.patch("courses.mail_api.get_message_sender")
     mock_sender = patched_get_message_sender.return_value.__enter__.return_value

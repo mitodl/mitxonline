@@ -9,7 +9,6 @@ export const programEnrollmentsSelector = pathOr(null, [
 ])
 
 export const programEnrollmentsQueryKey = "program_enrollments"
-export const learnerRecordQueryKey = "learner_record"
 
 export const programEnrollmentsQuery = () => ({
   queryKey:  programEnrollmentsQueryKey,
@@ -19,28 +18,6 @@ export const programEnrollmentsQuery = () => ({
   }),
   update: {
     program_enrollments: nextState
-  }
-})
-
-export const learnerRecordQuery = (programId: number) => ({
-  queryKey:  learnerRecordQueryKey,
-  url:       `/api/records/program/${programId}`,
-  transform: json => ({
-    learnerRecord: json
-  }),
-  update: {
-    learnerRecord: nextState
-  }
-})
-
-export const sharedLearnerRecordQuery = (uuid: string) => ({
-  queryKey:  learnerRecordQueryKey,
-  url:       `/api/records/shared/${uuid}`,
-  transform: json => ({
-    learnerRecord: json
-  }),
-  update: {
-    learnerRecord: nextState
   }
 })
 
@@ -63,40 +40,6 @@ export const deactivateEnrollmentMutation = (enrollmentId: number) => ({
           }
         })
     }
-  }
-})
-
-export const getLearnerRecordSharingLinkMutation = (
-  programId: number,
-  partnerSchoolId: number | null
-) => ({
-  url:  `/api/records/program/${programId}/share/`,
-  body: {
-    partnerSchool: partnerSchoolId
-  },
-  options: {
-    ...getCsrfOptions(),
-    method: "POST"
-  },
-  transform: json => ({
-    learnerRecord: json
-  }),
-  update: {
-    learnerRecord: nextState
-  }
-})
-
-export const revokeLearnerRecordSharingLinkMutation = (programId: number) => ({
-  url:     `/api/records/program/${programId}/revoke/`,
-  options: {
-    ...getCsrfOptions(),
-    method: "POST"
-  },
-  transform: json => ({
-    learnerRecord: json
-  }),
-  update: {
-    learnerRecord: nextState
   }
 })
 
