@@ -182,7 +182,6 @@ edx-api-client = "0d"
 
 [tool.uv.sources]
 urllib3-future = { path = "shims/urllib3-future" }
-mitol-django-payment-gateway = { path = "mitol_django_payment_gateway-2026.11.23.tar.gz" }
 
 [tool.uv.build-backend]
 module-root = ""
