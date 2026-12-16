@@ -318,14 +318,14 @@ class LearnerRecordSerializer(serializers.Serializer):
         course_ids = [course.id for course, _ in program_courses]
 
         # Fetch certificates, verified enrollments and grades for every course in
-        # three queries, then pick per course in Python. Certificates are newest first.
+        # three queries, then pick per course in Python. Certificates are newest issued first.
         certs_by_course = defaultdict(list)
         for cert in (
             models.CourseRunCertificate.objects.filter(
                 user=user, course_run__course__in=course_ids, is_revoked=False
             )
             .select_related("course_run")
-            .order_by("-created_on")
+            .order_by("-issue_date", "-created_on")
         ):
             certs_by_course[cert.course_run.course_id].append(cert)
 

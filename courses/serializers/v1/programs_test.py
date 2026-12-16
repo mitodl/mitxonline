@@ -592,6 +592,36 @@ def test_learner_record_serializer_with_certificate(program_with_empty_requireme
     assert course_data["enrolled"] is False
 
 
+def test_learner_record_serializer_latest_issued_certificate_wins(
+    program_with_empty_requirements,  # noqa: F811
+):
+    """The certificate and date shown come from the latest issued, not latest created."""
+    program = program_with_empty_requirements
+    user = UserFactory()
+    course = CourseFactory()
+    program.add_requirement(course)
+    newer = CourseRunCertificateFactory(
+        user=user,
+        course_run=CourseRunFactory(course=course),
+        issue_date=now_in_utc() - timedelta(days=1),
+    )
+    # created after, but issued earlier (e.g. an imported older certificate)
+    CourseRunCertificateFactory(
+        user=user,
+        course_run=CourseRunFactory(course=course),
+        issue_date=now_in_utc() - timedelta(days=100),
+    )
+
+    course_data = LearnerRecordSerializer(program, context={"user": user}).data[
+        "program"
+    ]["courses"][0]
+
+    assert course_data["certificate"]["uuid"] == str(newer.uuid)
+    assert course_data["date_earned"] == serializers.DateTimeField().to_representation(
+        newer.issue_date
+    )
+
+
 def test_learner_record_serializer_enrolled_without_certificate(
     program_with_empty_requirements,  # noqa: F811
 ):

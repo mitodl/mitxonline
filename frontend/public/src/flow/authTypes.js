@@ -86,5 +86,4 @@ export type UserProfileForm = {
 export type LearnerRecordUser = {
   name: string,
   email: string,
-  username: string,
 }
