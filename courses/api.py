@@ -46,6 +46,7 @@ from rest_framework.status import (
 
 from cms.api import create_default_courseware_page
 from compliance.api import (
+    get_unresolved_export_compliance_decline,
     verify_user_with_exports,
 )
 from compliance.exceptions import (
@@ -139,10 +140,13 @@ log = logging.getLogger(__name__)
 _export_compliance_check_skipped = ContextVar(
     "export_compliance_check_skipped", default=False
 )
+_unresolved_decline_blocks_skipped_check = ContextVar(
+    "unresolved_decline_blocks_skipped_check", default=False
+)
 
 
 @contextmanager
-def skip_export_compliance_check():
+def skip_export_compliance_check(*, block_unresolved_decline=False):
     """
     Skip the export compliance check for every enrollment made inside the
     block, including the ones made deep inside order fulfillment.
@@ -151,12 +155,20 @@ def skip_export_compliance_check():
     handle(). Like skip_compliance_check=True, it records no
     ExportComplianceLog, so the learner's next self-service enrollment is
     screened as usual.
+
+    Args:
+        block_unresolved_decline (bool): Still raise ExportComplianceError for
+            a learner with an unresolved DECLINED result (see
+            get_unresolved_export_compliance_decline), without calling
+            CyberSource. For commands that grant access.
     """
-    token = _export_compliance_check_skipped.set(True)
+    skipped_token = _export_compliance_check_skipped.set(True)
+    block_token = _unresolved_decline_blocks_skipped_check.set(block_unresolved_decline)
     try:
         yield
     finally:
-        _export_compliance_check_skipped.reset(token)
+        _unresolved_decline_blocks_skipped_check.reset(block_token)
+        _export_compliance_check_skipped.reset(skipped_token)
 
 
 UserEnrollments = namedtuple(  # noqa: PYI024
@@ -637,6 +649,21 @@ def upgrade_audit_run_enrollments_for_program_purchase(user, program):
 def _verify_exports_compliance_for_enrollment(user, courseware_object) -> None:
     """Verify users with CyberSource before creating enrollments."""
     if _export_compliance_check_skipped.get():
+        if _unresolved_decline_blocks_skipped_check.get() and is_enabled(
+            features.EXPORT_COMPLIANCE_CHECK_ENABLED,
+            default=False,
+            opt_unique_id=user.global_id,
+        ):
+            decline = get_unresolved_export_compliance_decline(user)
+            if decline is not None:
+                log.warning(
+                    "Blocking enrollment for user=%s courseware_object=%s: "
+                    "unresolved export compliance decline (log id=%s)",
+                    user.id,
+                    courseware_object,
+                    decline.id,
+                )
+                raise ExportComplianceError(user, decline.decision, decline.reason_code)
         log.warning(
             "Skipping export compliance check for user=%s courseware_object=%s",
             user.id,

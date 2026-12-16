@@ -54,6 +54,7 @@ from courses.api import (
     ProgramCertificateSkipReason,
     _export_compliance_check_skipped,
     _has_earned_program_cert,
+    _unresolved_decline_blocks_skipped_check,
     check_course_modes,
     check_enrollment_eligibility,
     create_local_enrollment,
@@ -2188,6 +2189,45 @@ def test_skip_export_compliance_check_resets_after_error():
         raise RuntimeError
 
     assert _export_compliance_check_skipped.get() is False
+    assert _unresolved_decline_blocks_skipped_check.get() is False
+
+
+@pytest.mark.parametrize("block_unresolved_decline", [True, False])
+def test_skip_export_compliance_check_unresolved_decline(
+    settings, mocker, user, block_unresolved_decline
+):
+    """
+    With block_unresolved_decline, an unresolved DECLINED still blocks run and
+    program enrollments, from the stored log and without calling CyberSource.
+    """
+    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
+    decline = ExportComplianceLogFactory.create(
+        user=user, decision=ExportComplianceDecision.DECLINED, reason_code="DECL"
+    )
+    run = CourseRunFactory.create()
+    program = ProgramFactory.create()
+    patched_verify = mocker.patch("courses.api.verify_user_with_exports")
+    mocker.patch("courses.api.enroll_in_edx_course_runs")
+    mocker.patch("courses.tasks.subscribe_edx_course_emails.delay")
+
+    with skip_export_compliance_check(
+        block_unresolved_decline=block_unresolved_decline
+    ):
+        if block_unresolved_decline:
+            with pytest.raises(ExportComplianceError) as exc_info:
+                create_run_enrollments(user, [run], mode=EDX_ENROLLMENT_AUDIT_MODE)
+            assert exc_info.value.decision == decline.decision
+            assert exc_info.value.reason_code == "DECL"
+            with pytest.raises(ExportComplianceError):
+                create_program_enrollments(user, [program])
+        else:
+            create_run_enrollments(user, [run], mode=EDX_ENROLLMENT_AUDIT_MODE)
+            create_program_enrollments(user, [program])
+
+    patched_verify.assert_not_called()
+    assert CourseRunEnrollment.objects.filter(user=user, run=run).exists() is (
+        not block_unresolved_decline
+    )
 
 
 def test_create_run_enrollments_skip_enrollment_emails(
