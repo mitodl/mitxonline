@@ -1,11 +1,13 @@
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 import pytest
+from django.contrib.auth import SESSION_KEY
 from django.urls import reverse
 from pytest_lazy_fixtures import lf
 from rest_framework import status
 
 from authentication.api_gateway.views import AccountActionStartView
+from authentication.gateway_test_utils import userinfo_header
 from courses.factories import CourseRunEnrollmentFactory
 from users.api import User
 from users.factories import UserFactory
@@ -85,7 +87,7 @@ def test_post_user_extra_detail(client, user):
 
 def test_custom_login_view_authenticated_user_with_onboarding(settings, client):
     """Test GatewayLoginView for an authenticated user with incomplete onboarding"""
-    settings.MITXONLINE_NEW_USER_LOGIN_URL = "/create-profile"
+    settings.MITOL_APIGATEWAY_NEW_USER_LOGIN_URL = "/create-profile"
 
     user = UserFactory.create()
 
@@ -107,7 +109,7 @@ def test_custom_login_view_with_no_user_profile(settings, client):
     the view must create the missing UserProfile rather than accessing
     user.user_profile directly
     """
-    settings.MITXONLINE_NEW_USER_LOGIN_URL = "/create-profile"
+    settings.MITOL_APIGATEWAY_NEW_USER_LOGIN_URL = "/create-profile"
 
     user = UserFactory.create()
     UserProfile.objects.filter(user=user).delete()
@@ -129,8 +131,8 @@ def test_custom_login_view_authenticated_user_with_enrollments(
     settings, client, next_url
 ):
     """Test GatewayLoginView for an authenticated user with incomplete onboarding"""
-    settings.MITXONLINE_NEW_USER_LOGIN_URL = "/create-profile"
-    settings.ALLOWED_REDIRECT_HOSTS.append("openedx.odl.local")
+    settings.MITOL_APIGATEWAY_NEW_USER_LOGIN_URL = "/create-profile"
+    settings.MITOL_APIGATEWAY_ALLOWED_REDIRECT_HOSTS = ["openedx.odl.local"]
 
     user = UserFactory.create()
     CourseRunEnrollmentFactory.create(user=user)
@@ -167,28 +169,91 @@ def test_custom_login_view_authenticated_user_with_completed_onboarding(client):
             "/logout?no_redirect=1",
             "http://mitxonline.odl.local/logout/oidc",
         ),
-        (None, "/logout?no_redirect=1", "http://mitxonline.odl.local"),
-        (
-            lf("user"),
-            "/logout",
-            "https://openedx.odl.local/logout?redirect_url=http%3A%2F%2Fmitxonline.odl.local",
-        ),
-        (
-            None,
-            "/logout",
-            "https://openedx.odl.local/logout?redirect_url=http%3A%2F%2Fmitxonline.odl.local",
+        (None, "/logout?no_redirect=1", "http://mitxonline.odl.local/"),
+        *(
+            (
+                auth_user,
+                f"/logout{query}",
+                f"https://openedx.odl.local/logout?{urlencode({'redirect_url': target})}",
+            )
+            for auth_user in (lf("user"), None)
+            for query, target in (
+                ("", "http://mitxonline.odl.local/"),
+                ("?next=/cart/", "http://mitxonline.odl.local/cart/"),
+                ("?next=https://learn.odl.local/x", "https://learn.odl.local/x"),
+                ("?next=https://evil.example/x", "http://mitxonline.odl.local/"),
+            )
         ),
     ],
 )
-def test_gateway_logout(client, auth_user, url, expected_redirect_url):
-    """Test that the api gateway logout works"""
+def test_gateway_logout(settings, client, auth_user, url, expected_redirect_url):
+    """Logout ends the Django session, then goes to Open edX or the gateway"""
+    settings.MITOL_APIGATEWAY_ALLOWED_REDIRECT_HOSTS = ["learn.odl.local"]
+    headers = {}
     if auth_user is not None:
         client.force_login(auth_user)
+        headers["HTTP_X_USERINFO"] = "present"
 
-    resp = client.get(url)
+    resp = client.get(url, **headers)
+
+    assert SESSION_KEY not in client.session
 
     assert resp.status_code == status.HTTP_302_FOUND
     assert resp.headers["Location"] == expected_redirect_url
+
+
+def test_gateway_login(gateway_client):
+    """Test that a user the gateway logged in is onboarded once, then sent on"""
+    user = UserFactory.create(user_profile__completed_onboarding=False)
+    url = f"{reverse('gateway-login')}?{urlencode({'next': '/cart/'})}"
+    headers = {"HTTP_X_USERINFO": userinfo_header(user)}
+
+    first = gateway_client.get(url, **headers)
+    second = gateway_client.get(url, **headers)
+
+    assert "create-profile" in first.url
+    assert parse_qs(urlparse(first.url).query)["next"] == ["/cart/"]
+    assert second.url == "/cart/"
+
+
+def test_gateway_logout_round_trip(settings, gateway_client, user):
+    """
+    Test each leg of a logout as the gateway sends it
+
+    Open edX frames the second leg while the gateway session is still open, so
+    the middleware logs the user back in before the view runs.
+    """
+    headers = {
+        "HTTP_X_USERINFO": userinfo_header(user),
+        "HTTP_X_FORWARDED_PROTO": "https",
+    }
+    next_cookie = settings.MITOL_APIGATEWAY_LOGOUT_NEXT_COOKIE_NAME
+
+    to_openedx = gateway_client.get("/logout?next=/cart/", **headers)
+    assert to_openedx.url.startswith(settings.LOGOUT_REDIRECT_URL)
+    assert SESSION_KEY not in gateway_client.session
+
+    to_gateway = gateway_client.get("/logout?no_redirect=1", **headers)
+    assert to_gateway.url == settings.MITOL_APIGATEWAY_LOGOUT_URL
+    assert to_gateway.cookies[next_cookie]["secure"]
+    assert SESSION_KEY not in gateway_client.session
+
+    # The gateway session is gone once Keycloak sends the browser back.
+    returned = gateway_client.get("/logout?no_redirect=1")
+    assert returned.url == "http://mitxonline.odl.local/"
+    assert returned.cookies[next_cookie].value == ""
+
+
+def test_next_must_be_https_behind_the_gateway(settings, client, user):
+    """Test that the gateway's X-Forwarded-Proto header marks a request secure"""
+    settings.MITOL_APIGATEWAY_ALLOWED_REDIRECT_HOSTS = ["learn.odl.local"]
+    user.user_profile.completed_onboarding = True
+    user.user_profile.save()
+    client.force_login(user)
+    url = f"{reverse('gateway-login')}?next=http://learn.odl.local/x"
+
+    assert client.get(url).url == "http://learn.odl.local/x"
+    assert client.get(url, HTTP_X_FORWARDED_PROTO="https").url == "/dashboard"
 
 
 def test_logout_complete(client):
@@ -245,7 +310,7 @@ def test_account_action_callback(client):
         ({"next": "/cart/"}, "/cart/"),
         # No `next` at all falls back to the cart rather than the dashboard.
         ({}, "/cart/"),
-        # An off-site `next` is rejected by ALLOWED_REDIRECT_HOSTS, not followed.
+        # An off-site `next` is rejected, not followed.
         ({"next": "https://evil.example/steal"}, "/cart/"),
         # Protocol-relative URLs are the open-redirect shape a gateway-side
         # regex rewrite would have allowed through.

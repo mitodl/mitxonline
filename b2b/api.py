@@ -2083,7 +2083,7 @@ def reconcile_user_orgs(user, organizations, *, session_auth_time=None):
     We cache the user's org membership in redis to save some hits to the
     database. This gets hit on every authenticated request, so probably good to
     try to keep the query count low. The cache is a list of tuples of (org_uuid,
-    not_expected_in_payload).
+    expected_in_payload).
 
     The user may have more than one APISIX session open, and each one carries
     the org list from when it was created, so an older session can have stale
@@ -2147,8 +2147,8 @@ def reconcile_user_orgs(user, organizations, *, session_auth_time=None):
         log.debug("reconcile_user_orgs: cached membership: %s", cached_org_membership)
         cached_expected_org_membership = [
             str(org_id)
-            for org_id, not_expected_in_payload in cached_org_membership
-            if not_expected_in_payload
+            for org_id, expected_in_payload in cached_org_membership
+            if expected_in_payload
         ]
 
         if sorted(cached_expected_org_membership) == sorted(organizations):
@@ -2177,24 +2177,32 @@ def reconcile_user_orgs(user, organizations, *, session_auth_time=None):
         & Q(user=user, keep_until_seen=False)
     ).filter(organization__sso_organization_id__isnull=False)
 
-    for add_org in orgs_to_add:
-        # add org, add contracts, clear flag if we need to
-        UserOrganization.objects.update_or_create(
-            user=user,
-            organization=add_org,
-            defaults={"keep_until_seen": False},
-        )
+    # A failure below leaves some of the changes in place, so the cache can't be
+    # trusted again until it's set at the end.
+    caches["redis"].delete(user_org_cache_key)
 
-        add_org.add_user_contracts(user)
-        log.debug("reconcile_user_orgs: added user %s to org %s", user.id, add_org)
-
+    # Removals go first, and each org is its own transaction, so a failure adding
+    # one org can't leave the user with access to another they were removed from.
     for remove_org in orgs_to_remove:
         # remove org, remove contracts
-        remove_org.organization.remove_user_contracts(user)
-        log.debug(
-            "reconcile_user_orgs: removed user %s from org %s", user.id, remove_org
-        )
-        remove_org.delete()
+        with transaction.atomic():
+            remove_org.organization.remove_user_contracts(user)
+            log.debug(
+                "reconcile_user_orgs: removed user %s from org %s", user.id, remove_org
+            )
+            remove_org.delete()
+
+    for add_org in orgs_to_add:
+        # add org, add contracts, clear flag if we need to
+        with transaction.atomic():
+            UserOrganization.objects.update_or_create(
+                user=user,
+                organization=add_org,
+                defaults={"keep_until_seen": False},
+            )
+
+            add_org.add_user_contracts(user)
+            log.debug("reconcile_user_orgs: added user %s to org %s", user.id, add_org)
 
     user.refresh_from_db()
     orgs = [

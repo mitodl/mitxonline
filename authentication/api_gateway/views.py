@@ -7,10 +7,14 @@ from django.conf import settings
 from django.contrib.auth import get_user_model, logout
 from django.shortcuts import redirect
 from django.urls import reverse
-from django.utils.http import url_has_allowed_host_and_scheme
-from django.views import View
 from django.views.generic.base import RedirectView
 from drf_spectacular.utils import extend_schema
+from mitol.apigateway.views import (
+    ApiGatewayLoginView,
+    ApiGatewayLogoutView,
+    get_redirect_url,
+    is_safe_redirect_url,
+)
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.decorators import (
@@ -102,56 +106,21 @@ class RegisterExtraDetailsView(ProfileDetailsAPIView):
     serializer_class = RegisterExtraDetailsSerializer
 
 
-def get_redirect_url(request, default="/dashboard"):
-    """
-    Get the redirect URL from the request.
-
-    Args:
-        request: Django request object
-        default: Where to send the user when no usable `next` was supplied
-
-    Returns:
-        str: Redirect URL
-    """
-    next_url = request.GET.get("next") or request.COOKIES.get("next")
-    return (
-        next_url
-        if next_url
-        and url_has_allowed_host_and_scheme(
-            next_url, allowed_hosts=settings.ALLOWED_REDIRECT_HOSTS
-        )
-        else default
-    )
-
-
-class GatewayLoginView(View):
+class GatewayLoginView(ApiGatewayLoginView):
     """
     Redirect the user to the appropriate url after login
     """
 
-    def get(
-        self,
-        request,
-        *args,  # noqa: ARG002
-        **kwargs,  # noqa: ARG002
-    ):
-        """
-        GET endpoint for logging a user in.
-        """
-        redirect_url = get_redirect_url(request)
-        user = request.user
-        if (
-            not user.is_anonymous
-            and not user.should_skip_onboarding
-            and request.GET.get("skip_onboarding", "0") == "0"
-        ):
-            params = urlencode({"next": redirect_url})
-            redirect_url = f"{settings.MITXONLINE_NEW_USER_LOGIN_URL}?{params}"
+    def is_first_login(self, request):
+        """Return True if the user still has to go through onboarding"""
+        return not request.user.should_skip_onboarding
 
-            profile, _ = UserProfile.objects.get_or_create(user=user)
-            profile.completed_onboarding = True
-            profile.save()
-        return redirect(redirect_url)
+    def get_onboarding_redirect_url(self, request, onboarding_url, next_url):
+        """Mark onboarding as done, since we only send the user there once"""
+        profile, _ = UserProfile.objects.get_or_create(user=request.user)
+        profile.completed_onboarding = True
+        profile.save()
+        return super().get_onboarding_redirect_url(request, onboarding_url, next_url)
 
 
 class SwitchSessionView(RedirectView):
@@ -209,32 +178,33 @@ class SwitchSessionView(RedirectView):
         return urlunsplit((scheme, netloc, path, merged, fragment))
 
 
-class OpenedxAndApiGatewayLogoutView(RedirectView):
+class OpenedxAndApiGatewayLogoutView(ApiGatewayLogoutView):
     """
-    Custom view to support logout under APISIX
+    Log the user out of MITx Online, Open edX, the gateway and Keycloak
 
     The logical flow is:
-    - http://mitxonline/logout
-      - if `?no_redirect=1` is not passed:
-        - redirect to http://openedx/logout?redirect_url=http://mitxonline/
-          - this page makes iframe requests to http://mitxonline/logout?no_redirect=1
-      - if `?no_redirect=1` is passed:
-        - redirect to http://mitxonline/logout/oidc
+    - http://mitxonline/logout?next=/somewhere
+      - end the Django session
+      - redirect to http://openedx/logout?redirect_url=http://mitxonline/somewhere
+        - this page makes iframe requests to http://mitxonline/logout?no_redirect=1
+    - http://mitxonline/logout?no_redirect=1
+      - if there is a gateway session, redirect to http://mitxonline/logout/oidc
     """
 
-    def get_redirect_url(self, *args, **kwargs):  # noqa: ARG002
-        no_redirect = self.request.GET.get("no_redirect")
+    def get_default_redirect_url(self):
+        """Return the default destination, on this app's own host"""
+        return urljoin(settings.SITE_BASE_URL, super().get_default_redirect_url())
 
-        if no_redirect and no_redirect[0] == "1":
-            # This is openedx's /logout interstitial page calling us in an iframe
-            # so we redirect into the API gatewat logout but ONLY if the user is authenticated
-            if self.request.user.is_authenticated:
-                return urljoin(settings.SITE_BASE_URL, "/logout/oidc")
-            return settings.SITE_BASE_URL
-        else:
-            # Otherwise we need to send them to openedx first
-            params = {"redirect_url": settings.SITE_BASE_URL}
-            return f"{settings.LOGOUT_REDIRECT_URL}?{urlencode(params)}"
+    def get(self, request, *args, **kwargs):
+        """Log the user out and redirect"""
+        if request.GET.get("no_redirect", "").startswith("1"):
+            return super().get(request, *args, **kwargs)
+
+        if request.user.is_authenticated:
+            logout(request)
+        next_url = get_redirect_url(request, default=self.get_default_redirect_url())
+        params = {"redirect_url": urljoin(settings.SITE_BASE_URL, next_url)}
+        return redirect(f"{settings.LOGOUT_REDIRECT_URL}?{urlencode(params)}")
 
 
 @extend_schema(exclude=True)
@@ -265,13 +235,13 @@ class AccountActionStartView(RedirectView):
             redirect_url = self.request.headers.get("referer", settings.SITE_BASE_URL)
             return (
                 redirect_url
-                if url_has_allowed_host_and_scheme(
-                    redirect_url, allowed_hosts=settings.ALLOWED_REDIRECT_HOSTS
-                )
+                if is_safe_redirect_url(self.request, redirect_url)
                 else settings.SITE_BASE_URL
             )
 
-        next_url = get_redirect_url(self.request)
+        next_url = get_redirect_url(
+            self.request, default=settings.MITOL_APIGATEWAY_DEFAULT_POST_LOGIN_DEST
+        )
 
         callback_qs = {
             "next": next_url,
@@ -294,4 +264,6 @@ class AccountActionCallbackView(RedirectView):
 
     def get_redirect_url(self, *args, **kwargs):  # noqa: ARG002
         """Get the redirect url"""
-        return get_redirect_url(self.request)
+        return get_redirect_url(
+            self.request, default=settings.MITOL_APIGATEWAY_DEFAULT_POST_LOGIN_DEST
+        )

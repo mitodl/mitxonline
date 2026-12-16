@@ -22,6 +22,13 @@ def user(db):  # noqa: ARG001
 
 
 @pytest.fixture
+def gateway_client(settings, client):
+    """A test client with the API gateway middleware turned on"""
+    settings.MITOL_APIGATEWAY_DISABLE_MIDDLEWARE = False
+    return client
+
+
+@pytest.fixture
 def staff_user(db):  # noqa: ARG001
     """Staff user fixture"""
     from users.factories import UserFactory  # noqa: PLC0415
