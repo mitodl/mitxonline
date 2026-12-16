@@ -3,12 +3,19 @@
 # then load its bundles in a browser (smoke_bundles.py, which needs
 # `uv run --only-group browser-smoke playwright install chromium`).
 # Usage: smoke-image.sh <image>
+# It leaves a superuser in the database, so point it at a throwaway one.
 # CONTAINER_ENV holds the container's environment as a JSON object. REDIS_URL is
 # separate because the readiness check needs it and the shared CI env does not set it.
 set -euo pipefail
 
 image="$1"
 env_file="$(mktemp)"
+cleanup() {
+	docker rm -f image-smoke >/dev/null 2>&1 || true
+	docker volume rm -f image-smoke-static >/dev/null 2>&1 || true
+	rm -f "$env_file"
+}
+trap cleanup EXIT
 jq -r 'to_entries[] | "\(.key)=\(.value)"' <<<"$CONTAINER_ENV" >"$env_file"
 echo "REDIS_URL=${REDIS_URL}" >>"$env_file"
 
@@ -27,12 +34,6 @@ run "$image" python manage.py createcachetable
 # Against the installed packages in the image, not the runner's.
 run "$image" python manage.py makemigrations --check --dry-run
 
-cleanup() {
-	docker rm -f image-smoke >/dev/null 2>&1 || true
-	docker volume rm -f image-smoke-static >/dev/null 2>&1 || true
-	rm -f "$env_file"
-}
-trap cleanup EXIT
 static_volume="type=volume,source=image-smoke-static,destination=/src/staticfiles"
 # Production's collectstatic init container writes to an emptyDir at STATIC_ROOT.
 run --user root --mount "$static_volume" "$image" chmod 1777 /src/staticfiles
@@ -65,12 +66,17 @@ if [ -z "$ready" ]; then
 	exit 1
 fi
 
-export SMOKE_USERNAME=bundle-smoke
+# A new user each run, so a second run on the same database works.
+SMOKE_USERNAME="bundle-smoke-$(openssl rand -hex 4)"
 SMOKE_PASSWORD="$(openssl rand -hex 16)"
-export SMOKE_PASSWORD
+export SMOKE_USERNAME SMOKE_PASSWORD
+# Playwright's errors can quote the value it was filling in.
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+	echo "::add-mask::$SMOKE_PASSWORD"
+fi
 run --env DJANGO_SUPERUSER_PASSWORD="$SMOKE_PASSWORD" "$image" \
 	python manage.py createsuperuser --noinput \
-	--username "$SMOKE_USERNAME" --email bundle-smoke@example.com --name "Bundle Smoke"
+	--username "$SMOKE_USERNAME" --email "$SMOKE_USERNAME@example.com" --name "Bundle Smoke"
 if ! uv run --only-group browser-smoke \
 	python scripts/test/smoke_bundles.py http://localhost:8013; then
 	docker logs image-smoke

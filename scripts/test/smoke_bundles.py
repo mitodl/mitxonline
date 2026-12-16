@@ -17,6 +17,8 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect, sync_playwright
 
 TIMEOUT_MS = 30_000
+# How long a page gets to throw while rendering its last API response.
+SETTLE_MS = 500
 
 
 @contextmanager
@@ -29,17 +31,30 @@ def checked_page(context, base_url):
 
     def on_console(message):
         # Chromium logs every failed request here, including the blocked
-        # third-party ones. on_response covers the ones that matter.
-        if message.type == "error" and "Failed to load resource" not in message.text:
+        # third-party ones. on_response and on_request_failed cover ours.
+        # Django's own admin scripts aren't ours to fix: RelatedObjectLookups.js
+        # adds an `unload` listener, which Chromium reports as an error.
+        if (
+            message.type == "error"
+            and "Failed to load resource" not in message.text
+            and not message.location["url"].startswith(f"{base_url}/static/admin/")
+        ):
             problems.append(f"console error: {message.text}")
 
     def on_response(response):
-        if urlsplit(response.url).path.startswith("/static/") and not response.ok:
+        is_static = urlsplit(response.url).path.startswith("/static/")
+        if response.status >= 500 or (is_static and not response.ok):  # noqa: PLR2004
             problems.append(f"{response.status} for {response.url}")
+
+    def on_request_failed(request):
+        # A dropped or truncated response, which never reaches on_response.
+        if request.url.startswith(f"{base_url}/static/"):
+            problems.append(f"{request.failure} for {request.url}")
 
     page.on("pageerror", lambda error: problems.append(f"uncaught: {error.stack}"))
     page.on("console", on_console)
     page.on("response", on_response)
+    page.on("requestfailed", on_request_failed)
     # Fonts and analytics: a third party's outage shouldn't fail the build.
     page.route(
         lambda url: not url.startswith((base_url, "data:", "blob:")),
@@ -47,6 +62,9 @@ def checked_page(context, base_url):
     )
     try:
         yield page
+        # The elements asserted on render before the API responses arrive.
+        page.wait_for_load_state("networkidle")
+        page.wait_for_timeout(SETTLE_MS)
     except (AssertionError, PlaywrightError) as error:
         # An uncaught error is usually why the expected element never appeared.
         raise AssertionError("\n".join([f"{page.url}: {error}", *problems])) from error
@@ -61,7 +79,7 @@ def check_public_site(context, base_url):
         page.goto(f"{base_url}/catalog/")
         expect(page.get_by_role("heading", name="MITx Online Catalog")).to_be_visible()
 
-    # index.html drops the server-rendered header, so load a page that keeps it.
+    # index.html leaves out the `header` bundle, so load a page that has it.
     with checked_page(context, base_url) as page:
         page.goto(f"{base_url}/smoke-test-no-such-page/")
         expect(page.locator("#header header.site-header")).to_be_visible()
@@ -83,8 +101,8 @@ def check_staff_dashboard_login_redirect(context, base_url):
         raise AssertionError(message)
 
 
-def check_staff_dashboard(context, base_url):
-    """The staff dashboard's `main` bundle, signed in."""
+def sign_in(context, base_url):
+    """Sign the context in through the Django admin."""
     page = context.new_page()
     page.goto(f"{base_url}/admin/login/")
     page.fill("#id_username", os.environ["SMOKE_USERNAME"])
@@ -93,13 +111,33 @@ def check_staff_dashboard(context, base_url):
     expect(page.locator("#logout-form")).to_be_attached()
     page.close()
 
+
+def check_requirements_editor(context, base_url):
+    """The `requirementsAdmin` bundle, on the Program admin form."""
+    sign_in(context, base_url)
+    with checked_page(context, base_url) as page:
+        page.goto(f"{base_url}/admin/courses/program/add/")
+        expect(
+            page.locator(".program-requirements-field .editor-container > *").first
+        ).to_be_visible()
+
+
+def check_staff_dashboard(context, base_url):
+    """The staff dashboard's `main` bundle, signed in."""
+    sign_in(context, base_url)
     with checked_page(context, base_url) as page:
         page.goto(f"{base_url}/staff-dashboard/")
         expect(
             page.get_by_role("heading", name="MITx Online Staff Dashboard")
         ).to_be_visible()
         # Through the router and the data provider, not only the first render.
-        page.get_by_role("menuitem", name="Discounts").click()
+        with page.expect_response(
+            lambda response: urlsplit(response.url).path.endswith("/discounts/")
+        ) as discounts:
+            page.get_by_role("menuitem", name="Discounts").click()
+        if not discounts.value.ok:
+            message = f"{discounts.value.status} for {discounts.value.url}"
+            raise AssertionError(message)
         expect(page).to_have_url(f"{base_url}/staff-dashboard/discounts")
         expect(page.get_by_role("table")).to_be_visible()
 
@@ -113,6 +151,7 @@ def main():
         browser = playwright.chromium.launch()
         for check in (
             check_public_site,
+            check_requirements_editor,
             check_staff_dashboard_login_redirect,
             check_staff_dashboard,
         ):
