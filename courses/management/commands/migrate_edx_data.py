@@ -29,7 +29,11 @@ from courses.models import (
     ProgramEnrollment,
 )
 from ecommerce.api import fulfill_completed_order
-from ecommerce.constants import ZERO_PAYMENT_DATA
+from ecommerce.constants import (
+    PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
+    REDEMPTION_TYPE_UNLIMITED,
+    ZERO_PAYMENT_DATA,
+)
 from ecommerce.models import Discount, Order, OrderStatus, PendingOrder, Product
 from openedx.api import repair_faulty_edx_user
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
@@ -1395,6 +1399,38 @@ class Command(BaseCommand):
                 )
             )
 
+    @staticmethod
+    def _migration_discount(options):
+        discount_code = options.get("discount_code")
+        discount = (
+            discount_code
+            and Discount.objects.filter(discount_code=discount_code)
+            .exclude(payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE)
+            .first()
+        )
+        if not discount:
+            msg = f"--platform {options['platform']} needs an existing --discount-code"
+            raise CommandError(msg)
+        # The order path applies a code without the redemption checks, so a
+        # limited code would be used up by the migrated orders.
+        problems = [
+            problem
+            for problem, applies in [
+                (
+                    f"redemption type is {discount.redemption_type}, not unlimited",
+                    discount.redemption_type != REDEMPTION_TYPE_UNLIMITED,
+                ),
+                ("it has max redemptions", bool(discount.max_redemptions)),
+                ("it belongs to a B2B contract", discount.b2b_contract_id is not None),
+                ("it is not valid now", not discount.valid_now()),
+            ]
+            if applies
+        ]
+        if problems:
+            msg = f"Discount code {discount_code} cannot be used: {', '.join(problems)}"
+            raise CommandError(msg)
+        return discount
+
     def _migrate_enrollments(self, conn, options):  # noqa: C901, PLR0915
         """
         Migrate the edX future enrollments from edX to MITx Online. Create Orders for the verified enrollments.
@@ -1416,15 +1452,11 @@ class Command(BaseCommand):
         )
         code_discount = None
         if source_filter:
-            query += f" AND {source_filter} AND migration_status = 'new'"
-            discount_code = options.get("discount_code")
-            code_discount = (
-                discount_code
-                and Discount.objects.filter(discount_code=discount_code).first()
+            query += (
+                f" AND {source_filter} AND migration_status = 'new'"
+                " AND courserunenrollment_is_active = true"
             )
-            if not code_discount:
-                msg = f"--platform {options['platform']} needs an existing --discount-code"
-                raise CommandError(msg)
+            code_discount = self._migration_discount(options)
         courserun_filter, params = self._courserun_filter(options)
         if courserun_filter:
             query += f" AND {courserun_filter}"
@@ -1436,6 +1468,7 @@ class Command(BaseCommand):
 
         total_enrollments = 0
         total_orders = 0
+        total_ended = 0
         repaired_user_ids = set()
 
         GENDER_MAP = {label: code for code, label in GENDER_CHOICES}
@@ -1446,6 +1479,17 @@ class Command(BaseCommand):
                 break
 
             rows = [dict(zip(columns, r)) for r in results]
+            if source_filter:
+                # Unlike the edxorg table, the platform tables also hold
+                # enrollments in runs that have ended
+                ended_run_ids = set(
+                    CourseRun.objects.filter(
+                        id__in={row["courserun_id"] for row in rows},
+                        end_date__lt=now_in_utc(),
+                    ).values_list("id", flat=True)
+                )
+                total_ended += sum(row["courserun_id"] in ended_run_ids for row in rows)
+                rows = [row for row in rows if row["courserun_id"] not in ended_run_ids]
 
             verified_rows = [
                 row
@@ -1480,7 +1524,6 @@ class Command(BaseCommand):
                 ).values_list("user_id", "run_id", "enrollment_mode")
             }
 
-            self._upgrade_enrollment_modes(verified_rows, existing_enrollments)
             # Only bulk-create non-verified enrollments here. Verified enrollments
             # are created atomically inside each order's transaction.atomic() block via
             # fulfill_completed_order → create_run_enrollments. Creating them here
@@ -1524,6 +1567,18 @@ class Command(BaseCommand):
                     lines__purchased_content_type_id=courserun_ct_id,
                     lines__purchased_object_id__in=verified_courserun_ids,
                 ).values_list("purchaser_id", "lines__purchased_object_id")
+            )
+            # Fulfillment upgrades the enrollment of each new order. Upgrade here
+            # only rows that already have an order, so a failed order leaves the
+            # enrollment as it was.
+            self._upgrade_enrollment_modes(
+                [
+                    row
+                    for row in verified_rows
+                    if (row["user_mitxonline_id"], row["courserun_id"])
+                    in existing_fulfilled_order_pairs
+                ],
+                existing_enrollments,
             )
 
             id_row_lookup = {
@@ -1606,6 +1661,12 @@ class Command(BaseCommand):
                         )
                     )
 
+        if total_ended:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"Skipped {total_ended} enrollments in runs that have ended"
+                )
+            )
         self.stdout.write(
             self.style.SUCCESS(
                 f"Enrollment migration complete: "

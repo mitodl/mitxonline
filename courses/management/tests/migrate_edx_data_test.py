@@ -2,7 +2,7 @@
 
 import json
 import ssl
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
 
@@ -11,6 +11,7 @@ import pytest
 import reversion
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from mitol.common.utils.datetime import now_in_utc
 
 from cms.factories import CourseIndexPageFactory, SignatoryPageFactory
 from cms.models import CourseIndexPage
@@ -43,11 +44,13 @@ from ecommerce.constants import (
     DISCOUNT_TYPE_PERCENT_OFF,
 )
 from ecommerce.factories import (
+    OneTimeDiscountFactory,
     ProductFactory,
+    SetLimitDiscountFactory,
     UnlimitedUseDiscountFactory,
 )
 from ecommerce.models import Order, OrderStatus
-from openedx.constants import EDX_ENROLLMENT_VERIFIED_MODE
+from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
 from users.factories import UserFactory
 from users.models import LegalAddress, User, UserProfile
 
@@ -896,6 +899,7 @@ def test_platform_enrollments_read_new_rows_of_the_platform():
     assert f"{MIGRATION_SCHEMA}.mitxonline_migration_course_enrollments " in query
     assert query.endswith(
         "AND source = 'xpro' AND migration_status = 'new' "
+        "AND courserunenrollment_is_active = true "
         "AND courserun_readable_id IN (%s)"
     )
     assert params == ["course-v1:xPRO+A+1T2020"]
@@ -909,6 +913,32 @@ def test_platform_enrollments_need_an_existing_discount_code(discount_code):
     with pytest.raises(CommandError, match="needs an existing --discount-code"):
         Command(stdout=StringIO())._migrate_enrollments(  # noqa: SLF001
             conn, {"platform": "xpro", "discount_code": discount_code}
+        )
+
+    assert conn.executed == []
+
+
+@pytest.mark.parametrize(
+    ("make_discount", "error"),
+    [
+        (OneTimeDiscountFactory.create, "redemption type is one-time"),
+        (SetLimitDiscountFactory.create, "it has max redemptions"),
+        (
+            lambda: UnlimitedUseDiscountFactory.create(
+                activation_date=now_in_utc() + timedelta(days=1)
+            ),
+            "it is not valid now",
+        ),
+    ],
+)
+def test_platform_enrollments_reject_limited_discount_codes(make_discount, error):
+    """The order path does not check redemptions, so a limited code is refused"""
+    conn = FakeConnection(columns=[], rows=[])
+    discount = make_discount()
+
+    with pytest.raises(CommandError, match=error):
+        Command(stdout=StringIO())._migrate_enrollments(  # noqa: SLF001
+            conn, {"platform": "xpro", "discount_code": discount.discount_code}
         )
 
     assert conn.executed == []
@@ -967,6 +997,56 @@ def test_platform_enrollments_create_only_free_orders(xpro_enrollment_rows, amou
     assert set(enrollments.values_list("user_id", "enrollment_mode")) == {
         (user.id, EDX_ENROLLMENT_VERIFIED_MODE) for user in users
     }
+
+
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize("amount", [100, 50])
+def test_platform_enrollments_upgrade_only_with_an_order(xpro_enrollment_rows, amount):
+    """An audit enrollment becomes verified only when its order is fulfilled"""
+    run, users, conn = xpro_enrollment_rows
+    for user in users:
+        CourseRunEnrollmentFactory.create(
+            user=user, run=run, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+        )
+    discount = UnlimitedUseDiscountFactory.create(
+        discount_type=DISCOUNT_TYPE_PERCENT_OFF, amount=amount
+    )
+
+    Command(stdout=StringIO())._migrate_enrollments(  # noqa: SLF001
+        conn, {"platform": "xpro", "discount_code": discount.discount_code}
+    )
+
+    expected_mode = (
+        EDX_ENROLLMENT_VERIFIED_MODE if amount == 100 else EDX_ENROLLMENT_AUDIT_MODE
+    )
+    assert set(
+        CourseRunEnrollment.objects.filter(run=run).values_list(
+            "user_id", "enrollment_mode"
+        )
+    ) == {(user.id, expected_mode) for user in users}
+
+
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize("has_ended", [True, False])
+def test_platform_enrollments_skip_runs_that_have_ended(
+    xpro_enrollment_rows, has_ended
+):
+    """The platform tables also hold enrollments in ended runs, which get no order"""
+    run, users, conn = xpro_enrollment_rows
+    run.end_date = now_in_utc() - timedelta(hours=1) if has_ended else None
+    run.save()
+
+    stdout = StringIO()
+    Command(stdout=stdout)._migrate_enrollments(  # noqa: SLF001
+        conn, {"platform": "xpro", "discount_code": _free_discount().discount_code}
+    )
+
+    orders = Order.objects.filter(purchaser__in=users)
+    assert orders.count() == (0 if has_ended else 2)
+    assert CourseRunEnrollment.objects.filter(run=run).exists() is not has_ended
+    assert ("Skipped 2 enrollments in runs that have ended" in stdout.getvalue()) is (
+        has_ended
+    )
 
 
 @pytest.mark.parametrize("has_matching_signatory", [True, False])
