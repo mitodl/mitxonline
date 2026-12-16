@@ -12,6 +12,18 @@
       "matchManagers": ["pre-commit"],
       "matchPackageNames": ["mitol-drf-lint"],
       "enabled": true
+    },
+    {
+      "description": "Stay on the Valkey series ElastiCache runs. Move this together with engine_version in ol-infrastructure's mitxonline application.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["valkey/valkey"],
+      "allowedVersions": "/^7\\.2\\.\\d+$/"
+    },
+    {
+      "description": "Stay on the Postgres major RDS runs. Move this together with engine_major_version in ol-infrastructure's mitxonline application.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["postgres"],
+      "allowedVersions": "/^15\\.\\d+$/"
     }
   ]
 }
