@@ -30,7 +30,9 @@ from main.views import (
     create_account_redirect,
     dashboard,
     index,
+    learner_record,
     refine,
+    shared_learner_record,
     staff_dashboard_signin_redirect_to_site_signin,
 )
 
@@ -74,7 +76,12 @@ urlpatterns = [
     re_path(r"^cart/.*", index, name="cart"),
     re_path(r"^orders/history/.*", index, name="order-history"),
     re_path(r"^orders/receipt/.*", index, name="order-receipt"),
-    re_path(r"^records/.*", index, {"noindex": True}, name="learner-records"),
+    path(
+        "records/shared/<uuid:share_uuid>/",
+        shared_learner_record,
+        name="shared-learner-record",
+    ),
+    path("records/<int:program_id>/", learner_record, name="learner-record"),
     re_path(r"^catalog/", index, name="catalog"),
     path("api/instructor/<int:pk>/", instructor_page, name="cms_instructor_page"),
     # Wagtail

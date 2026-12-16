@@ -13,7 +13,7 @@ from courses.messages import (
 )
 from courses.models import CourseRun
 from main import features
-from main.settings import SITE_BASE_URL
+from main.utils import get_learn_base_url
 
 log = logging.getLogger()
 
@@ -91,7 +91,7 @@ def send_partner_school_sharing_message(learner_record):
             recipients = [learner_record.partner_school.email]
         context = {
             "learner_record": learner_record,
-            "record_link": f"{SITE_BASE_URL}/records/shared/{learner_record.share_uuid}",
+            "record_link": f"{get_learn_base_url()}/records/shared/{learner_record.share_uuid}",
         }
         with get_message_sender(PartnerSchoolSharingMessage) as sender:
             for recipient in recipients:

@@ -65,31 +65,30 @@ def test_dashboard_redirects_to_learn(settings, user_kind):
     assert response.url == settings.MIT_LEARN_DASHBOARD_URL
 
 
+def test_learner_record_redirects_to_learn(settings):
+    """A learner's program record is permanently redirected to MIT Learn."""
+    response = Client().get("/records/42/?a=1", follow=False)
+
+    assert response.status_code == 301
+    assert response.url == f"{settings.MIT_LEARN_BASE_URL}/records/42?a=1"
+
+
+def test_shared_learner_record_redirects_to_learn(settings):
+    """A shared record link, as already sent to partner schools, redirects to Learn."""
+    share_uuid = "6f1c1d0e-0f0e-4a5e-9c7a-2f6f1c0d9b11"
+
+    response = Client().get(f"/records/shared/{share_uuid}/", follow=False)
+
+    assert response.status_code == 301
+    assert response.url == f"{settings.MIT_LEARN_BASE_URL}/records/shared/{share_uuid}"
+
+
 def test_dashboard_redirect_preserves_query_params(settings):
     """Query parameters are forwarded to the learn dashboard redirect URL."""
     response = Client().get("/dashboard/?a=1&b=2", follow=False)
 
     assert response.status_code == 301
     assert response.url == f"{settings.MIT_LEARN_DASHBOARD_URL}?a=1&b=2"
-
-
-@pytest.mark.parametrize(
-    ("path", "expect_noindex"),
-    [
-        ("/records/", True),
-        ("/records/programs/some-uuid/", True),
-        ("/cart/", False),
-    ],
-)
-def test_noindex_meta_on_learner_records(client, settings, path, expect_noindex):
-    """Learner records pages should include a noindex meta tag, even in production."""
-    settings.ENVIRONMENT = "production"  # Other envs always have noindex
-    response = client.get(path)
-    content = response.content.decode()
-    if expect_noindex:
-        assert '<meta name="robots" content="noindex">' in content
-    else:
-        assert '<meta name="robots" content="noindex">' not in content
 
 
 @pytest.mark.parametrize(

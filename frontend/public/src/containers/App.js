@@ -25,7 +25,6 @@ import AccountSettingsPage from "./pages/settings/AccountSettingsPage"
 import CartPage from "./pages/checkout/CartPage"
 import OrderHistory from "./pages/checkout/OrderHistory"
 import OrderReceiptPage from "./pages/checkout/OrderReceiptPage"
-import LearnerRecordsPage from "./pages/records/LearnerRecordsPage"
 import CatalogPage from "./pages/CatalogPage"
 
 import type { Match, Location } from "react-router"
@@ -92,20 +91,6 @@ export class App extends React.Component<Props, void> {
     )
   }
 
-  isLearnerRecordsPage() {
-    const { match, location } = this.props
-    return (
-      !!matchPath(location.pathname, {
-        path:  urljoin(match.url, String(routes.learnerRecords)),
-        exact: false
-      }) ||
-      !!matchPath(location.pathname, {
-        path:  urljoin(match.url, String(routes.sharedLearnerRecord)),
-        exact: false
-      })
-    )
-  }
-
   render() {
     const { match, currentUser, cartItemsCount, location } = this.props
     if (!currentUser) {
@@ -113,10 +98,7 @@ export class App extends React.Component<Props, void> {
       return <div className="app" />
     }
 
-    const showHeader =
-      !this.isEcomServiceMode() &&
-      !this.isCheckoutRelatedPage() &&
-      !this.isLearnerRecordsPage()
+    const showHeader = !this.isEcomServiceMode() && !this.isCheckoutRelatedPage()
 
     return (
       <div className="app" aria-flowto="notifications-container">
@@ -158,10 +140,6 @@ export class App extends React.Component<Props, void> {
               path={urljoin(match.url, String(routes.cart))}
               component={CartPage}
             />
-            <Route
-              path={urljoin(match.url, String(routes.sharedLearnerRecord))}
-              component={LearnerRecordsPage}
-            />
             <PrivateRoute
               path={urljoin(match.url, String(routes.orderHistory))}
               component={OrderHistory}
@@ -169,10 +147,6 @@ export class App extends React.Component<Props, void> {
             <PrivateRoute
               path={urljoin(match.url, String(routes.orderReceipt))}
               component={OrderReceiptPage}
-            />
-            <PrivateRoute
-              path={urljoin(match.url, String(routes.learnerRecords))}
-              component={LearnerRecordsPage}
             />
             <Route
               path={urljoin(match.url, String(routes.catalogTabByDepartment))}

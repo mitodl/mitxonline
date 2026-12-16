@@ -44,8 +44,5 @@ export const routes = {
       SETTINGS.mit_learn_privacy_url || "https://learn.mit.edu/privacy",
     honorCode:
       SETTINGS.mit_learn_honor_code_url || "https://learn.mit.edu/honor_code"
-  }),
-
-  learnerRecords:      "/records/:program/",
-  sharedLearnerRecord: "/records/shared/:program/"
+  })
 }
