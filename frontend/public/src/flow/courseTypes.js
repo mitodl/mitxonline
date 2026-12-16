@@ -118,8 +118,10 @@ export type LearnerRecordCourse = {
   id: number,
   readable_id: string,
   reqtype: ?string,
+  enrolled: boolean,
   grade: ?LearnerRecordGrade,
-  certificate: ?LearnerRecordCertificate
+  certificate: ?LearnerRecordCertificate,
+  date_earned: ?string
 }
 
 export type LearnerRecordProgram = {

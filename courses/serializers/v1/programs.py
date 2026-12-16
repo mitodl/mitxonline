@@ -246,7 +246,6 @@ class LearnerRecordUserSerializer(serializers.Serializer):
 
     name = serializers.CharField()
     email = serializers.CharField()
-    username = serializers.CharField(allow_null=True)
 
 
 @extend_schema_serializer(component_name="V1LearnerRecordCourse")
@@ -257,8 +256,15 @@ class LearnerRecordCourseSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     readable_id = serializers.CharField()
     reqtype = serializers.CharField()
+    enrolled = serializers.BooleanField(
+        help_text="Whether the learner has an active enrollment in a run of the course"
+    )
     grade = CourseRunGradeSerializer(allow_null=True)
     certificate = CourseRunCertificateSerializer(allow_null=True)
+    date_earned = serializers.DateTimeField(
+        allow_null=True,
+        help_text="When the latest certificate was issued, if the learner has one",
+    )
 
 
 @extend_schema_serializer(component_name="V1LearnerRecordProgram")
@@ -283,7 +289,7 @@ class LearnerRecordSerializer(serializers.Serializer):
     """
 
     user = LearnerRecordUserSerializer(
-        help_text="User information including name, email, and username",
+        help_text="User information including name and email",
     )
     program = LearnerRecordProgramSerializer(
         help_text="Program details including title, readable_id, courses, and requirements",
@@ -312,14 +318,14 @@ class LearnerRecordSerializer(serializers.Serializer):
         course_ids = [course.id for course, _ in program_courses]
 
         # Fetch certificates, verified enrollments and grades for every course in
-        # three queries, then pick per course in Python. Certificates are newest first.
+        # three queries, then pick per course in Python. Certificates are newest issued first.
         certs_by_course = defaultdict(list)
         for cert in (
             models.CourseRunCertificate.objects.filter(
                 user=user, course_run__course__in=course_ids, is_revoked=False
             )
             .select_related("course_run")
-            .order_by("-created_on")
+            .order_by("-issue_date", "-created_on")
         ):
             certs_by_course[cert.course_run.course_id].append(cert)
 
@@ -349,6 +355,12 @@ class LearnerRecordSerializer(serializers.Serializer):
         ):
             grades_by_course[grade.course_run.course_id].append(grade)
 
+        enrolled_course_ids = set(
+            models.CourseRunEnrollment.objects.filter(
+                user=user, run__course__in=course_ids
+            ).values_list("run__course_id", flat=True)
+        )
+
         courses = []
         for course, requirement_type in program_courses:
             fmt_course = {
@@ -356,8 +368,10 @@ class LearnerRecordSerializer(serializers.Serializer):
                 "id": course.id,
                 "readable_id": course.readable_id,
                 "reqtype": requirement_type,
+                "enrolled": course.id in enrolled_course_ids,
                 "grade": None,
                 "certificate": None,
+                "date_earned": None,
             }
             certs = certs_by_course.get(course.id)
             runs_ids = (
@@ -385,6 +399,9 @@ class LearnerRecordSerializer(serializers.Serializer):
                 fmt_course["certificate"] = CourseRunCertificateSerializer(
                     certs[0]
                 ).data
+                fmt_course["date_earned"] = (
+                    serializers.DateTimeField().to_representation(certs[0].issue_date)
+                )
 
             courses.append(fmt_course)
 
@@ -397,7 +414,6 @@ class LearnerRecordSerializer(serializers.Serializer):
             "user": {
                 "name": user.name,
                 "email": user.email,
-                "username": user.edx_username,
             },
             "program": {
                 "title": instance.title,

@@ -311,8 +311,10 @@ export const makeLearnerRecordCourse = (): LearnerRecordCourse => ({
   id:          genCourseId.next().value,
   readable_id: casual.word.concat(genCoursewareId.next().value),
   reqtype:     null,
+  enrolled:    true,
   grade:       casual.coin_flip ? makeLearnerRecordGrade() : null,
-  certificate: casual.coin_flip ? makeLearnerRecordCertificate() : null
+  certificate: casual.coin_flip ? makeLearnerRecordCertificate() : null,
+  date_earned: null
 })
 
 export const makeLearnerRecordProgram = (): LearnerRecordProgram => ({
@@ -328,9 +330,8 @@ export const makePartnerSchool = (): PartnerSchool => ({
 })
 
 export const makeLearnerRecordUser = (): LearnerRecordUser => ({
-  name:     casual.name,
-  email:    casual.email,
-  username: casual.username
+  name:  casual.name,
+  email: casual.email
 })
 
 export const makeRequirementCourseNode = (

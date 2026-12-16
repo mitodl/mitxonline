@@ -1871,7 +1871,7 @@ components:
         user:
           allOf:
           - $ref: '#/components/schemas/V1LearnerRecordUser'
-          description: User information including name, email, and username
+          description: User information including name and email
         program:
           allOf:
           - $ref: '#/components/schemas/V1LearnerRecordProgram'
@@ -1904,6 +1904,10 @@ components:
           type: string
         reqtype:
           type: string
+        enrolled:
+          type: boolean
+          description: Whether the learner has an active enrollment in a run of the
+            course
         grade:
           allOf:
           - $ref: '#/components/schemas/CourseRunGrade'
@@ -1912,8 +1916,16 @@ components:
           allOf:
           - $ref: '#/components/schemas/CourseRunCertificate'
           nullable: true
+        date_earned:
+          type: string
+          format: date-time
+          nullable: true
+          description: When the latest certificate was issued, if the learner has
+            one
       required:
       - certificate
+      - date_earned
+      - enrolled
       - grade
       - id
       - readable_id
@@ -2017,13 +2029,9 @@ components:
           type: string
         email:
           type: string
-        username:
-          type: string
-          nullable: true
       required:
       - email
       - name
-      - username
     V1Program:
       type: object
       description: Program model serializer
