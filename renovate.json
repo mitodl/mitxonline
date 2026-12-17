@@ -8,7 +8,7 @@
   },
   "packageRules": [
     {
-      "description": "Majors wait on the Dependency Dashboard until someone ticks them, so they don't fill the open PR limit and hold back routine updates.",
+      "description": "Majors wait on the Dependency Dashboard until someone ticks them, so an unattended one can't hold one of the ten open PR slots.",
       "matchUpdateTypes": ["major"],
       "dependencyDashboardApproval": true
     },
@@ -19,16 +19,29 @@
       "groupName": "python minor and patch updates"
     },
     {
-      "description": "These need their own testing, and treebeard is capped by wagtail, so one of them would hold up the whole Python group.",
+      "description": "These need their own testing, so one of them would hold up the whole Python group.",
       "matchManagers": ["pep621"],
-      "matchPackageNames": ["authlib", "django-oauth-toolkit", "django-treebeard", "djangorestframework", "wagtail"],
+      "matchPackageNames": ["authlib", "django-oauth-toolkit", "djangorestframework"],
       "groupName": null
     },
     {
-      "description": "Our own packages use the year as their major version. Each keeps its own PR, with no approval, so fixes reach us quickly.",
-      "matchPackageNames": ["edx-api-client", "mitol-**", "@mitodl/**"],
+      "description": "wagtail 7.4 needs a newer django-treebeard than we allow, so it can't be locked without that update.",
+      "matchManagers": ["pep621"],
+      "matchPackageNames": ["django-treebeard", "wagtail"],
+      "groupName": "wagtail"
+    },
+    {
+      "description": "New ruff releases report findings someone has to fix, and the hook and the dev dependency should match.",
+      "matchPackageNames": ["ruff", "astral-sh/ruff-pre-commit"],
+      "groupName": "ruff",
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Our own packages use the year as their major version. Each keeps its own PR, with no approval and no PR limit, so a full queue can't hold back a fix.",
+      "matchPackageNames": ["edx-api-client", "eslint-config-mitodl", "mitol-**", "@mitodl/**"],
       "dependencyDashboardApproval": false,
-      "groupName": null
+      "groupName": null,
+      "prConcurrentLimit": 0
     },
     {
       "description": "Routine runtime npm updates arrive as one PR. The shared preset already groups devDependencies.",
@@ -42,6 +55,12 @@
       "description": "A Python minor is a migration we schedule, and it would hold the Python group for approval.",
       "matchPackageNames": ["python", "mitodl/ol-python-base"],
       "matchUpdateTypes": ["major", "minor"],
+      "dependencyDashboardApproval": true,
+      "groupName": null
+    },
+    {
+      "description": "sanctuary 0.15 drops the multi-argument calls src/lib/sanctuary.js makes, and newer flow-bin reports hundreds of type errors. Either would fail its whole npm group.",
+      "matchPackageNames": ["flow-bin", "sanctuary"],
       "dependencyDashboardApproval": true,
       "groupName": null
     },
