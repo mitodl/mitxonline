@@ -38,7 +38,14 @@
       "dependencyDashboardApproval": true
     },
     {
-      "description": "Our own packages use the year as their major version. Each keeps its own PR, with no approval and no PR limit, so a full queue can't hold back a fix.",
+      "description": "Routine runtime npm updates arrive as one PR. The shared preset already groups devDependencies.",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["dependencies"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "npm minor and patch updates"
+    },
+    {
+      "description": "Our own packages use the year as their major version. Each keeps its own PR, with no approval and no PR limit, so a full queue can't hold back a fix. Keep this after the group rules, which would otherwise set groupName again.",
       "matchPackageNames": ["edx-api-client", "eslint-config-mitodl", "mitol-**", "@mitodl/**"],
       "dependencyDashboardApproval": false,
       "groupName": null,
@@ -46,12 +53,10 @@
       "prHourlyLimit": 0
     },
     {
-      "description": "Routine runtime npm updates arrive as one PR. The shared preset already groups devDependencies.",
-      "matchManagers": ["npm"],
-      "matchDepTypes": ["dependencies"],
-      "matchPackageNames": ["!@mitodl/**"],
-      "matchUpdateTypes": ["minor", "patch"],
-      "groupName": "npm minor and patch updates"
+      "description": "edx-api-client is ours but uses semantic versions, so its majors are breaking changes.",
+      "matchPackageNames": ["edx-api-client"],
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
     },
     {
       "description": "A Python minor is a migration we schedule, and it would hold the Python group for approval.",
