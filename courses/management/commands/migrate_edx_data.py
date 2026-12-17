@@ -1471,6 +1471,7 @@ class Command(BaseCommand):
         total_enrollments = 0
         total_orders = 0
         total_ended = 0
+        total_failed = 0
         repaired_user_ids = set()
 
         GENDER_MAP = {label: code for code, label in GENDER_CHOICES}
@@ -1627,7 +1628,11 @@ class Command(BaseCommand):
                             object_id=row["courserun_id"],
                         ).first()
                     )
-                    discount = discounts.get(row.get("discount_id"), code_discount)
+                    discount = (
+                        code_discount
+                        if source_filter
+                        else discounts.get(row.get("discount_id"))
+                    )
 
                     if not all([user, product]):
                         missing = [
@@ -1657,6 +1662,7 @@ class Command(BaseCommand):
                         total_orders += 1
 
                 except Exception as e:  # noqa: BLE001
+                    total_failed += 1
                     self.stdout.write(
                         self.style.ERROR(
                             f"Failed to create order for enrollment row: {row} error: {e}"
@@ -1672,9 +1678,14 @@ class Command(BaseCommand):
         self.stdout.write(
             self.style.SUCCESS(
                 f"Enrollment migration complete: "
-                f"{total_enrollments} enrollments, {total_orders} orders"
+                f"{total_enrollments} enrollments, {total_orders} orders, "
+                f"{total_failed} failed orders"
             )
         )
+        # The edxorg migration only logs a failed order
+        if source_filter and total_failed:
+            msg = f"{total_failed} orders failed"
+            raise CommandError(msg)
 
     def add_arguments(self, parser) -> None:
         parser.add_argument(

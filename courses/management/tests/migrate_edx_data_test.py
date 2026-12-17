@@ -985,7 +985,7 @@ def xpro_enrollment_rows(mocker):
 @pytest.mark.parametrize("amount", [100, 50])
 def test_platform_enrollments_create_only_free_orders(xpro_enrollment_rows, amount):
     """Each xPRO row gets a fulfilled $0 order with a verified enrollment, and a
-    code that leaves a total above 0 creates neither
+    code that leaves a total above 0 creates neither and fails the command
     """
     run, users, conn = xpro_enrollment_rows
     discount = UnlimitedUseDiscountFactory.create(
@@ -993,14 +993,18 @@ def test_platform_enrollments_create_only_free_orders(xpro_enrollment_rows, amou
     )
 
     stdout = StringIO()
-    Command(stdout=stdout)._migrate_enrollments(  # noqa: SLF001
-        conn, {"platform": "xpro", "discount_code": discount.discount_code}
-    )
+    options = {"platform": "xpro", "discount_code": discount.discount_code}
+    if amount < 100:
+        with pytest.raises(CommandError, match="2 orders failed"):
+            Command(stdout=stdout)._migrate_enrollments(conn, options)  # noqa: SLF001
+    else:
+        Command(stdout=stdout)._migrate_enrollments(conn, options)  # noqa: SLF001
 
     orders = Order.objects.filter(purchaser__in=users)
     enrollments = CourseRunEnrollment.objects.filter(run=run)
     if amount < 100:
         assert stdout.getvalue().count("the order total is 50.00, not 0") == 2
+        assert "0 orders, 2 failed orders" in stdout.getvalue()
         assert not orders.exists()
         assert not enrollments.exists()
         return
@@ -1010,6 +1014,36 @@ def test_platform_enrollments_create_only_free_orders(xpro_enrollment_rows, amou
     assert set(enrollments.values_list("user_id", "enrollment_mode")) == {
         (user.id, EDX_ENROLLMENT_VERIFIED_MODE) for user in users
     }
+
+
+@pytest.mark.skip_nplusone_check
+def test_platform_enrollments_use_only_the_discount_code(xpro_enrollment_rows):
+    """A discount_id in a platform row does not replace --discount-code"""
+    run, users, _ = xpro_enrollment_rows
+    row_discount = _free_discount()
+    conn = FakeConnection(
+        [
+            "user_mitxonline_id",
+            "courserun_id",
+            "courserunenrollment_enrollment_mode",
+            "discount_id",
+        ],
+        [
+            (user.id, run.id, EDX_ENROLLMENT_VERIFIED_MODE, row_discount.id)
+            for user in users
+        ],
+    )
+    code_discount = _free_discount()
+
+    Command(stdout=StringIO())._migrate_enrollments(  # noqa: SLF001
+        conn, {"platform": "xpro", "discount_code": code_discount.discount_code}
+    )
+
+    assert set(
+        Order.objects.filter(purchaser__in=users).values_list(
+            "discounts__redeemed_discount_id", flat=True
+        )
+    ) == {code_discount.id}
 
 
 @pytest.mark.skip_nplusone_check
@@ -1025,9 +1059,12 @@ def test_platform_enrollments_upgrade_only_with_an_order(xpro_enrollment_rows, a
         discount_type=DISCOUNT_TYPE_PERCENT_OFF, amount=amount
     )
 
-    Command(stdout=StringIO())._migrate_enrollments(  # noqa: SLF001
-        conn, {"platform": "xpro", "discount_code": discount.discount_code}
-    )
+    options = {"platform": "xpro", "discount_code": discount.discount_code}
+    if amount < 100:
+        with pytest.raises(CommandError, match="orders failed"):
+            Command(stdout=StringIO())._migrate_enrollments(conn, options)  # noqa: SLF001
+    else:
+        Command(stdout=StringIO())._migrate_enrollments(conn, options)  # noqa: SLF001
 
     expected_mode = (
         EDX_ENROLLMENT_VERIFIED_MODE if amount == 100 else EDX_ENROLLMENT_AUDIT_MODE
