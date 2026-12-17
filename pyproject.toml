@@ -1,6 +1,6 @@
 [project]
 name = "mitxonline"
-version = "2026.12.15.1"
+version = "2026.12.17.1"
 description = "MITx Online"
 authors = [{ name = "MIT ODL" }]
 requires-python = "~=3.11.0"
@@ -402,7 +402,7 @@ DATABASE_URL = { value = "postgres://postgres:postgres@localhost:5432/postgres",
 REDIS_URL = { value = "redis://localhost:6379/4", skip_if_set = true }
 
 [tool.bumpversion]
-current_version = "2026.12.15.1"
+current_version = "2026.12.17.1"
 commit = false
 tag = false
 parse = "(?P<release>(?:[1-9][0-9]{3})\\.(?:1[0-2]|[1-9])\\.(?:3[0-1]|[12][0-9]|[1-9]))\\.(?P<build>\\d+)"
