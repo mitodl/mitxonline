@@ -25,7 +25,7 @@ from courses.constants import (
 )
 from courses.models import Course, CourseRun, Program, ProgramRun
 from ecommerce import models
-from ecommerce.api import establish_basket_for_request
+from ecommerce.api import add_product_to_basket, establish_basket_for_request
 from ecommerce.constants import (
     CYBERSOURCE_CARD_TYPES,
     DISCOUNT_SOURCE_TYPES,
@@ -46,6 +46,7 @@ from ecommerce.models import (
 )
 from ecommerce.serializers import (
     DiscountShapeMixin,
+    UserLocationFieldsMixin,
     discount_is_price_neutral,
 )
 from flexiblepricing.api import determine_courseware_flexible_price_discount
@@ -329,9 +330,9 @@ class BasketItemSerializer(serializers.ModelSerializer):
         # Lock the basket row so concurrent identical POSTs can't both insert.
         with transaction.atomic():
             basket = establish_basket_for_request(request, for_update=True)
-            item = BasketItem.objects.filter(basket=basket, product=product).first()
-            if item is None:
-                item = BasketItem.objects.create(basket=basket, product=product)
+            # Adds through the basket API so the basket hooks run; an item
+            # already in the basket is returned as it is.
+            item, _ = add_product_to_basket(request, basket, product)
 
         return item
 
@@ -369,6 +370,10 @@ class BasketItemSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = models.BasketItem
+        # Adding a product that's already in the basket is fine: the views add
+        # through add_product_to_basket, which updates the existing item. So
+        # drop the validator DRF builds from the (basket, product) constraint.
+        validators = []
         fields = [
             "basket",
             "product",
@@ -379,7 +384,7 @@ class BasketItemSerializer(serializers.ModelSerializer):
         ]
 
 
-class BasketSerializer(serializers.ModelSerializer):
+class BasketSerializer(UserLocationFieldsMixin, serializers.ModelSerializer):
     """Basket model serializer"""
 
     basket_items = serializers.SerializerMethodField()
@@ -397,6 +402,8 @@ class BasketSerializer(serializers.ModelSerializer):
             "id",
             "user",
             "basket_items",
+            "location_country_code",
+            "location_source",
         ]
         model = models.Basket
 
@@ -431,7 +438,7 @@ class BasketItemWithProductSerializer(serializers.ModelSerializer):
         fields = ["basket", "product", "id"]
 
 
-class BasketWithProductSerializer(serializers.ModelSerializer):
+class BasketWithProductSerializer(UserLocationFieldsMixin, serializers.ModelSerializer):
     """Serializer for Basket model with product details"""
 
     basket_items = serializers.SerializerMethodField()
@@ -513,6 +520,8 @@ class BasketWithProductSerializer(serializers.ModelSerializer):
             "total_price",
             "discounted_price",
             "discounts",
+            "location_country_code",
+            "location_source",
         ]
 
 
@@ -628,7 +637,7 @@ class LineSerializer(serializers.ModelSerializer):
         model = models.Line
 
 
-class OrderSerializer(serializers.ModelSerializer):
+class OrderSerializer(UserLocationFieldsMixin, serializers.ModelSerializer):
     lines = serializers.SerializerMethodField()
     discounts = serializers.SerializerMethodField()
     refunds = serializers.SerializerMethodField()
@@ -817,6 +826,8 @@ class OrderSerializer(serializers.ModelSerializer):
             "refund_status",
             "refund_requested_on",
             "refund_reviewed_on",
+            "location_country_code",
+            "location_source",
         ]
         model = models.Order
 

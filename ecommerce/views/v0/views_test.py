@@ -52,6 +52,7 @@ from ecommerce.constants import (
     DiscountApplication,
 )
 from ecommerce.discounts import DiscountType
+from ecommerce.exceptions import ProductBlockedError
 from ecommerce.factories import (
     BasketFactory,
     BasketItemFactory,
@@ -901,6 +902,27 @@ def test_create_basket_with_products_rejects_malformed_body(user_client, payload
     )
 
     assert response.status_code == 400
+
+
+@override_settings(ENABLE_MULTIPLE_CART_ITEMS=False)
+def test_create_basket_with_products_refused_keeps_basket(mocker, user, user_client):
+    """If a hook refuses a product, the basket keeps the items it had."""
+
+    existing = BasketItemFactory.create(basket=BasketFactory.create(user=user))
+    mocker.patch(
+        "ecommerce.api.run_basket_pre_update_hooks", side_effect=ProductBlockedError
+    )
+    product = ProductFactory.create()
+
+    response = user_client.post(
+        reverse("v0:baskets_api-create_with_products"),
+        data={"product_ids": [{"product_id": product.id, "quantity": 1}]},
+        content_type="application/json",
+    )
+
+    assert response.status_code == 451
+    assert response.json()["product"] == product.id
+    assert list(BasketItem.objects.filter(basket__user=user)) == [existing]
 
 
 @pytest.mark.parametrize("discount_code", ["", None], ids=["blank", "null"])
@@ -3032,3 +3054,170 @@ def test_order_receipt_reports_when_a_request_was_decided(user, user_drf_client)
 
     assert receipt["refund_status"] == "denied"
     assert parse_datetime(receipt["refund_reviewed_on"]) == request.updated_on
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_basket_add_records_location(settings, user, user_client, multiple):
+    """Adding a product to the basket records the user's location, and returns it."""
+
+    settings.LOCATION_FORCE_COUNTRY = "IN"
+    product = ProductFactory.create()
+
+    if multiple:
+        resp = user_client.post(
+            reverse("v0:baskets_api-create_with_products"),
+            data={"product_ids": [{"product_id": product.id, "quantity": 1}]},
+            content_type="application/json",
+        )
+    else:
+        resp = user_client.post(
+            reverse(
+                "v0:baskets_api-create_from_product",
+                kwargs={"product_id": product.id},
+            )
+        )
+
+    assert resp.status_code in (200, 201)
+    basket = Basket.objects.get(user=user)
+    assert basket.location_country_code == "IN"
+    assert basket.location_source == "geoip"
+    assert resp.json()["location_country_code"] == "IN"
+    assert resp.json()["location_source"] == "geoip"
+
+
+def test_add_basket_item_to_another_users_basket(user_drf_client, user):
+    """Naming someone else's basket adds the item to the requester's own instead."""
+
+    other_basket = BasketFactory.create()
+    BasketFactory.create(user=user)
+    product = ProductFactory.create()
+
+    resp = user_drf_client.post(
+        reverse("v0:baskets_api-items-list", args=[other_basket.id]),
+        data={"product": product.id, "basket": other_basket.id},
+        follow=True,
+    )
+
+    assert resp.status_code == 201
+    assert other_basket.basket_items.count() == 0
+    other_basket.refresh_from_db()
+    assert other_basket.location_data == []
+    assert BasketItem.objects.filter(basket__user=user, product=product).count() == 1
+
+
+def test_add_basket_item_runs_hooks(mocker, user_drf_client, user):
+    """Adding an item through the v0 items API runs the basket update hooks."""
+
+    pre_hooks = mocker.patch("ecommerce.api.run_basket_pre_update_hooks")
+    post_hooks = mocker.patch("ecommerce.api.run_basket_post_update_hooks")
+    basket = BasketFactory.create(user=user)
+
+    resp = user_drf_client.post(
+        reverse("v0:baskets_api-items-list", args=[basket.id]),
+        data={"product": ProductFactory.create().id},
+        follow=True,
+    )
+
+    assert resp.status_code == 201
+    pre_hooks.assert_called_once()
+    post_hooks.assert_called_once()
+
+
+def test_add_basket_item_keeps_existing_quantity(user_drf_client, user):
+    """Adding a product that's already in the basket doesn't reset its quantity."""
+
+    basket = BasketFactory.create(user=user)
+    item = BasketItemFactory.create(basket=basket, quantity=3)
+
+    resp = user_drf_client.post(
+        reverse("v0:baskets_api-items-list", args=[basket.id]),
+        data={"product": item.product.id, "basket": basket.id},
+        follow=True,
+    )
+
+    assert resp.status_code == 201
+    item.refresh_from_db()
+    assert item.quantity == 3
+    assert basket.basket_items.count() == 1
+
+
+@pytest.mark.parametrize("method", ["put", "patch"])
+def test_update_basket_item_cant_move_it(user_drf_client, user, method):
+    """Naming another basket in an update doesn't move the item there."""
+
+    basket = BasketFactory.create(user=user)
+    item = BasketItemFactory.create(basket=basket)
+    other_basket = BasketFactory.create()
+
+    resp = getattr(user_drf_client, method)(
+        reverse("v0:baskets_api-items-detail", args=[basket.id, item.id]),
+        data={"basket": other_basket.id, "product": item.product.id},
+        format="json",
+    )
+
+    assert resp.status_code == 200
+    item.refresh_from_db()
+    assert item.basket == basket
+    assert other_basket.basket_items.count() == 0
+
+
+@pytest.mark.parametrize("method", ["put", "patch"])
+def test_update_basket_item_product_runs_hooks(mocker, user_drf_client, user, method):
+    """Changing an item's product runs the basket update hooks for the new one."""
+
+    pre_hooks = mocker.patch("ecommerce.views.v0.run_basket_pre_update_hooks")
+    post_hooks = mocker.patch("ecommerce.views.v0.run_basket_post_update_hooks")
+    basket = BasketFactory.create(user=user)
+    item = BasketItemFactory.create(basket=basket)
+    new_product = ProductFactory.create()
+
+    resp = getattr(user_drf_client, method)(
+        reverse("v0:baskets_api-items-detail", args=[basket.id, item.id]),
+        data={"product": new_product.id},
+        format="json",
+    )
+
+    assert resp.status_code == 200
+    item.refresh_from_db()
+    assert item.product == new_product
+    assert pre_hooks.call_args.args[2].product == new_product
+    assert post_hooks.call_args.args[2].basket_item == item
+
+
+def test_update_basket_item_refused_by_hook_keeps_product(
+    mocker, user_drf_client, user
+):
+    """A hook refusing the new product leaves the item as it was."""
+
+    mocker.patch(
+        "ecommerce.views.v0.run_basket_pre_update_hooks",
+        side_effect=ProductBlockedError,
+    )
+    basket = BasketFactory.create(user=user)
+    item = BasketItemFactory.create(basket=basket)
+    original_product = item.product
+
+    with pytest.raises(ProductBlockedError):
+        user_drf_client.patch(
+            reverse("v0:baskets_api-items-detail", args=[basket.id, item.id]),
+            data={"product": ProductFactory.create().id},
+            format="json",
+        )
+
+    item.refresh_from_db()
+    assert item.product == original_product
+
+
+def test_update_basket_item_unchanged(user_drf_client, user):
+    """An update that changes nothing still succeeds."""
+
+    basket = BasketFactory.create(user=user)
+    item = BasketItemFactory.create(basket=basket)
+
+    resp = user_drf_client.put(
+        reverse("v0:baskets_api-items-detail", args=[basket.id, item.id]),
+        data={"basket": basket.id, "product": item.product.id},
+        format="json",
+    )
+
+    assert resp.status_code == 200

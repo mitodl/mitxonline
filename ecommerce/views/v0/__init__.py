@@ -51,6 +51,7 @@ from courses.models import (
 )
 from courses.utils import is_uai_course_run, is_uai_program, is_xpro_course_run
 from ecommerce.api import (
+    add_product_to_basket,
     apply_discount_to_basket,
     establish_basket,
     establish_basket_for_request,
@@ -58,8 +59,11 @@ from ecommerce.api import (
     generate_discount_code,
     get_auto_apply_discounts_for_basket,
     quote_user_price,
+    run_basket_post_update_hooks,
+    run_basket_pre_update_hooks,
 )
-from ecommerce.constants import DiscountApplication
+from ecommerce.constants import BASKET_UPDATE_ADD_ITEM, DiscountApplication
+from ecommerce.dataclasses import BasketUpdate
 from ecommerce.discount_sources import funds_fulfilled_redemption_exists
 from ecommerce.exceptions import ProductBlockedError
 from ecommerce.models import (
@@ -149,6 +153,38 @@ class BasketItemViewSet(ModelViewSet):
             basket__user=self.request.user,
             basket__id=basket_id,
         ).order_by("id")
+
+    def perform_update(self, serializer):
+        """
+        Save the update, running the basket hooks if it changes the item's product.
+
+        Changing the product puts a different product in the basket, so the
+        hooks see it as an addition. The basket itself can't be changed: it's
+        read-only on the serializer, so an item can't be moved to another one.
+        """
+
+        item = serializer.instance
+        product = serializer.validated_data.get("product")
+        if product is None or product == item.product:
+            serializer.save()
+            return
+
+        basket = item.basket
+        run_basket_pre_update_hooks(
+            self.request,
+            basket,
+            BasketUpdate(operation=BASKET_UPDATE_ADD_ITEM, product=product),
+        )
+        serializer.save()
+        run_basket_post_update_hooks(
+            self.request,
+            basket,
+            BasketUpdate(
+                operation=BASKET_UPDATE_ADD_ITEM,
+                product=product,
+                basket_item=serializer.instance,
+            ),
+        )
 
 
 @extend_schema_view(
@@ -298,10 +334,8 @@ def _create_basket_from_product(
             # Don't clear discounts here — the read→delete→reapply logic below
             # already preserves and re-checks them correctly.
 
-        # FUTURE: This is where the basket_add hook was called.
-
-        (_, created) = BasketItem.objects.update_or_create(
-            basket=basket, product=product, defaults={"quantity": quantity}
+        (_, created) = add_product_to_basket(
+            request, basket, product, quantity=quantity
         )
 
         if request.user.is_authenticated:
@@ -482,41 +516,42 @@ def create_basket_with_products(request):
     ]
 
     allow_multiple_items = getattr(settings, "ENABLE_MULTIPLE_CART_ITEMS", False)
-    if not allow_multiple_items:
-        if len(products) > 1:
-            return Response(
-                {"error": "Multiple cart items are not enabled."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        basket.basket_items.all().delete()
-        BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+    if not allow_multiple_items and len(products) > 1:
+        return Response(
+            {"error": "Multiple cart items are not enabled."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
+    # Clearing the basket and adding the products is one change: if a hook
+    # refuses a product, the basket keeps what it had.
     try:
-        for product, quantity in products:
-            # FUTURE: this is where the basket_add hook is called
-            BasketItem.objects.update_or_create(
-                basket=basket, product=product, defaults={"quantity": quantity}
-            )
+        with transaction.atomic():
+            if not allow_multiple_items:
+                basket.basket_items.all().delete()
+                BasketDiscount.objects.filter(redeemed_basket=basket).delete()
 
-            sync_hubspot_cart_add(
-                request.user,
-                product,
-                is_uai=(
-                    is_product_courserun(product)
-                    and is_uai_course_run(product.purchasable_object)
+            for product, quantity in products:
+                add_product_to_basket(request, basket, product, quantity=quantity)
+
+                sync_hubspot_cart_add(
+                    request.user,
+                    product,
+                    is_uai=(
+                        is_product_courserun(product)
+                        and is_uai_course_run(product.purchasable_object)
+                    )
+                    or (
+                        is_product_program(product)
+                        and is_uai_program(product.purchasable_object)
+                    ),
+                    is_xpro=(
+                        is_product_courserun(product)
+                        and is_xpro_course_run(product.purchasable_object)
+                    ),
                 )
-                or (
-                    is_product_program(product)
-                    and is_uai_program(product.purchasable_object)
-                ),
-                is_xpro=(
-                    is_product_courserun(product)
-                    and is_xpro_course_run(product.purchasable_object)
-                ),
-            )
     except ProductBlockedError:
         return Response(
-            {"error": "Product blocked from purchasing.", "product": product},
+            {"error": "Product blocked from purchasing.", "product": product.id},
             status=status.HTTP_451_UNAVAILABLE_FOR_LEGAL_REASONS,
         )
 
