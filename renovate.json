@@ -8,6 +8,58 @@
   },
   "packageRules": [
     {
+      "description": "Majors wait on the Dependency Dashboard until someone ticks them, so they don't fill the open PR limit and hold back routine updates.",
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Routine Python updates arrive as one PR, so CI tests them together.",
+      "matchManagers": ["pep621"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "python minor and patch updates"
+    },
+    {
+      "description": "These need their own testing, and treebeard is capped by wagtail, so one of them would hold up the whole Python group.",
+      "matchManagers": ["pep621"],
+      "matchPackageNames": ["authlib", "django-oauth-toolkit", "django-treebeard", "djangorestframework", "wagtail"],
+      "groupName": null
+    },
+    {
+      "description": "Our own packages use the year as their major version. Each keeps its own PR, with no approval, so fixes reach us quickly.",
+      "matchPackageNames": ["edx-api-client", "mitol-**", "@mitodl/**"],
+      "dependencyDashboardApproval": false,
+      "groupName": null
+    },
+    {
+      "description": "Routine runtime npm updates arrive as one PR. The shared preset already groups devDependencies.",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["dependencies"],
+      "matchPackageNames": ["!@mitodl/**"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "npm minor and patch updates"
+    },
+    {
+      "description": "A Python minor is a migration we schedule, and it would hold the Python group for approval.",
+      "matchPackageNames": ["python", "mitodl/ol-python-base"],
+      "matchUpdateTypes": ["major", "minor"],
+      "dependencyDashboardApproval": true,
+      "groupName": null
+    },
+    {
+      "description": "enzyme needs the cheerio release candidate we pin. Newer versions fail the JS tests.",
+      "matchPackageNames": ["cheerio"],
+      "dependencyDashboardApproval": true,
+      "groupName": null
+    },
+    {
+      "description": "CI runs on the actions it updates, so majors go in the same PR.",
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["action"],
+      "groupName": "github actions",
+      "separateMajorMinor": false,
+      "dependencyDashboardApproval": false
+    },
+    {
       "description": "Keep updating the mitol-drf-lint additional_dependencies pin on the local hook as well as hook revs.",
       "matchManagers": ["pre-commit"],
       "matchPackageNames": ["mitol-drf-lint"],
