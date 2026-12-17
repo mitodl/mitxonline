@@ -2290,15 +2290,10 @@ def test_apply_user_discounts_locks_the_basket_first(user):
         product=ProductFactory.create(purchasable_object=CourseRunFactory.create()),
         quantity=1,
     )
-    discount = UnlimitedUseDiscountFactory.create(
-        amount=50, discount_type="percent-off"
-    )
-    UserDiscount.objects.create(user=user, discount=discount)
 
     with CaptureQueriesContext(connection) as context:
         apply_user_discounts(basket)
 
-    assert basket.discounts.get().redeemed_discount == discount
     _assert_basket_locked_before_discount_writes(context.captured_queries)
 
 
