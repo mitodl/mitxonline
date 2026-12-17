@@ -25,6 +25,7 @@ from courses.constants import (
 )
 from courses.models import Course, CourseRun, Program, ProgramRun
 from ecommerce import models
+from ecommerce.api import add_product_to_basket, establish_basket_for_request
 from ecommerce.constants import (
     CYBERSOURCE_CARD_TYPES,
     DISCOUNT_SOURCE_TYPES,
@@ -325,6 +326,20 @@ class ProductSerializer(BaseProductSerializer):
 
 class BasketItemSerializer(serializers.ModelSerializer):
     """BasketItem model serializer"""
+
+    def create(self, validated_data):
+        """Always add the item to the requester's own basket."""
+
+        request = self.context["request"]
+        product = validated_data.get("product")
+
+        # Adds through the basket API, which takes the basket lock (so
+        # concurrent identical POSTs can't both insert) and runs the basket
+        # hooks. An item already in the basket is returned as it is.
+        basket = establish_basket_for_request(request)
+        item, _ = add_product_to_basket(request, basket, product)
+
+        return item
 
     def update(self, instance, validated_data):
         """Change the item's product, under the basket lock to avoid duplicates."""
@@ -1364,6 +1379,10 @@ class CheckoutErrorSerializer(serializers.Serializer):
             USER_MSG_TYPE_LOCATION_CHANGED,
         ),
     )
+    order_id = serializers.IntegerField(
+        required=False,
+        help_text="With a payment-pending-processing error, the ID of the order being paid for.",
+    )
     location_changed = serializers.BooleanField(
         read_only=True,
         required=False,
@@ -1382,19 +1401,6 @@ class CheckoutErrorSerializer(serializers.Serializer):
             "CS_701 with a profile-incomplete error."
         ),
     )
-
-    class Meta:
-        fields = [
-            "no_checkout",
-            "url",
-            "method",
-            "payload",
-            "order_id",
-            "error",
-            "location_changed",
-            "missing_fields",
-            "reason_code",
-        ]
 
 
 class OrderStatusSerializer(serializers.ModelSerializer):

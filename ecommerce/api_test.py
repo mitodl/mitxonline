@@ -50,7 +50,7 @@ from courses.factories import (
     ProgramEnrollmentFactory,
     ProgramFactory,
 )
-from courses.models import PaidCourseRun
+from courses.models import PaidCourseRun, PaidProgram
 from ecommerce import api as api_module
 from ecommerce.api import (
     ANONYMOUS_BASKET_SESSION_KEY,

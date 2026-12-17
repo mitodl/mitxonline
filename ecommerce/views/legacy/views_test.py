@@ -3,10 +3,9 @@ import operator as op
 import random
 import uuid
 from datetime import datetime, timedelta
-from types import SimpleNamespace
-from urllib.parse import parse_qs, urlparse
 from decimal import Decimal
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import freezegun

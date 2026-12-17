@@ -2220,6 +2220,7 @@ def test_start_checkout_payment_in_progress(mocker, user, user_drf_client):
     assert resp.json() == {
         "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
         "order_id": paid_order.id,
+        "location_changed": False,
     }
     assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
 
@@ -2244,7 +2245,10 @@ def test_start_checkout_payment_error_status(
     resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == expected_status
-    assert resp.json() == {"error": USER_MSG_TYPE_PAYMENT_ERROR}
+    assert resp.json() == {
+        "error": USER_MSG_TYPE_PAYMENT_ERROR,
+        "location_changed": False,
+    }
     assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
 
 
@@ -2266,6 +2270,7 @@ def test_start_checkout_compliance_declined(
     assert resp.status_code == 400
     assert resp.json() == {
         "error": USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
+        "location_changed": False,
         "reason_code": "CS_700",
     }
     assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
@@ -2378,6 +2383,7 @@ def test_start_checkout_with_incomplete_profile(
     assert resp.status_code == 400
     assert resp.json() == {
         "error": USER_MSG_TYPE_PROFILE_INCOMPLETE,
+        "location_changed": False,
         "missing_fields": ["city", "street_address_1"],
         "reason_code": "CS_701",
     }

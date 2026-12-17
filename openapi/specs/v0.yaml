@@ -4386,6 +4386,21 @@ components:
           allOf:
           - $ref: '#/components/schemas/LocationSourceEnum'
           readOnly: true
+        tax_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+        grand_total:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+        taxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaxLine'
+          readOnly: true
         discount_result:
           allOf:
           - $ref: '#/components/schemas/DiscountResultEnum'
@@ -4395,9 +4410,12 @@ components:
       - discount_result
       - discounted_price
       - discounts
+      - grand_total
       - id
       - location_country_code
       - location_source
+      - tax_amount
+      - taxes
       - total_price
     AssignRevokeCodeRequestRequest:
       type: object
@@ -4802,10 +4820,16 @@ components:
         id:
           type: integer
           readOnly: true
+        taxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaxRecord'
+          readOnly: true
       required:
       - basket
       - id
       - product
+      - taxes
     BasketWithProduct:
       type: object
       description: Serializer for Basket model with product details
@@ -5001,10 +5025,17 @@ components:
             * `profile-incomplete` - profile-incomplete
             * `payment-pending-processing` - payment-pending-processing
             * `payment-error` - payment-error
+            * `location-changed` - location-changed
         order_id:
           type: integer
           description: With a payment-pending-processing error, the ID of the order
             being paid for.
+        location_changed:
+          type: boolean
+          readOnly: true
+          default: false
+          description: Set if the tax changed at checkout (e.g. the user was found
+            somewhere else), so they need to review the cart.
         missing_fields:
           type: array
           items:
@@ -5016,6 +5047,7 @@ components:
             error, CS_701 with a profile-incomplete error.'
       required:
       - error
+      - location_changed
     CheckoutPayload:
       type: object
       description: Serializes the payload for the checkout data.
@@ -5044,49 +5076,9 @@ components:
         order_id:
           type: integer
           readOnly: true
-          default: 0
-          description: If the order was automatically completed, the ID of the new
-            order.
-        error:
-          allOf:
-          - $ref: '#/components/schemas/ErrorEnum'
-          readOnly: true
-          description: |-
-            Error message for the order, if there is one.
-
-            * `enroll-blocked` - enroll-blocked
-            * `enroll-compliance-declined` - enroll-compliance-declined
-            * `enroll-duplicated` - enroll-duplicated
-            * `course-non-upgradable` - course-non-upgradable
-            * `discount-invalid` - discount-invalid
-            * `b2b-error-missing-enrollment-code` - b2b-error-missing-enrollment-code
-            * `b2b-invalid-basket` - b2b-invalid-basket
-            * `basket-empty` - basket-empty
-            * `profile-incomplete` - profile-incomplete
-            * `payment-pending-processing` - payment-pending-processing
-            * `payment-error` - payment-error
-            * `location-changed` - location-changed
-        location_changed:
-          type: boolean
-          readOnly: true
-          default: false
-          description: Set if the tax changed at checkout (e.g. the user was found
-            somewhere else), so they need to review the cart.
-        missing_fields:
-          type: array
-          items:
-            type: string
-          readOnly: true
-          description: With a profile-incomplete error, the profile fields to fix.
-        reason_code:
-          type: string
-          readOnly: true
-          nullable: true
-          description: With an enroll-compliance-declined error, the support code
-            (CS_700).
+          description: 'The ID of the order: already fulfilled if no_checkout is set,
+            otherwise pending until the payment goes through.'
       required:
-      - error
-      - location_changed
       - method
       - no_checkout
       - order_id
