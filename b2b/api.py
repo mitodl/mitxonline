@@ -453,7 +453,7 @@ def import_and_create_contract_run(  # noqa: PLR0913
         live (bool): Make the new course run live, and the course if one is created.
         use_specific_course (str|None): Readable ID of a specific course to use as the base course.
         create_depts (bool): Create departments.
-        block_countries (list[str] | None): Country codes to add to the block list for the course.
+        block_countries (list[str] | None): Country names or codes to add to the block list for the course. Only used if the run has to be imported, and then raises ValueError if one isn't recognized.
         create_cms_page (bool): Create a CMS page for the course. Only applies if a course is being created.
         publish_cms_page (bool): Publish the new CMS page. Only takes effect if creating a CMS page.
         include_in_learn_catalog (bool): Set the "include_in_learn_catalog" flag on the new page.

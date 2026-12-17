@@ -2882,28 +2882,31 @@ def import_courserun_from_edx(  # noqa: C901, PLR0913
                     if dept:
                         root_course.departments.add(dept.id)
 
-    # Block before creating the run. If a later step fails, the run is left in
+    # Commit the blocks with the run. If a later step fails, the run is left in
     # place and importing it again skips it, so its blocks would never be added.
-    for country_code in blocked_country_codes:
-        BlockedCountry.objects.get_or_create(course=root_course, country=country_code)
+    with transaction.atomic():
+        for country_code in blocked_country_codes:
+            BlockedCountry.objects.get_or_create(
+                course=root_course, country=country_code
+            )
 
-    new_run = CourseRun.all_objects.create(
-        course=root_course,
-        run_tag=processed_run_key.run,
-        courseware_id=edx_course_run.course_id,
-        start_date=edx_course_run.start,
-        end_date=edx_course_run.end,
-        enrollment_start=edx_course_run.enrollment_start,
-        enrollment_end=edx_course_run.enrollment_end,
-        title=edx_course_run.name,
-        live=live,
-        is_self_paced=edx_course_run.is_self_paced(),
-        is_source_run=is_source_run,
-        language=language,
-        is_primary_language=is_primary_language,
-        variant_industry=variant_industry,
-        variant_length=variant_length,
-    )
+        new_run = CourseRun.all_objects.create(
+            course=root_course,
+            run_tag=processed_run_key.run,
+            courseware_id=edx_course_run.course_id,
+            start_date=edx_course_run.start,
+            end_date=edx_course_run.end,
+            enrollment_start=edx_course_run.enrollment_start,
+            enrollment_end=edx_course_run.enrollment_end,
+            title=edx_course_run.name,
+            live=live,
+            is_self_paced=edx_course_run.is_self_paced(),
+            is_source_run=is_source_run,
+            language=language,
+            is_primary_language=is_primary_language,
+            variant_industry=variant_industry,
+            variant_length=variant_length,
+        )
 
     pull_course_modes(new_run)
 
