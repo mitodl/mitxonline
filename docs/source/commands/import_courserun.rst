@@ -42,6 +42,7 @@ Options
 * ``--live`` - Make the course live. (Default is to set the flag to false.)
 * ``--create-cms-page`` - Attempt to create a basic CMS page for the course, in a similar fashion to ``create_courseware_page``. If this fails (for instance, if the course already has a CMS page), this step will be skipped.
 * ``--price <price>`` - Create (or update) a product for the courserun with the specified price. If the command creates multiple courseruns, this will create a product for each.
+* ``--block_countries <countries>`` - Comma-separated country names or ISO codes to block from enrolling in the course, e.g. ``IR,Cuba``. Use the ISO code for a name that has a comma in it. Nothing is imported if a country isn't recognized.
 * ``--dept <department_name>`` - Specify department(s) assigned to the course object.  If program is specified, all courses associated with the program and imported will have the same department.
 
 Example

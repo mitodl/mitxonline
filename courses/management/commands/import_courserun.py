@@ -22,9 +22,9 @@ from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.core.management import BaseCommand
+from django.core.management import BaseCommand, CommandError
 
-from courses.api import import_courserun_from_edx
+from courses.api import get_country_code, import_courserun_from_edx
 from courses.constants import (
     COURSE_VARIANT_INDUSTRY,
     COURSE_VARIANT_LANGUAGE,
@@ -101,8 +101,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--block_countries",
             type=str,
-            help="Comma separated list of countries to block enrollments. Both Country Name and ISO code are supported",
-            nargs="?",
+            help="Comma separated list of countries to block enrollments. Both Country Name and ISO code are supported. Use the ISO code if the name has a comma in it.",
         )
 
         parser.add_argument(
@@ -191,6 +190,17 @@ class Command(BaseCommand):
             )
             return False
 
+        block_countries = None
+        if kwargs.get("block_countries") is not None:
+            try:
+                block_countries = [
+                    get_country_code(country)
+                    for country in kwargs["block_countries"].split(",")
+                ]
+            except ValueError as e:
+                msg = f"{e}. Nothing was imported."
+                raise CommandError(msg) from e
+
         edx_course_detail = get_edx_api_course_detail_client()
         edx_courses = []
 
@@ -277,7 +287,7 @@ class Command(BaseCommand):
                     live=kwargs.get("live", False),
                     use_specific_course=kwargs.get("use_specific_course"),
                     price=price,
-                    block_countries=kwargs.get("block_countries"),
+                    block_countries=block_countries,
                     departments=kwargs.get("depts"),
                     create_depts=kwargs.get("create_depts", False),
                     create_cms_page=kwargs.get("create_cms_page", False),

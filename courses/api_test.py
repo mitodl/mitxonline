@@ -5711,6 +5711,19 @@ def test_import_courserun_from_edx_calls_pull_course_modes(settings, mocker):
     mocked_pull_course_modes.assert_called_once_with(courserun)
 
 
+def test_import_courserun_from_edx_unknown_blocked_country(mocker):
+    """An unrecognized country should stop the import before anything is created."""
+    edx_client = mocker.patch("courses.api.get_edx_api_course_detail_client")
+
+    with pytest.raises(ValueError, match="Atlantis"):
+        import_courserun_from_edx(
+            course_key="course-v1:MITxT+123.45+2T2022",
+            block_countries=["IR", "Atlantis"],
+        )
+
+    edx_client.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "add_pre_path",
     [

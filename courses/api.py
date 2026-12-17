@@ -2752,6 +2752,21 @@ def generate_openedx_course_url(course_key: str) -> str:
     return parsed_base._replace(path=new_path).geturl()
 
 
+def get_country_code(country: str) -> str:
+    """
+    Get the ISO code for a country name or code, ignoring case.
+
+    Raises ValueError if the country isn't recognized.
+    """
+
+    country = country.strip()
+    code = countries.by_name(country) or country.upper()
+    if code not in countries.countries:
+        msg = f"Unknown country: {country!r}"
+        raise ValueError(msg)
+    return code
+
+
 def import_courserun_from_edx(  # noqa: C901, PLR0913
     course_key: str,
     *,
@@ -2805,7 +2820,7 @@ def import_courserun_from_edx(  # noqa: C901, PLR0913
     - use_specific_course (str|None): Readable ID of a specific course to use as the base course.
     - departments (list[Department | str] | None): Departments to add to the new course. Only required if creating a new course.
     - create_depts (bool): Create departments.
-    - block_countries (list[str] | None): Country codes to add to the block list for the course.
+    - block_countries (list[str] | None): Country names or codes to add to the block list for the course. Raises ValueError, before anything is created, if one isn't recognized.
     - price (Decimal | None): Price for the course product, if any. If no price is set, a product won't be created.
     - create_cms_page (bool): Create a CMS page for the course. Only applies if a course is being created.
     - publish_cms_page (bool): Publish the new CMS page. Only takes effect if creating a CMS page.
@@ -2822,6 +2837,10 @@ def import_courserun_from_edx(  # noqa: C901, PLR0913
 
     if CourseRun.all_objects.filter(courseware_id=course_key).exists():
         return False
+
+    blocked_country_codes = [
+        get_country_code(country) for country in block_countries or []
+    ]
 
     processed_course_key = CourseKey.from_string(course_key)
 
@@ -2908,19 +2927,10 @@ def import_courserun_from_edx(  # noqa: C901, PLR0913
 
             course_product.save()
 
-    if block_countries:
-        for block_country in block_countries:
-            country_code = countries.by_name(block_country)
-            if not country_code:
-                country_name = countries.countries.get(block_country, None)
-                country_code = block_country if country_name else None
-            else:
-                country_name = block_country
-
-            if country_code:
-                BlockedCountry.objects.get_or_create(
-                    course=new_run.course, country=country_code
-                )
+    for country_code in blocked_country_codes:
+        BlockedCountry.objects.get_or_create(
+            course=new_run.course, country=country_code
+        )
 
     return (new_run, course_page, course_product)
 
