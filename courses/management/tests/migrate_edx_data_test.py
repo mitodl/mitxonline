@@ -15,6 +15,7 @@ from mitol.common.utils.datetime import now_in_utc
 
 from cms.factories import CourseIndexPageFactory, SignatoryPageFactory
 from cms.models import CourseIndexPage
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.factories import (
     CourseFactory,
     CourseRunCertificateFactory,
@@ -22,6 +23,8 @@ from courses.factories import (
     CourseRunFactory,
     CourseRunGradeFactory,
     ProgramCertificateFactory,
+    ProgramEnrollmentFactory,
+    ProgramFactory,
 )
 from courses.management.commands import migrate_edx_data
 from courses.management.commands.migrate_edx_data import (
@@ -1097,6 +1100,153 @@ def test_platform_enrollments_skip_runs_that_have_ended(
     assert ("Skipped 2 enrollments in runs that have ended" in stdout.getvalue()) is (
         has_ended
     )
+
+
+@pytest.fixture
+def xpro_program_rows(mocker):
+    """Two users with an xPRO order for a program that has a product"""
+    mocker.patch("hubspot_sync.task_helpers.sync_hubspot_deal")
+    program = ProgramFactory.create()
+    with reversion.create_revision():
+        ProductFactory.create(purchasable_object=program, price=Decimal(100))
+    users = UserFactory.create_batch(2)
+    return (
+        program,
+        users,
+        FakeConnection(
+            ["user_mitxonline_id", "program_id"],
+            [(user.id, program.id) for user in users],
+        ),
+    )
+
+
+@pytest.mark.usefixtures("starrocks_settings")
+def test_program_enrollments_read_ordered_rows_of_runs_not_ended():
+    """Only rows with an order for a program run that has not ended are read"""
+    conn = FakeConnection(columns=[], rows=[])
+
+    Command(stdout=StringIO())._migrate_program_enrollments(  # noqa: SLF001
+        conn,
+        {
+            "platform": "xpro",
+            "discount_code": _free_discount().discount_code,
+            "limit": 5,
+        },
+    )
+
+    [(query, params)] = conn.executed
+    assert f"{MIGRATION_SCHEMA}.mitxonline_migration_program_enrollments " in query
+    assert "source = 'xpro'" in query
+    assert query.endswith(
+        "AND source_order_id IS NOT NULL AND programrun_end_on >= %s LIMIT 5"
+    )
+    assert params[0].startswith(now_in_utc().strftime("%Y-%m-%dT"))
+
+
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize("is_audit", [True, False])
+def test_program_enrollments_create_free_orders_once(
+    mocker, django_capture_on_commit_callbacks, xpro_program_rows, is_audit
+):
+    """Each row gets one fulfilled $0 order and an upgraded enrollment, with no
+    receipt email, and a second run creates nothing
+    """
+    send_receipt = mocker.patch("ecommerce.models.Order.send_ecommerce_order_receipt")
+    program, users, conn = xpro_program_rows
+    if is_audit:
+        for user in users:
+            ProgramEnrollmentFactory.create(
+                user=user, program=program, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+            )
+    options = {"platform": "xpro", "discount_code": _free_discount().discount_code}
+
+    stdout = StringIO()
+    with django_capture_on_commit_callbacks(execute=True):
+        for _ in range(2):
+            Command(stdout=stdout)._migrate_program_enrollments(  # noqa: SLF001
+                conn, options
+            )
+
+    orders = Order.objects.filter(purchaser__in=users)
+    assert sorted(
+        orders.values_list("purchaser_id", "state", "total_price_paid")
+    ) == sorted((user.id, OrderStatus.FULFILLED, Decimal(0)) for user in users)
+    assert set(
+        ProgramEnrollment.objects.filter(program=program).values_list(
+            "user_id", "enrollment_mode"
+        )
+    ) == {(user.id, PROGRAM_ENROLLMENT_UPGRADE_MODE) for user in users}
+    assert "2 orders, 0 already ordered" in stdout.getvalue()
+    assert "0 orders, 2 already ordered" in stdout.getvalue()
+    send_receipt.assert_not_called()
+
+
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize("failure", ["price", "enrollment"])
+def test_program_enrollments_roll_back_failed_orders(
+    mocker, xpro_program_rows, failure
+):
+    """An order that is not free, or whose enrollment fails, changes nothing and
+    fails the command
+    """
+    program, users, conn = xpro_program_rows
+    ProgramEnrollmentFactory.create(
+        user=users[0], program=program, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+    )
+    if failure == "enrollment":
+        mocker.patch("courses.api.create_program_enrollments", return_value=[])
+    discount = UnlimitedUseDiscountFactory.create(
+        discount_type=DISCOUNT_TYPE_PERCENT_OFF,
+        amount=50 if failure == "price" else 100,
+    )
+
+    with pytest.raises(CommandError, match="2 orders failed"):
+        Command(stdout=StringIO())._migrate_program_enrollments(  # noqa: SLF001
+            conn, {"platform": "xpro", "discount_code": discount.discount_code}
+        )
+
+    assert not Order.objects.filter(purchaser__in=users).exists()
+    assert list(
+        ProgramEnrollment.objects.filter(program=program).values_list(
+            "user_id", "enrollment_mode"
+        )
+    ) == [(users[0].id, EDX_ENROLLMENT_AUDIT_MODE)]
+
+
+def test_program_enrollments_dry_run_creates_nothing(xpro_program_rows):
+    """--dry-run only counts the orders"""
+    _, users, conn = xpro_program_rows
+    stdout = StringIO()
+
+    Command(stdout=stdout)._migrate_program_enrollments(  # noqa: SLF001
+        conn,
+        {
+            "platform": "xpro",
+            "discount_code": _free_discount().discount_code,
+            "dry_run": True,
+        },
+    )
+
+    assert "[DRY RUN] Would create 2 orders" in stdout.getvalue()
+    assert not Order.objects.filter(purchaser__in=users).exists()
+    assert not ProgramEnrollment.objects.filter(user__in=users).exists()
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"platform": "edxorg"}, "not available for edxorg"),
+        ({"platform": "xpro", "courserun_readable_ids": "a"}, "not available for prog"),
+    ],
+)
+def test_handle_rejects_unsupported_program_enrollment_options(mocker, options, error):
+    """Options the program migration can't apply are refused before it connects"""
+    connect = mocker.patch.object(Command, "_connect_to_warehouse")
+
+    with pytest.raises(CommandError, match=error):
+        call_command("migrate_edx_data", type="future_program_enrollments", **options)
+
+    connect.assert_not_called()
 
 
 @pytest.mark.parametrize("has_matching_signatory", [True, False])
