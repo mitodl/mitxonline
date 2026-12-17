@@ -177,9 +177,10 @@ def basket_post_update(request, basket, update):
     Run after the contents of a basket change.
 
     Work that depends on the new contents of the basket belongs here, such
-    as (later) checking that the basket's discounts still apply and
-    calculating tax. Some callers apply automatic discounts after this hook
-    runs.
+    as (later) checking that the basket's discounts still apply. Tax isn't
+    worked out here: it depends on prices and rates that change while a basket
+    sits, so the cart endpoints and checkout do it (see assess_basket_tax).
+    Some callers apply automatic discounts after this hook runs.
 
     Return values are ignored.
 

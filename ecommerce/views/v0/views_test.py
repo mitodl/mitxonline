@@ -66,6 +66,7 @@ from ecommerce.factories import (
     ProgramProductFactory,
     TransactionFactory,
     UnlimitedUseDiscountFactory,
+    locate_test_basket,
     make_paid_amount_off_offer,
     make_purchase,
 )
@@ -82,6 +83,7 @@ from ecommerce.models import (
     OrderStatus,
     RefundRequest,
     RefundRequestStatus,
+    TaxRate,
     UserDiscount,
 )
 from ecommerce.serializers import (
@@ -142,6 +144,7 @@ def create_basket(user, products):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(
         product=products[random.randrange(0, len(products))],  # noqa: S311
@@ -159,6 +162,7 @@ def create_basket_with_product(user, product):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(product=product, basket=basket, quantity=1)
     basket_item.save()
@@ -416,6 +420,191 @@ def test_get_basket(user_drf_client, user, purchasable_object_factory, expected_
     assert item["basket"] == basket.id
     assert item["product"]["purchasable_object"]["type"] == expected_type
     assert_matches_openapi_response(resp, "/api/v0/baskets/{id}/", "get")
+
+
+def test_get_basket_taxes_the_basket_as_the_user_is_now(
+    user_drf_client, user, taxed_locale
+):
+    """
+    Viewing the cart works out its tax at today's rate, however long the basket
+    has been sitting.
+    """
+    basket = BasketFactory.create(user=user)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    url = reverse("v0:baskets_api-detail", args=[basket.id])
+
+    resp = user_drf_client.get(url)
+
+    assert resp.json()["tax_amount"] == "18.00"
+    assert resp.json()["grand_total"] == "118.00"
+    assert_matches_openapi_response(resp, "/api/v0/baskets/{id}/", "get")
+
+    taxed_locale.tax_rate = Decimal(20)
+    taxed_locale.save()
+
+    resp = user_drf_client.get(url)
+
+    assert resp.json()["tax_amount"] == "20.00"
+    assert resp.json()["grand_total"] == "120.00"
+
+
+def test_get_basket_survives_an_unversioned_rate(user_drf_client, user, taxed_locale):
+    """
+    A rate changed without a revision doesn't break reading the cart: it shows
+    what was last assessed. Checkout is where it's refused.
+    """
+    basket = BasketFactory.create(user=user)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    url = reverse("v0:baskets_api-detail", args=[basket.id])
+    assert user_drf_client.get(url).json()["tax_amount"] == "18.00"
+    TaxRate.objects.filter(pk=taxed_locale.pk).update(tax_rate=Decimal(20))
+
+    resp = user_drf_client.get(url)
+
+    assert resp.status_code == 200
+    assert resp.json()["tax_amount"] == "18.00"
+
+
+def test_create_basket_from_product_survives_an_unversioned_rate(
+    user_drf_client, user, taxed_locale
+):
+    """The item is added, and the answer is a cart, when the rate can't be assessed."""
+    TaxRate.objects.filter(pk=taxed_locale.pk).update(tax_rate=Decimal(20))
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+
+    resp = user_drf_client.post(
+        reverse("v0:baskets_api-create_from_product", args=[product.id])
+    )
+
+    assert resp.status_code == 201
+    assert BasketItem.objects.filter(basket__user=user, product=product).exists()
+
+
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize("endpoint", ["list", "create_with_products", "add_discount"])
+def test_cart_endpoints_survive_an_unversioned_rate(
+    user_drf_client, user, taxed_locale, endpoint
+):
+    """
+    Every endpoint that answers with a cart shows it, rather than failing,
+    when the rate can't be assessed.
+    """
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    TaxRate.objects.filter(pk=taxed_locale.pk).update(tax_rate=Decimal(20))
+    if endpoint == "list":
+        BasketItemFactory.create(
+            basket=BasketFactory.create(user=user), product=product
+        )
+        resp = user_drf_client.get(reverse("v0:baskets_api-list"))
+    elif endpoint == "create_with_products":
+        resp = user_drf_client.post(
+            reverse("v0:baskets_api-create_with_products"),
+            data={"product_ids": [{"product_id": product.id, "quantity": 1}]},
+            format="json",
+        )
+    else:
+        BasketItemFactory.create(
+            basket=BasketFactory.create(user=user), product=product
+        )
+        discount = DiscountFactory.create()
+        resp = user_drf_client.post(
+            f"{reverse('v0:baskets_api-add_discount')}"
+            f"?discount_code={discount.discount_code}"
+        )
+
+    assert resp.status_code == 200
+
+
+def test_create_basket_with_products_taxes_the_basket(user_drf_client, taxed_locale):
+    """Creating a basket from several products answers with it taxed."""
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+
+    resp = user_drf_client.post(
+        reverse("v0:baskets_api-create_with_products"),
+        data={"product_ids": [{"product_id": product.id, "quantity": 1}]},
+        format="json",
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["tax_amount"] == "18.00"
+    assert resp.json()["grand_total"] == "118.00"
+
+
+@pytest.mark.parametrize("endpoint", ["create_from_product", "create_with_products"])
+def test_basket_checkout_redirect_assesses_the_tax_first(
+    user_client, user, taxed_locale, endpoint
+):
+    """
+    Going straight to checkout records the tax the user is charged as the one
+    they were shown, so the first checkout isn't sent back to the cart.
+    """
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    if endpoint == "create_from_product":
+        url = reverse("v0:baskets_api-create_from_product", args=[product.id])
+        data = {"checkout": True}
+    else:
+        url = reverse("v0:baskets_api-create_with_products")
+        data = {
+            "product_ids": [{"product_id": product.id, "quantity": 1}],
+            "checkout": True,
+        }
+
+    resp = user_client.post(url, data=data, content_type="application/json")
+
+    assert resp.status_code == 302
+    basket = Basket.objects.get(user=user)
+    assert basket.tax_rate_version_id == taxed_locale.current_version.pk
+
+
+@pytest.mark.skip_nplusone_check
+def test_list_baskets_taxes_the_basket(user_drf_client, user, taxed_locale):
+    """The basket list is taxed like a single basket."""
+    basket = BasketFactory.create(user=user)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+
+    resp = user_drf_client.get(reverse("v0:baskets_api-list"))
+
+    assert [b["tax_amount"] for b in resp.json()] == ["18.00"]
+
+
+def test_create_basket_from_product_taxes_the_basket(user_drf_client, taxed_locale):
+    """Adding a product answers with the basket as it would be charged."""
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+
+    resp = user_drf_client.post(
+        reverse("v0:baskets_api-create_from_product", args=[product.id])
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["tax_amount"] == "18.00"
+    assert resp.json()["grand_total"] == "118.00"
+
+
+def test_add_discount_taxes_the_discounted_price(user_drf_client, user, taxed_locale):
+    """A discount code's response taxes the price after the discount."""
+    basket = BasketFactory.create(user=user)
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    BasketItemFactory.create(basket=basket, product=product)
+    discount = UnlimitedUseDiscountFactory.create(
+        amount=50, discount_type=DISCOUNT_TYPE_PERCENT_OFF
+    )
+
+    resp = _post_discount_code(user_drf_client, discount.discount_code)
+
+    assert resp.json()["tax_amount"] == "9.00"
+    assert resp.json()["grand_total"] == "59.00"
 
 
 def test_get_basket_course_without_cms_page(user_drf_client, user):
@@ -723,7 +912,10 @@ def test_add_discount_to_basket(
 
     resp = _post_discount_code(user_drf_client, new_discount.discount_code)
 
-    select_for_update_spy.assert_called_once()
+    # Three locks, all in this one transaction: establishing the basket, deciding
+    # the discount (apply_discount_to_basket), and assessing the tax for the
+    # response. Dropping the lock around the decision would make it two.
+    assert select_for_update_spy.call_count == 3
     assert resp.status_code == 200
     assert resp.json()["discount_result"] == expected
     assert_drf_json_equal(
@@ -2028,6 +2220,7 @@ def test_start_checkout_payment_in_progress(mocker, user, user_drf_client):
     assert resp.json() == {
         "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
         "order_id": paid_order.id,
+        "location_changed": False,
     }
     assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
 
@@ -2052,7 +2245,10 @@ def test_start_checkout_payment_error_status(
     resp = user_drf_client.post(reverse("v0:baskets_api-checkout"))
 
     assert resp.status_code == expected_status
-    assert resp.json() == {"error": USER_MSG_TYPE_PAYMENT_ERROR}
+    assert resp.json() == {
+        "error": USER_MSG_TYPE_PAYMENT_ERROR,
+        "location_changed": False,
+    }
     assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
 
 
@@ -2074,6 +2270,7 @@ def test_start_checkout_compliance_declined(
     assert resp.status_code == 400
     assert resp.json() == {
         "error": USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
+        "location_changed": False,
         "reason_code": "CS_700",
     }
     assert_matches_openapi_response(resp, "/api/v0/baskets/checkout/", "post")
@@ -2186,6 +2383,7 @@ def test_start_checkout_with_incomplete_profile(
     assert resp.status_code == 400
     assert resp.json() == {
         "error": USER_MSG_TYPE_PROFILE_INCOMPLETE,
+        "location_changed": False,
         "missing_fields": ["city", "street_address_1"],
         "reason_code": "CS_701",
     }
@@ -2343,8 +2541,9 @@ def test_order_history_retrieve(user, user_drf_client):
 # serializer reads the run and its course, both of which that prefetch loads.
 QUERIES_PER_ADDITIONAL_ORDER = 0
 
-# What one request costs before any order is serialized.
-FIXED_QUERIES_PER_PAGE = 6
+# What one request costs before any order is serialized. (One of these is the
+# prefetch of the lines' tax records.)
+FIXED_QUERIES_PER_PAGE = 7
 
 
 def _create_order_with_line(user, product_factory=ProductFactory):
@@ -3088,7 +3287,7 @@ def test_basket_add_records_location(settings, user, user_client, multiple):
 def test_add_basket_item_to_another_users_basket(user_drf_client, user):
     """Naming someone else's basket adds the item to the requester's own instead."""
 
-    other_basket = BasketFactory.create()
+    other_basket = BasketFactory.create(located=False)
     BasketFactory.create(user=user)
     product = ProductFactory.create()
 
@@ -3221,3 +3420,26 @@ def test_update_basket_item_unchanged(user_drf_client, user):
     )
 
     assert resp.status_code == 200
+
+
+def test_basket_response_includes_tax(user, user_client, taxed_locale):
+    """The basket API returns the tax on each item and in total."""
+
+    product = ProductFactory.create(price=Decimal("100.00"))
+
+    resp = user_client.post(
+        reverse("v0:baskets_api-create_from_product", kwargs={"product_id": product.id})
+    )
+
+    data = resp.json()
+    assert Decimal(data["discounted_price"]) == Decimal("100.00")
+    # Decimal strings, as the schema says, not JSON numbers.
+    assert data["tax_amount"] == "18.00"
+    assert data["grand_total"] == "118.00"
+    assert len(data["taxes"]) == 1
+    assert data["taxes"][0]["tax_rate_name"] == "VAT"
+    assert Decimal(data["taxes"][0]["rate"]) == Decimal(18)
+    assert Decimal(data["taxes"][0]["tax_amount"]) == Decimal("18.00")
+    [item] = data["basket_items"]
+    assert Decimal(item["taxes"][0]["tax_amount"]) == Decimal("18.00")
+    assert item["taxes"][0]["tax_rate_name"] == "VAT"

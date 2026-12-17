@@ -3,7 +3,7 @@
 import contextlib
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode, urljoin
@@ -114,6 +114,7 @@ from ecommerce.models import (
     Basket,
     BasketDiscount,
     BasketItem,
+    BasketItemTax,
     Discount,
     DiscountProduct,
     DiscountRedemption,
@@ -133,6 +134,12 @@ from ecommerce.tasks import (
     expire_cancelled_stripe_checkout,
     perform_downgrade_from_order,
 )
+from ecommerce.tax import (
+    TaxRateVersionError,
+    calculate_tax_from_version,
+    current_version_for_rate,
+    get_tax_determination_for_locations,
+)
 from flexiblepricing.api import determine_courseware_flexible_price_discount
 from hubspot_sync.task_helpers import sync_hubspot_cart_add, sync_hubspot_deal
 from location.constants import GEOLOCATION_TYPE_NONE
@@ -140,6 +147,7 @@ from main import features
 from main.constants import (
     USER_MSG_TYPE_B2B_ERROR_MISSING_ENROLLMENT_CODE,
     USER_MSG_TYPE_B2B_INVALID_BASKET,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
 )
@@ -411,9 +419,6 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
         else:
             gateway_type = settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
 
-    if basket_location_is_stale(basket):
-        locate_basket(request, basket)
-
     # Anything fulfilled from here on got past the preflight duplicate checks.
     checkout_started_on = now_in_utc()
 
@@ -428,7 +433,15 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     if preflight_error:
         return preflight_error
 
-    order = PendingOrder.create_from_basket(basket, gateway_type=gateway_type)
+    # Work out the tax now, on the final prices (pre-flight can change the
+    # basket's discounts). Hold the basket lock from here until the order is
+    # created, so another request can't re-tax the basket while its tax is
+    # copied into the order. If the tax is not what the cart last showed, the
+    # user goes back to the cart to see it: the new tax is saved as what they
+    # were shown, so their next try goes through.
+    order, error_payload = _assess_and_create_order(request, basket, gateway_type)
+    if error_payload:
+        return error_payload
     total_price = 0
 
     ip = get_client_ip(request)[0]
@@ -440,8 +453,11 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
         items=[],
     )
 
-    for line_item in order.lines.all():
+    for line_item in order.lines.prefetch_related("taxes"):
         field_dict = line_item.product_version.field_dict
+        # The gateway takes the line's total tax. CyberSource sends it in its
+        # tax fields; Stripe adds it to the line's price, as inclusive tax.
+        line_tax = line_item.tax_amount
         gateway_order.items.append(
             GatewayCartItem(
                 code=field_dict["content_type_id"],
@@ -449,10 +465,10 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
                 quantity=1,
                 sku=f"{field_dict['content_type_id']}-{field_dict['object_id']}",
                 unitprice=line_item.discounted_price,
-                taxable=0,
+                taxable=line_tax,
             )
         )
-        total_price += line_item.discounted_price
+        total_price += line_item.discounted_price + line_tax
 
     if total_price == 0:
         with transaction.atomic():
@@ -611,50 +627,53 @@ def apply_user_discounts(basket):
 
 def _apply_user_discounts_to_basket(basket, user):
     """Apply the user's financial assistance or user-tied discount to the basket."""
-    discount = None
+    with transaction.atomic():
+        # Lock the basket before touching its discounts (see apply_discount_to_basket).
+        lock_basket(basket)
+        discount = None
 
-    BasketDiscount.objects.filter(
-        redeemed_basket=basket,
-        redeemed_discount__payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
-    ).delete()
-    if BasketDiscount.objects.filter(redeemed_basket=basket).count() > 0:
-        return
-
-    # For multiple items, check each item for flexible pricing discounts
-    basket_items = BasketItem.objects.filter(basket=basket)
-    if basket_items.count() == 0:
-        return
-
-    # Use the first item's product for flexible pricing determination
-    # This maintains backward compatibility while supporting multiple items
-    product = basket_items.first().product
-    flexible_price_discount = determine_courseware_flexible_price_discount(
-        product, user
-    )
-    if flexible_price_discount:
-        discount = flexible_price_discount
-    else:
-        user_discount = UserDiscount.objects.filter(user=user).first()
-        if user_discount:
-            discount = user_discount.discount
-
-    if discount:
-        basket_products = basket.get_products()
-        # check for product specificity in the discount
-        if not check_discount_for_products(
-            discount, basket, basket_products
-        ) or not discount.is_redeemable_by(user, basket_products):
+        BasketDiscount.objects.filter(
+            redeemed_basket=basket,
+            redeemed_discount__payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
+        ).delete()
+        if BasketDiscount.objects.filter(redeemed_basket=basket).count() > 0:
             return
 
-        bd = BasketDiscount(
-            redeemed_basket=basket,
-            redemption_date=now_in_utc(),
-            redeemed_by=user,
-            redeemed_discount=discount,
-        )
-        bd.save()
+        # For multiple items, check each item for flexible pricing discounts
+        basket_items = BasketItem.objects.filter(basket=basket)
+        if basket_items.count() == 0:
+            return
 
-    return
+        # Use the first item's product for flexible pricing determination
+        # This maintains backward compatibility while supporting multiple items
+        product = basket_items.first().product
+        flexible_price_discount = determine_courseware_flexible_price_discount(
+            product, user
+        )
+        if flexible_price_discount:
+            discount = flexible_price_discount
+        else:
+            user_discount = UserDiscount.objects.filter(user=user).first()
+            if user_discount:
+                discount = user_discount.discount
+
+        if discount:
+            basket_products = basket.get_products()
+            # check for product specificity in the discount
+            if not check_discount_for_products(
+                discount, basket, basket_products
+            ) or not discount.is_redeemable_by(user, basket_products):
+                return
+
+            bd = BasketDiscount(
+                redeemed_basket=basket,
+                redemption_date=now_in_utc(),
+                redeemed_by=user,
+                redeemed_discount=discount,
+            )
+            bd.save()
+
+        return
 
 
 def fulfill_completed_order(
@@ -670,8 +689,14 @@ def fulfill_completed_order(
     )
     sync_hubspot_deal(order)
 
-    if basket and basket.compare_to_order(order):
-        basket.delete()
+    if basket:
+        # Lock the basket before deleting it. The delete cascades to the items
+        # first, while an add locks the basket and then its item; taking the
+        # locks in opposite orders could deadlock with a concurrent add.
+        with transaction.atomic():
+            lock_basket(basket)
+            if basket.compare_to_order(order):
+                basket.delete()
 
 
 def get_order_from_cybersource_payment_response(request):
@@ -823,27 +848,62 @@ def run_basket_post_update_hooks(request, basket, update: BasketUpdate):
     )
 
 
-def locate_basket(request, basket: Basket):
+def _request_user_locations(request, basket: Basket):
+    """
+    Look up where the request's user is, once per request.
+
+    The location can't change within a request, so a request that adds several
+    products, or adds one and then works out the tax, looks the user up once;
+    each locate_basket then saves that result under the lock it holds. Keyed
+    by user too, since claiming a basket gives it one (and so a profile to
+    look at).
+
+    Returns:
+    - list|None: the user's locations, or None if the lookup failed (a GeoIP
+      table with duplicate rows, say)
+    """
+
+    # location.api imports users.models, which pulls in ecommerce models.
+    from location.api import determine_user_location  # noqa: PLC0415
+
+    cache = request.__dict__.setdefault("_user_locations", {})
+    key = request.user.pk
+    if key not in cache:
+        try:
+            # A savepoint, so a database error in the lookup doesn't leave the
+            # caller's transaction aborted.
+            with transaction.atomic():
+                cache[key] = determine_user_location(request)
+        except Exception:  # noqa: BLE001
+            log.warning(
+                "Couldn't determine the location for basket %s",
+                basket.id,
+                exc_info=True,
+            )
+            cache[key] = None
+    return cache[key]
+
+
+def locate_basket(request, basket: Basket) -> None:
     """
     Determine where the user is and record it on their basket.
 
-    Nothing acts on the location yet, so a failed lookup (a GeoIP table with
-    duplicate rows, say) records no location rather than stopping the caller.
+    A failed lookup (a GeoIP table with duplicate rows, say) doesn't stop the
+    caller. A basket that was never located records no location, so the user
+    isn't taxed: tax is only charged where we can tell the user is. A basket
+    that was located keeps the location it has.
 
     Args:
     - request (HttpRequest): the current request
     - basket (Basket): the basket to locate
     """
 
-    # location.api imports users.models, which pulls in ecommerce models.
-    from location.api import determine_user_location  # noqa: PLC0415
-
-    try:
-        locations = determine_user_location(request)
-    except Exception:  # noqa: BLE001
-        log.warning(
-            "Couldn't determine the location for basket %s", basket.id, exc_info=True
-        )
+    locations = _request_user_locations(request, basket)
+    if locations is None:
+        if basket.location_determined_on is not None:
+            # Keep where the user was last found, rather than flip to
+            # "nowhere" (and to a different tax) because of a failed lookup.
+            return
         locations = []
 
     basket.set_location(locations)
@@ -860,23 +920,98 @@ def locate_basket(request, basket: Basket):
     )
 
 
-def basket_location_is_stale(basket: Basket) -> bool:
+def basket_location_key(basket: Basket) -> tuple:
     """
-    Whether the basket's location is too old (or too empty) to check out with.
+    Where the basket's location says the user is, for telling if it changed.
 
-    Checkout runs no basket hooks, so a basket filled before locations were
-    recorded, or left sitting a while, would otherwise carry an old location
-    onto its order.
+    Leaves out when the location was determined and the IP it came from, which
+    change without the user moving.
     """
 
-    if (
-        basket.location_source == GEOLOCATION_TYPE_NONE
-        or basket.location_determined_on is None
+    return (
+        basket.location_country_code,
+        basket.location_source,
+        tuple(
+            sorted(
+                (location.country_code or "", location.lookup_type)
+                for location in basket.user_locations
+            )
+        ),
+    )
+
+
+def basket_charges_user(basket: Basket) -> bool:
+    """Whether checking the basket out would charge the user anything."""
+
+    items = list(basket.basket_items.select_related("product"))
+    for item in items:
+        # The item's discounted price reads its basket; reuse this one.
+        item.basket = basket
+    return any(item.discounted_price > 0 for item in items)
+
+
+def _assess_and_create_order(request, basket: Basket, gateway_type):
+    """
+    Assess the basket's tax and create the pending order, under the basket lock.
+
+    Returns:
+    - tuple[PendingOrder|None, dict|None]: the order, or None and the checkout
+      error payload when checkout can't go ahead
+    """
+
+    try:
+        with transaction.atomic():
+            shown_tax = assess_basket_tax(request, basket)
+            if tax_error := _checkout_tax_error(basket, shown_tax):
+                return None, tax_error
+
+            return (
+                PendingOrder.create_from_basket(basket, gateway_type=gateway_type),
+                None,
+            )
+    except TaxRateVersionError:
+        # A rate we can't tax on must stop the sale, with the same "try again
+        # later" answer as any other checkout we can't offer.
+        log.exception(
+            "Checkout refused for basket %s: couldn't assess its tax", basket.id
+        )
+        return None, {
+            "checkout_unavailable": True,
+            "error": USER_MSG_TYPE_PAYMENT_ERROR,
+        }
+
+
+def _checkout_tax_error(basket: Basket, expected_tax_version_id: int | None):
+    """
+    The checkout error for a basket taxed differently than the user was shown.
+
+    The user was shown the tax at expected_tax_version_id (None for no tax). A
+    move that leaves that as it was, such as one between two countries that
+    aren't taxed, needs no second look at the cart. A different tax needs one
+    even if it comes to the same amount, so the user sees which tax they're
+    charged. A basket that costs nothing has no tax to get wrong.
+
+    Returns:
+    - dict|None: the error payload, or None if checkout can go on
+    """
+
+    if basket.tax_rate_version_id == expected_tax_version_id or not basket_charges_user(
+        basket
     ):
-        return True
+        return None
 
-    max_age = timedelta(hours=settings.ECOMMERCE_BASKET_LOCATION_MAX_AGE_HOURS)
-    return now_in_utc() - basket.location_determined_on > max_age
+    log.info(
+        "Basket %s tax changed at checkout from version %s to %s "
+        "(location now %s); back to the cart",
+        basket.id,
+        expected_tax_version_id,
+        basket.tax_rate_version_id,
+        basket_location_key(basket),
+    )
+    return {
+        "location_changed": True,
+        "error": USER_MSG_TYPE_LOCATION_CHANGED,
+    }
 
 
 def add_product_to_basket(
@@ -909,34 +1044,197 @@ def add_product_to_basket(
     - tuple[BasketItem, bool]: the item, and whether it was newly created
     """
 
-    run_basket_pre_update_hooks(
-        request,
-        basket,
-        BasketUpdate(operation=BASKET_UPDATE_ADD_ITEM, product=product),
-    )
-
     defaults = {}
     if quantity is not None:
         defaults["quantity"] = quantity
     if b2b_contract is not None:
         defaults["b2b_contract"] = b2b_contract
 
-    item, created = BasketItem.objects.update_or_create(
-        basket=basket,
-        product=product,
-        defaults=defaults,
-        create_defaults={"quantity": 1, **defaults},
-    )
+    # Concurrent adds to the same basket take turns, hooks and all.
+    with transaction.atomic():
+        # Another request may have moved the basket since it was loaded. Reload
+        # the saved location, so that if the lookup fails the location hook
+        # keeps the saved one rather than this instance's stale copy.
+        lock_basket(basket, refresh_location=True)
 
-    run_basket_post_update_hooks(
-        request,
-        basket,
-        BasketUpdate(
-            operation=BASKET_UPDATE_ADD_ITEM, product=product, basket_item=item
-        ),
-    )
+        run_basket_pre_update_hooks(
+            request,
+            basket,
+            BasketUpdate(operation=BASKET_UPDATE_ADD_ITEM, product=product),
+        )
+
+        item, created = BasketItem.objects.update_or_create(
+            basket=basket,
+            product=product,
+            defaults=defaults,
+            create_defaults={"quantity": 1, **defaults},
+        )
+
+        run_basket_post_update_hooks(
+            request,
+            basket,
+            BasketUpdate(
+                operation=BASKET_UPDATE_ADD_ITEM, product=product, basket_item=item
+            ),
+        )
 
     return item, created
+
+
+def lock_basket(basket: Basket, *, refresh_location: bool = False):
+    """
+    Lock the basket's row until the end of the current transaction.
+
+    Serializes changes to what's derived from the basket (such as its tax), so
+    concurrent requests for the same basket take turns. Must be called inside
+    a transaction; taking the lock again in the same transaction is a no-op.
+
+    Kwargs:
+    - refresh_location (bool): also reload the basket's location fields from
+      the locked row, in case another request saved a new location while this
+      one waited for the lock
+    """
+
+    if not refresh_location:
+        Basket.objects.select_for_update().filter(pk=basket.pk).values_list(
+            "pk", flat=True
+        ).first()
+        return
+
+    location = (
+        Basket.objects.select_for_update()
+        .filter(pk=basket.pk)
+        .values(*basket.LOCATION_FIELDS, *basket.TAX_DECISION_FIELDS)
+        .first()
+    )
+    for field, value in (location or {}).items():
+        setattr(basket, field, value)
+
+
+def assess_basket_tax(request, basket: Basket) -> int | None:
+    """
+    Work out the tax on each item in the basket, replacing what was there.
+
+    Whether the user is taxed comes from where the user is now (the basket is
+    located again, once per request) and the "tax" LocationFlags. Each item is
+    taxed on its discounted price, at the rates and rules in force now.
+
+    This runs where the basket is read as a whole, rather than when it
+    changes: the cart endpoints and checkout. A basket can live a long time,
+    and its tax can change while it does, so the tax is worked out when the
+    user is about to see or pay it.
+
+    What was assessed is kept with the basket as what the user was last shown:
+    the tax records point at the versions of the TaxRate and LocationFlag that
+    were applied (the flag shows which rule was applied to the user), and
+    Basket.tax_assessed_on says that an assessment was made, even if it was
+    "not taxed". Checkout compares its own assessment with the one before it,
+    and sends the user back to the cart if the tax changed.
+
+    Args:
+    - request (HttpRequest): the current request
+    - basket (Basket): the basket to tax
+
+    Returns:
+    - int|None: the ID of the TaxRate version the basket was taxed at before
+      this (None if it wasn't taxed). This is what the database held, which
+      is the cart the user last loaded unless another tab changed the basket
+      since; the comparison can't tell the difference.
+    """
+
+    with transaction.atomic():
+        # Two requests replacing the same basket's tax at once could each
+        # delete and then insert, leaving both sets; checkout would copy both
+        # into the order. Every tax writer takes the basket lock first.
+        # The location and the shown tax may have been saved by another
+        # request while this one waited for the lock.
+        lock_basket(basket, refresh_location=True)
+        shown_tax = basket.tax_rate_version_id
+
+        locate_basket(request, basket)
+
+        tax_rate = None
+        rate_version = flag_version = None
+        determination = get_tax_determination_for_locations(basket.user_locations)
+        if determination is not None:
+            tax_rate = determination.tax_rate
+            # The rate is read under the lock, so a change made while this
+            # request waited for it is the one used. A rate with no version,
+            # or changed without a revision, raises TaxRateVersionError, as
+            # calculate_tax does.
+            try:
+                rate_version = current_version_for_rate(tax_rate)
+            except TaxRateVersionError:
+                # A basket that costs nothing has no tax to get wrong, so a
+                # rate we can't tax on mustn't block it (free B2B and
+                # verified-program enrollments); it's left untaxed.
+                if basket_charges_user(basket):
+                    raise
+                log.warning(
+                    "Basket %s costs nothing; skipping its unassessable tax rate",
+                    basket.id,
+                )
+                tax_rate = None
+            else:
+                flag_version = determination.location_flag_version
+
+        basket.tax_assessed_on = now_in_utc()
+        basket.tax_rate_version = rate_version
+        basket.tax_location_flag_version = flag_version
+        basket.save(
+            update_fields=[
+                "tax_assessed_on",
+                "tax_rate_version",
+                "tax_location_flag_version",
+            ]
+        )
+
+        BasketItemTax.objects.filter(basket_item__basket=basket).delete()
+
+        if rate_version is not None:
+            for item in basket.basket_items.select_related("product"):
+                # The item's discounted price reads its basket; reuse this one.
+                item.basket = basket
+                calculated = replace(
+                    calculate_tax_from_version(
+                        item.discounted_price, rate_version, tax_rate=tax_rate
+                    ),
+                    location_flag_version=flag_version,
+                )
+                BasketItemTax.objects.create(
+                    basket_item=item, **BasketItemTax.fields_from(calculated)
+                )
+
+    return shown_tax
+
+
+def assess_basket_tax_for_display(request, basket: Basket) -> None:
+    """
+    Assess the basket's tax where the user is only looking at the cart.
+
+    A rate that can't be taxed on (no version, or changed without a revision)
+    must stop checkout, but it shouldn't break every cart read in that
+    country. Here the failure is logged and the cart shows what was last
+    assessed; checkout calls assess_basket_tax itself and still refuses.
+    """
+
+    try:
+        assess_basket_tax(request, basket)
+    except TaxRateVersionError:
+        log.exception(
+            "Couldn't assess the tax on basket %s; showing the last assessment",
+            basket.id,
+        )
+        # The rollback undid what was saved, but not what locate_basket set on
+        # this instance; reload so the cart's location matches its tax.
+        basket.refresh_from_db(
+            fields=[
+                *basket.LOCATION_FIELDS,
+                "tax_assessed_on",
+                "tax_rate_version",
+                "tax_location_flag_version",
+            ]
+        )
 
 
 ANONYMOUS_BASKET_SESSION_KEY = "anonymous_basket_id"
@@ -2455,48 +2753,55 @@ def apply_discount_to_basket(
         NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3,
         CONTRACT_CODE_KEPT if it failed bullet 4.
     """
-    if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
-        return DiscountApplication.NOT_VALID
 
-    if (
-        basket.discounts.filter(
-            redeemed_discount__b2b_contract__in=basket.basket_items.values(
-                "b2b_contract"
+    with transaction.atomic():
+        # Lock the basket before reading or writing its discounts. Tax
+        # assessment and fulfillment take it before touching the discounts, so
+        # taking it after the discount row could deadlock with them.
+        lock_basket(basket)
+
+        if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
+            return DiscountApplication.NOT_VALID
+
+        if (
+            basket.discounts.filter(
+                redeemed_discount__b2b_contract__in=basket.basket_items.values(
+                    "b2b_contract"
+                )
             )
+            .exclude(redeemed_discount__b2b_contract=discount.b2b_contract_id)
+            .exists()
+        ):
+            return DiscountApplication.CONTRACT_CODE_KEPT
+
+        defaults = {
+            "redeemed_discount": discount,
+            "redemption_date": now_in_utc(),
+        }
+
+        if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
+            found_better = False
+
+            for item in basket.basket_items.all():
+                test_price = discount.discount_product(item.product, basket.user)
+                # test_price is a unit price; discounted_price is the line total.
+                if (
+                    test_price is not None
+                    and item.discounted_price >= test_price * item.quantity
+                ):
+                    found_better = True
+                    break
+
+            if not found_better:
+                return DiscountApplication.NOT_BETTER
+
+        BasketDiscount.objects.update_or_create(
+            redeemed_by=basket.user,
+            redeemed_basket=basket,
+            defaults=defaults,
+            create_defaults=defaults,
         )
-        .exclude(redeemed_discount__b2b_contract=discount.b2b_contract_id)
-        .exists()
-    ):
-        return DiscountApplication.CONTRACT_CODE_KEPT
-
-    defaults = {
-        "redeemed_discount": discount,
-        "redemption_date": now_in_utc(),
-    }
-
-    if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
-        found_better = False
-
-        for item in basket.basket_items.all():
-            test_price = discount.discount_product(item.product, basket.user)
-            # test_price is a unit price; discounted_price is the line total.
-            if (
-                test_price is not None
-                and item.discounted_price >= test_price * item.quantity
-            ):
-                found_better = True
-                break
-
-        if not found_better:
-            return DiscountApplication.NOT_BETTER
-
-    BasketDiscount.objects.update_or_create(
-        redeemed_by=basket.user,
-        redeemed_basket=basket,
-        defaults=defaults,
-        create_defaults=defaults,
-    )
-    return DiscountApplication.APPLIED
+        return DiscountApplication.APPLIED
 
 
 def create_verified_program_discount(program):
@@ -2807,8 +3112,11 @@ def create_verified_program_course_run_enrollment(request, courserun, program):
     basket = establish_basket(request)
 
     # Clearing the basket and adding the product is one change: if a hook
-    # refuses the product, the basket keeps what it had.
+    # refuses the product, the basket keeps what it had. Do it under the
+    # basket's lock, so a concurrent change to the basket can't land in between.
     with transaction.atomic():
+        lock_basket(basket)
+
         if basket.basket_items.count() > 0:
             # Stuff in the basket - clear it out first.
             basket.basket_items.all().delete()

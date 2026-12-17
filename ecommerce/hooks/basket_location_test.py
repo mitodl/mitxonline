@@ -45,7 +45,7 @@ def test_basket_location_hook(
     mock_locate = mocker.patch(
         "location.api.determine_user_location", return_value=locations
     )
-    basket = BasketFactory.create(user=user)
+    basket = BasketFactory.create(user=user, located=False)
     request = RequestFactory().get("/")
     request.user = user
 
@@ -93,7 +93,7 @@ def test_basket_location_hook_lookup_error(mocker, user, caplog):
         "location.api.determine_user_location",
         side_effect=RuntimeError("duplicate NetBlock rows"),
     )
-    basket = BasketFactory.create(user=user)
+    basket = BasketFactory.create(user=user, located=False)
     request = RequestFactory().get("/")
     request.user = user
 

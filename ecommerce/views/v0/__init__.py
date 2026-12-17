@@ -53,11 +53,13 @@ from courses.utils import is_uai_course_run, is_uai_program, is_xpro_course_run
 from ecommerce.api import (
     add_product_to_basket,
     apply_discount_to_basket,
+    assess_basket_tax_for_display,
     establish_basket,
     establish_basket_for_request,
     generate_checkout_payload,
     generate_discount_code,
     get_auto_apply_discounts_for_basket,
+    lock_basket,
     quote_user_price,
     run_basket_post_update_hooks,
     run_basket_pre_update_hooks,
@@ -214,6 +216,21 @@ class BasketViewSet(ReadOnlyModelViewSet):
 
         return Basket.objects.filter(user=self.request.user).all()
 
+    def get_object(self):
+        """Return the basket, taxed as the user is now."""
+
+        basket = super().get_object()
+        assess_basket_tax_for_display(self.request, basket)
+        return basket
+
+    def list(self, request, *args, **kwargs):
+        """List the user's baskets, each taxed as the user is now."""
+
+        queryset = self.filter_queryset(self.get_queryset())
+        for basket in queryset:
+            assess_basket_tax_for_display(request, basket)
+        return super().list(request, *args, **kwargs)
+
 
 _AddDiscountErrorSerializer = inline_serializer(
     name="AddDiscountError", fields={"error": serializers.CharField()}
@@ -284,6 +301,7 @@ def add_discount_to_basket(request):
         result = apply_discount_to_basket(basket, discount)
         if result == DiscountApplication.NOT_VALID:
             return not_found
+        assess_basket_tax_for_display(request, basket)
         data = AddDiscountResponseSerializer(
             basket, context={"discount_result": result}
         ).data
@@ -392,6 +410,8 @@ def _create_basket_from_product(
             apply_contract_discounts_to_basket(basket)
 
     basket.refresh_from_db()
+
+    assess_basket_tax_for_display(request, basket)
 
     if checkout:
         return redirect(
@@ -523,9 +543,14 @@ def create_basket_with_products(request):
         )
 
     # Clearing the basket and adding the products is one change: if a hook
-    # refuses a product, the basket keeps what it had.
+    # refuses a product, the basket keeps what it had. Do it under the basket's
+    # lock, so a concurrent change can't land in between, and so the discount
+    # writes take the basket lock before the discount rows (see
+    # apply_discount_to_basket).
     try:
         with transaction.atomic():
+            lock_basket(basket)
+
             if not allow_multiple_items:
                 basket.basket_items.all().delete()
                 BasketDiscount.objects.filter(redeemed_basket=basket).delete()
@@ -549,26 +574,28 @@ def create_basket_with_products(request):
                         and is_xpro_course_run(product.purchasable_object)
                     ),
                 )
+
+            auto_apply_discounts = get_auto_apply_discounts_for_basket(basket.id)
+            for discount in auto_apply_discounts:
+                apply_discount_to_basket(basket, discount, allow_finaid=True)
+
+            if discount_code:
+                try:
+                    discount = Discount.objects.get(discount_code=discount_code)
+                    apply_discount_to_basket(basket, discount)
+                except Discount.DoesNotExist:
+                    pass
+
+            apply_contract_discounts_to_basket(basket)
     except ProductBlockedError:
         return Response(
             {"error": "Product blocked from purchasing.", "product": product.id},
             status=status.HTTP_451_UNAVAILABLE_FOR_LEGAL_REASONS,
         )
 
-    auto_apply_discounts = get_auto_apply_discounts_for_basket(basket.id)
-    for discount in auto_apply_discounts:
-        apply_discount_to_basket(basket, discount, allow_finaid=True)
-
-    if discount_code:
-        try:
-            discount = Discount.objects.get(discount_code=discount_code)
-            apply_discount_to_basket(basket, discount)
-        except Discount.DoesNotExist:
-            pass
-
-    apply_contract_discounts_to_basket(basket)
-
     basket.refresh_from_db()
+
+    assess_basket_tax_for_display(request, basket)
 
     if checkout:
         return redirect("checkout_interstitial_page")
@@ -1164,6 +1191,8 @@ class OrderHistoryViewSet(ReadOnlyModelViewSet):
                     queryset=Line.objects.select_related(
                         "product_version"
                     ).prefetch_related(
+                        # Read by LineSerializer's tax fields.
+                        "taxes",
                         # all_objects: CourseRun.objects hides source runs, and
                         # a run bought before it was flagged as one still has
                         # to resolve, as Django's unfiltered default lookup
@@ -1171,7 +1200,7 @@ class OrderHistoryViewSet(ReadOnlyModelViewSet):
                         GenericPrefetch(
                             "purchased_object",
                             [CourseRun.all_objects.select_related("course")],
-                        )
+                        ),
                     ),
                 ),
             )
@@ -1192,7 +1221,12 @@ class OrderReceiptView(RetrieveAPIView):
 
     def get_queryset(self):
         """Return only the user's orders"""
-        return Order.objects.filter(purchaser=self.request.user).all()
+        return (
+            Order.objects.filter(purchaser=self.request.user)
+            # Read by the serializer's tax fields.
+            .prefetch_related("lines__taxes")
+            .all()
+        )
 
 
 class ReceiptByRunView(LoginRequiredMixin, View):

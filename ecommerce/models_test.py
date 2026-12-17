@@ -702,6 +702,19 @@ def test_pending_order_from_same_product_is_fresh():
     assert first_order.reference_number != second_order.reference_number
 
 
+def test_pending_order_from_product_is_not_taxed(taxed_locale):
+    """create_from_product doesn't tax the order, even where the user would be taxed."""
+    user = UserFactory.create()
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+
+    order = PendingOrder.create_from_product(product, user)
+
+    assert order.total_price_paid == Decimal("100.00")
+    assert order.get_tax_records() == []
+    assert order.lines.get().tax_amount == Decimal("0.00")
+
+
 # A basket can't hold the same product twice (and a purchasable object has one
 # product), so these give _create_with_data the repeats directly.
 
@@ -2489,3 +2502,37 @@ def test_merge_duplicate_basket_items_migration(caplog):
         f"Removing product {conflicting.product.id} from basket "
         f"{agreeing.basket.id} (user {agreeing.basket.user_id})"
     ) in caplog.text
+
+
+def test_create_from_basket_copies_tax(user, taxed_locale):
+    """Order lines are taxed at the basket's rate versions, and the total includes the tax."""
+
+    with reversion.create_revision():
+        product = ProductFactory.create(price=Decimal("100.00"))
+    basket = BasketFactory.create(user=user)
+    item = BasketItem.objects.create(basket=basket, product=product)
+    basket.set_location(
+        [UserCalculatedLocation("IN", GEOLOCATION_TYPE_GEOIP, "1.2.3.4")]
+    )
+    basket.save()
+    from django.test import RequestFactory  # noqa: PLC0415
+
+    from ecommerce.api import assess_basket_tax  # noqa: PLC0415
+
+    request = RequestFactory().get("/")
+    request.user = user
+    assess_basket_tax(request, basket)
+    version = item.taxes.get().tax_rate_version
+
+    # The rate changes before checkout; the order keeps the basket's version.
+    taxed_locale.tax_rate = Decimal(20)
+    taxed_locale.save()
+
+    order = PendingOrder.create_from_basket(basket)
+
+    line_tax = order.lines.get().taxes.get()
+    assert line_tax.tax_rate_version == version
+    assert line_tax.rate == Decimal(18)
+    assert line_tax.tax_amount == Decimal("18.00")
+    assert line_tax.taxable_amount == Decimal("100.00")
+    assert order.total_price_paid == Decimal("118.00")

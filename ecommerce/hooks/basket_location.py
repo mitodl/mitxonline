@@ -2,7 +2,9 @@
 Basket hook that records where the user is.
 
 Runs before each basket change so the location is in place for anything
-that needs it later in the change (tax, blocked-country checks).
+that needs it later in the change (blocked-country checks, say). Tax isn't
+worked out here: the cart endpoints and checkout do that (see
+assess_basket_tax), which also look the user up again.
 """
 
 import pluggy
@@ -21,13 +23,4 @@ class BasketLocation:
         # avoid the cycle.
         from ecommerce.api import locate_basket  # noqa: PLC0415
 
-        # The location can't change within a request, so a request that adds
-        # several products locates the basket once. Keyed by user too, since
-        # claiming a basket gives it one (and so a profile to look at).
-        located = request.__dict__.setdefault("_located_baskets", set())
-        key = (basket.pk, request.user.pk)
-        if key in located:
-            return
-
         locate_basket(request, basket)
-        located.add(key)
