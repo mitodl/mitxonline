@@ -71,6 +71,14 @@ def test_enrollment_code_email(mailgun):
     }
 
 
+def test_enrollment_code_email_quoted_address(mailgun):
+    """Anymail may normalize the address, and Mailgun's id still comes back"""
+    message_id = send_email_helper('"john.doe"@example.com', *CODE_EMAIL_ARGS)
+
+    assert message_id == "abc.123@mail.example.com"
+    assert posted_fields(mailgun)["to"] == ["john.doe@example.com"]
+
+
 def test_enrollment_code_email_rejected(mailgun):
     """A message Mailgun rejects isn't reported as sent"""
     mailgun.status = 400
