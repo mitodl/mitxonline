@@ -32,7 +32,6 @@ from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_STRIPE,
 )
 from mitol.payment_gateway.exceptions import InvalidStripeCheckoutSessionError
-from reversion.models import Version
 
 from b2b.api import (
     get_active_contracts_from_basket_items,
