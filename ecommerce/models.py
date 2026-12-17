@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Iterable  # noqa: TC003
 from dataclasses import dataclass
@@ -45,6 +46,9 @@ from ecommerce.constants import (
     REDEMPTION_TYPES,
     REFERENCE_NUMBER_PREFIX,
     REFUND_WINDOW_DAYS,
+    STRIPE_OBJECT_CHECKOUT_SESSION,
+    STRIPE_PAYMENT_STATUS_PAID,
+    STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
     TRANSACTION_TYPE_PAYMENT,
     TRANSACTION_TYPE_REFUND,
     TRANSACTION_TYPES,
@@ -453,6 +457,37 @@ class Discount(TimestampedModel):
         blank=True,
         help_text="The B2B contract this enrollment code belongs to, if it is one.",
     )
+
+    PROGRAM_DISCOUNT_CODE_PATTERN = re.compile(
+        r"(?P<readable_id>.+)-"
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    )
+
+    @staticmethod
+    def make_program_discount_code(program_readable_id: str) -> str:
+        """
+        Make the code for a program's internal 100%-off discount (see
+        ecommerce.api.create_verified_program_discount).
+
+        The code is the program's readable_id, a dash and a UUID, so
+        program_readable_id_from_code can tell which program it belongs to.
+        """
+        return f"{program_readable_id}-{uuid.uuid4()}"
+
+    @classmethod
+    def program_readable_id_from_code(cls, discount_code: str) -> str | None:
+        """
+        The readable_id in a code make_program_discount_code made, or None
+        if the code doesn't have that form.
+
+        The whole code has to match (the readable_id, then a dash and a UUID,
+        and nothing else), so a hand-made "program-v1:MITx+DEDP-SPRING" code
+        isn't read as belonging to "program-v1:MITx+DEDP". Callers still have
+        to check the readable_id names a real program, and that the discount
+        is internal.
+        """
+        match = cls.PROGRAM_DISCOUNT_CODE_PATTERN.fullmatch(discount_code)
+        return match["readable_id"] if match else None
 
     class Meta:
         # A storage-layer backstop for the row-local clauses of
@@ -920,13 +955,22 @@ class OrderFlow:
         target=OrderStatus.REFUNDED,
         permission=this.is_approver,
     )
-    def refund(self, *, api_response_data: dict | None = None, **kwargs):
+    def refund(
+        self,
+        *,
+        api_response_data: dict | None = None,
+        send_email: bool = True,
+        **kwargs,
+    ):
         """
         Records the refund, and optionally attempts to unenroll the learner from
         the things they bought.
 
         Args:
             api_response_data (dict): In case of API response we will have the response data dictionary
+            send_email (bool): email the learner about the refund. Off when the
+                refund is a side effect of refunding another order, which sends
+                its own email.
             kwargs: Ideally it should have named parameters such as
             1- amount: that was refunded
             2- reason: for refunding the order
@@ -953,8 +997,9 @@ class OrderFlow:
             reason=reason,
         )
 
-        # Queue after commit so the worker can see the refund transaction.
-        transaction.on_commit(lambda: send_order_refund_email.delay(self.order.id))
+        if send_email:
+            # Queue after commit so the worker can see the refund transaction.
+            transaction.on_commit(lambda: send_order_refund_email.delay(self.order.id))
 
         return refund_transaction
 
@@ -1002,10 +1047,37 @@ class OrderFlow:
         if reason:
             transaction_payload["reason"] = reason
 
-        return self.order.transactions.get_or_create(
+        order_transaction, created = self.order.transactions.get_or_create(
             transaction_id=transaction_payload["transaction_id"],
             defaults=transaction_payload,
         )
+
+        if (
+            not created
+            and order_transaction.reason
+            == STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION
+            and payment_data.get("object") == STRIPE_OBJECT_CHECKOUT_SESSION
+        ):
+            # The order is being fulfilled from its CheckoutSession (by the
+            # pending or stale order checks) rather than the webhook event.
+            # That's the session logged at checkout, so it has the same ID.
+            # Keep the paid copy: it has the PaymentIntent or PaymentRecord
+            # that refunds are matched on, and the one from checkout doesn't.
+            order_transaction.data = payment_data
+            update_fields = ["data", "updated_on"]
+            # Only a paid session has an amount to record. The pending order
+            # check also sends the session here when it cancels an order whose
+            # session expired, and nothing was paid for that one. amount_total
+            # is in cents, like the Event's.
+            if (
+                payment_data.get("payment_status") == STRIPE_PAYMENT_STATUS_PAID
+                and payment_data.get("amount_total") is not None
+            ):
+                order_transaction.amount = Decimal(payment_data["amount_total"]) / 100
+                update_fields.append("amount")
+            order_transaction.save(update_fields=update_fields)
+
+        return order_transaction, created
 
     def create_enrollments(self):
         """Create enrollments using the process_transaction_line hook."""
@@ -1289,6 +1361,30 @@ class Order(TimestampedModel):
             for line in self.lines.all()
             if isinstance(line.purchased_object, CourseRun)
         ]
+
+    @property
+    def enrolled_paid_runs(self):
+        """
+        Return the CourseRuns whose enrollments this order's payment covers.
+
+        The order line stays fixed to the run bought at checkout, but the
+        PaidCourseRun moves to the new run on deferral, so both are included.
+        Runs also paid for by another fulfilled order are excluded so a refund
+        doesn't revoke a separately purchased seat.
+        """
+        runs = {run.id: run for run in self.purchased_runs}
+        for paid_run in self.paid_course_runs.select_related("course_run"):
+            runs.setdefault(paid_run.course_run_id, paid_run.course_run)
+        still_paid_run_ids = set(
+            PaidCourseRun.objects.filter(
+                user_id=self.purchaser_id,
+                course_run_id__in=runs,
+                order__state=OrderStatus.FULFILLED,
+            )
+            .exclude(order_id=self.pk)
+            .values_list("course_run_id", flat=True)
+        )
+        return [run for run_id, run in runs.items() if run_id not in still_paid_run_ids]
 
     @property
     def purchased_programs(self):
@@ -1681,17 +1777,6 @@ class Line(TimestampedModel):
         This is a price, not a receipt: an unpaid order still carries a value.
         """
         return self.discounted_unit_price.quantize(Decimal("0.01"))
-
-    def record_b2b_contract(self, contract):
-        """
-        Record the contract this line is bought under and save it.
-
-        Skips the write when the contract is unchanged.
-        """
-        contract_id = contract.id if contract else None
-        if self.b2b_contract_id != contract_id:
-            self.b2b_contract_id = contract_id
-            self.save(update_fields=["b2b_contract", "updated_on"])
 
     def record_discounted_unit_price(self):
         """

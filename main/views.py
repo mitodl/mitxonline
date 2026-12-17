@@ -6,6 +6,7 @@ from django.conf import settings
 from django.contrib.auth.views import redirect_to_login
 from django.http import (
     HttpResponseNotFound,
+    HttpResponseRedirect,
     HttpResponseServerError,
 )
 from django.shortcuts import render
@@ -75,6 +76,20 @@ def cms_signin_redirect_to_site_signin(request):
     # Redirect to /cms/ after login, not to wagtailadmin_home to avoid redirect loops
     cms_url = request.build_absolute_uri("/cms/")
     return redirect_to_login(cms_url, login_url=reverse("gateway-login"))
+
+
+def create_account_redirect(request):
+    """
+    Send the old /create-account/ entry point to the dashboard, through the
+    gateway login when the user isn't signed in. Keycloak handles account
+    creation from its login page.
+    """
+    dashboard_url = reverse("user-dashboard")
+    if request.user.is_authenticated:
+        return HttpResponseRedirect(dashboard_url)
+    return redirect_to_login(
+        request.build_absolute_uri(dashboard_url), login_url=reverse("gateway-login")
+    )
 
 
 def staff_dashboard_signin_redirect_to_site_signin(request):

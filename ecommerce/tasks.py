@@ -1,5 +1,11 @@
 # ruff: noqa: PLC0415
+import logging
+
+import stripe
+
 from main.celery import app
+
+log = logging.getLogger(__name__)
 
 
 @app.task
@@ -49,22 +55,28 @@ def send_order_refund_email(order_id):
     send_ecommerce_refund_message(order)
 
 
+def _run_logging_failure(check):
+    """Run a check; log, don't raise, if it fails, so the next check still runs."""
+    try:
+        check()
+    except Exception:
+        log.exception("Discount redemption check %s failed", check.__name__)
+
+
 @app.task(acks_late=True)
-def process_pending_order_resolutions():
-    from ecommerce.api import check_and_process_pending_orders_for_resolution
-
-    check_and_process_pending_orders_for_resolution()
-
-
-@app.task(acks_late=True)
-def perform_check_for_duplicate_discount_redemptions():
+def perform_discount_redemption_checks():
+    """
+    Run the checks that log discounts redeemed more than they allow: one-time
+    codes used twice and paid-amount-off sources spent twice. Each check runs
+    even if the other fails.
+    """
     from ecommerce.api import (
         check_for_double_spent_sources,
         check_for_duplicate_discount_redemptions,
     )
 
-    check_for_duplicate_discount_redemptions()
-    check_for_double_spent_sources()
+    _run_logging_failure(check_for_duplicate_discount_redemptions)
+    _run_logging_failure(check_for_double_spent_sources)
 
 
 @app.task(acks_late=True)
@@ -109,3 +121,35 @@ def process_refund_request(refund_request_id):
     send_refund_request_notification_email.delay(
         refund_request_id, auto_refunded=auto_refunded, auto_refund_error=error
     )
+
+
+# Retries back off 1s, 2s, 4s ... 512s, then every 10 minutes: 160 of them take
+# about 25 hours, outlasting the 24-hour session lifetime, after which Stripe
+# has expired the session itself.
+@app.task(
+    acks_late=True,
+    autoretry_for=(stripe.APIConnectionError, stripe.APIError, stripe.RateLimitError),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    retry_jitter=False,
+    max_retries=160,
+)
+def expire_cancelled_stripe_checkout(order_id):
+    """
+    Expire the CheckoutSession of a Stripe order the learner or staff
+    cancelled, so the payment page can't still be used (e.g. from another tab).
+
+    Transient Stripe errors are retried until the session is closed.
+
+    Args:
+       order_id (int): Id of the order
+    """
+    from ecommerce.api import expire_stripe_checkout_session
+    from ecommerce.models import Order, OrderStatus
+
+    order = Order.objects.filter(
+        pk=order_id, state__in=[OrderStatus.PENDING, OrderStatus.CANCELED]
+    ).first()
+
+    if order:
+        expire_stripe_checkout_session(order)

@@ -4,8 +4,11 @@ from unittest.mock import ANY
 
 import pytest
 from django.contrib.auth.models import AnonymousUser
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.utils.timezone import now
 from mitol.common.utils import now_in_utc
+from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 
 from cms.serializers import ProgramPageSerializer
@@ -490,7 +493,6 @@ def test_learner_record_serializer(
     user_info_payload = {
         "email": user.email,
         "name": user.name,
-        "username": user.edx_username,
     }
     course_0_payload = {
         "certificate": None,
@@ -505,6 +507,8 @@ def test_learner_record_serializer(
         "readable_id": courses[0].readable_id,
         "reqtype": "Required Courses",
         "title": courses[0].title,
+        "enrolled": True,
+        "date_earned": None,
     }
     if enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE:
         course_0_payload["grade"] = None
@@ -546,7 +550,7 @@ def test_learner_record_serializer_user_from_context_key(
     ).data
     assert data["user"]["email"] == user.email
     assert data["user"]["name"] == user.name
-    assert data["user"]["username"] == user.edx_username
+    assert "username" not in data["user"]
 
 
 def test_learner_record_serializer_anonymous_pull_hides_sharing_and_partners(
@@ -582,6 +586,69 @@ def test_learner_record_serializer_with_certificate(program_with_empty_requireme
         "link": certificate.link,
     }
     assert course_data["grade"]["grade"] == round(grade.grade, 2)
+    assert course_data["date_earned"] == serializers.DateTimeField().to_representation(
+        certificate.issue_date
+    )
+    assert course_data["enrolled"] is False
+
+
+def test_learner_record_serializer_latest_issued_certificate_wins(
+    program_with_empty_requirements,  # noqa: F811
+):
+    """The certificate and date shown come from the latest issued, not latest created."""
+    program = program_with_empty_requirements
+    user = UserFactory()
+    course = CourseFactory()
+    program.add_requirement(course)
+    newer = CourseRunCertificateFactory(
+        user=user,
+        course_run=CourseRunFactory(course=course),
+        issue_date=now_in_utc() - timedelta(days=1),
+    )
+    # created after, but issued earlier (e.g. an imported older certificate)
+    CourseRunCertificateFactory(
+        user=user,
+        course_run=CourseRunFactory(course=course),
+        issue_date=now_in_utc() - timedelta(days=100),
+    )
+
+    course_data = LearnerRecordSerializer(program, context={"user": user}).data[
+        "program"
+    ]["courses"][0]
+
+    assert course_data["certificate"]["uuid"] == str(newer.uuid)
+    assert course_data["date_earned"] == serializers.DateTimeField().to_representation(
+        newer.issue_date
+    )
+
+
+def test_learner_record_serializer_enrolled_without_certificate(
+    program_with_empty_requirements,  # noqa: F811
+):
+    """A learner enrolled in a run with no certificate is enrolled, with no date earned."""
+    program = program_with_empty_requirements
+    user = UserFactory()
+    enrolled_course = CourseFactory()
+    other_course = CourseFactory()
+    program.add_requirement(enrolled_course)
+    program.add_requirement(other_course)
+    CourseRunEnrollmentFactory(
+        user=user, run=CourseRunFactory(course=enrolled_course), active=True
+    )
+    CourseRunEnrollmentFactory(
+        user=user, run=CourseRunFactory(course=other_course), active=False
+    )
+
+    courses = {
+        c["id"]: c
+        for c in LearnerRecordSerializer(program, context={"user": user}).data[
+            "program"
+        ]["courses"]
+    }
+
+    assert courses[enrolled_course.id]["enrolled"] is True
+    assert courses[other_course.id]["enrolled"] is False
+    assert courses[enrolled_course.id]["date_earned"] is None
 
 
 def test_learner_record_serializer_revoked_certificate_excluded(
@@ -622,6 +689,47 @@ def test_learner_record_serializer_highest_grade_selected(
     course_data = data["program"]["courses"][0]
 
     assert course_data["grade"]["grade"] == round(high_grade.grade, 2)
+
+
+def test_learner_record_serializer_query_count_independent_of_course_count(
+    program_with_empty_requirements,  # noqa: F811
+):
+    """Certificates, enrollments and grades are fetched in bulk, not per course."""
+    program = program_with_empty_requirements
+    user = UserFactory()
+
+    def add_courses(count):
+        for _ in range(count):
+            course = CourseFactory()
+            program.add_requirement(course)
+            run = CourseRunFactory(course=course)
+            CourseRunCertificateFactory(user=user, course_run=run)
+            CourseRunGradeFactory(user=user, course_run=run)
+            # a second course with no certificate takes the enrollment path
+            course = CourseFactory()
+            program.add_requirement(course)
+            run = CourseRunFactory(
+                course=course, certificate_available_date=now() - timedelta(days=1)
+            )
+            CourseRunEnrollmentFactory(
+                user=user, run=run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+            )
+            CourseRunGradeFactory(user=user, course_run=run)
+
+    def count_queries():
+        # a fresh instance so cached course/requirement data isn't reused
+        fresh = type(program).objects.get(pk=program.pk)
+        with CaptureQueriesContext(connection) as ctx:
+            LearnerRecordSerializer(fresh, context={"user": user}).data  # noqa: B018
+        return len(ctx)
+
+    add_courses(1)
+    count_queries()  # warm one-time caches so they don't count against either run
+    few = count_queries()
+    add_courses(3)
+    many = count_queries()
+
+    assert many == few
 
 
 def test_learner_record_serializer_sharing_and_partner_schools(

@@ -38,7 +38,10 @@ from cms.models import CoursePage
 from cms.serializers import ProgramPageSerializer
 from compliance.api import verify_user_with_exports
 from compliance.exceptions import ExportComplianceDataError, ExportComplianceError
-from courses.constants import ENROLL_CHANGE_STATUS_UNENROLLED
+from courses.constants import (
+    ENROLL_CHANGE_STATUS_UNENROLLED,
+    PROGRAM_ENROLLMENT_UPGRADE_MODE,
+)
 from courses.factories import (
     CourseFactory,
     CourseRunCertificateFactory,
@@ -1990,7 +1993,7 @@ def test_program_enrollments(user_drf_client, user_with_enrollments_and_certific
             "requirement",
         ),
         (
-            EDX_ENROLLMENT_VERIFIED_MODE,
+            PROGRAM_ENROLLMENT_UPGRADE_MODE,
             "requirement",
         ),
         (
@@ -1998,7 +2001,7 @@ def test_program_enrollments(user_drf_client, user_with_enrollments_and_certific
             "elective",
         ),
         (
-            EDX_ENROLLMENT_VERIFIED_MODE,
+            PROGRAM_ENROLLMENT_UPGRADE_MODE,
             "elective",
         ),
         (
@@ -2006,8 +2009,13 @@ def test_program_enrollments(user_drf_client, user_with_enrollments_and_certific
             "elective-extra",
         ),
         (
-            EDX_ENROLLMENT_VERIFIED_MODE,
+            PROGRAM_ENROLLMENT_UPGRADE_MODE,
             "elective-extra",
+        ),
+        # A program enrollment left in edX's verified mode isn't upgraded
+        (
+            EDX_ENROLLMENT_VERIFIED_MODE,
+            "requirement",
         ),
     ],
 )
@@ -2026,7 +2034,12 @@ def test_add_verified_program_course_enrollment(
         f"{settings.OPENEDX_API_BASE_URL}/api/enrollment/v1/enrollments",
         json={
             "results": [
-                {"mode": program_enrollment_type, "is_active": True},
+                {
+                    "mode": EDX_ENROLLMENT_VERIFIED_MODE
+                    if program_enrollment_type == PROGRAM_ENROLLMENT_UPGRADE_MODE
+                    else program_enrollment_type,
+                    "is_active": True,
+                },
             ],
         },
         status=status.HTTP_200_OK,
@@ -2038,7 +2051,7 @@ def test_add_verified_program_course_enrollment(
         )
         program = prog_enrollment.program
 
-        if program_enrollment_type == EDX_ENROLLMENT_VERIFIED_MODE:
+        if program_enrollment_type == PROGRAM_ENROLLMENT_UPGRADE_MODE:
             program_content_type = ContentType.objects.get_for_model(program)
             with reversion.create_revision():
                 Product.objects.create(
@@ -2055,7 +2068,7 @@ def test_add_verified_program_course_enrollment(
         course_run.course
     ) if requirement_type == "requirement" else program.add_elective(course_run.course)
 
-    if program_enrollment_type == EDX_ENROLLMENT_VERIFIED_MODE:
+    if program_enrollment_type == PROGRAM_ENROLLMENT_UPGRADE_MODE:
         course_run_content_type = ContentType.objects.get_for_model(course_run)
         with reversion.create_revision():
             Product.objects.create(
@@ -2095,11 +2108,108 @@ def test_add_verified_program_course_enrollment(
         assert resp.status_code == status.HTTP_201_CREATED
         assert resp.json()["run"]["id"] == course_run.id
 
-        if program_enrollment_type == EDX_ENROLLMENT_VERIFIED_MODE:
+        if program_enrollment_type == PROGRAM_ENROLLMENT_UPGRADE_MODE:
             order = user.orders.last()
             line = order.lines.last()
             assert course_run == line.purchased_object
             assert resp.json()["enrollment_mode"] == EDX_ENROLLMENT_VERIFIED_MODE
+        else:
+            assert not user.orders.exists()
+            assert resp.json()["enrollment_mode"] == EDX_ENROLLMENT_AUDIT_MODE
+
+
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize("enrollment_change", ["set_to_audit", "deleted", "deferred"])
+def test_add_verified_program_course_enrollment_restores_paid_run(
+    user, user_drf_client, enrollment_change
+):
+    """
+    If the learner already paid for the run but no longer has a verified
+    enrollment in it, upgrading restores the verified enrollment instead of
+    failing checkout as a duplicate purchase, unless it was deferred.
+    """
+    responses.add(
+        responses.GET,
+        f"{settings.OPENEDX_API_BASE_URL}/api/enrollment/v1/enrollments",
+        json={"results": [{"mode": EDX_ENROLLMENT_VERIFIED_MODE, "is_active": True}]},
+        status=status.HTTP_200_OK,
+    )
+    program = ProgramEnrollmentFactory.create(
+        user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
+    ).program
+    course_run = CourseRunFactory.create()
+    program.add_requirement(course_run.course)
+    with reversion.create_revision():
+        for purchasable in (program, course_run):
+            Product.objects.create(
+                price=10,
+                is_active=True,
+                object_id=purchasable.id,
+                content_type=ContentType.objects.get_for_model(purchasable),
+            )
+    url = reverse(
+        "v2:add_verified_program_course_enrollment",
+        kwargs={"courserun_id": course_run.courseware_id},
+    )
+
+    assert (
+        user_drf_client.post(url, data=[program.readable_id]).status_code
+        == status.HTTP_201_CREATED
+    )
+    enrollments = CourseRunEnrollment.all_objects.filter(user=user, run=course_run)
+    if enrollment_change == "deleted":
+        enrollments.delete()
+    else:
+        enrollments.update(
+            enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE,
+            change_status="deferred" if enrollment_change == "deferred" else None,
+        )
+    order_count = user.orders.count()
+
+    resp = user_drf_client.post(url, data=[program.readable_id])
+
+    assert user.orders.count() == order_count
+    if enrollment_change == "deferred":
+        # A deferral keeps the payment for a later run, so it isn't restored.
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        assert enrollments.get().change_status == "deferred"
+    else:
+        assert resp.status_code == status.HTTP_201_CREATED
+        assert resp.json()["enrollment_mode"] == EDX_ENROLLMENT_VERIFIED_MODE
+
+
+@pytest.mark.skip_nplusone_check
+def test_add_verified_program_course_enrollment_keeps_verified_run(
+    mocker, user, user_drf_client
+):
+    """
+    A request that would give the learner an audit enrollment (here, through an
+    audit program enrollment) doesn't downgrade a verified seat they already hold.
+    """
+    mock_enroll = mocker.patch("courses.views.v2.create_run_enrollments")
+    program = ProgramEnrollmentFactory.create(
+        user=user, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+    ).program
+    course_run = CourseRunFactory.create()
+    program.add_requirement(course_run.course)
+    CourseRunEnrollmentFactory.create(
+        user=user, run=course_run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+    )
+
+    resp = user_drf_client.post(
+        reverse(
+            "v2:add_verified_program_course_enrollment",
+            kwargs={"courserun_id": course_run.courseware_id},
+        ),
+        data=[program.readable_id],
+    )
+
+    assert resp.status_code == status.HTTP_204_NO_CONTENT
+    mock_enroll.assert_not_called()
+    assert (
+        CourseRunEnrollment.objects.get(user=user, run=course_run).enrollment_mode
+        == EDX_ENROLLMENT_VERIFIED_MODE
+    )
 
 
 @pytest.mark.skip_nplusone_check
@@ -2110,7 +2220,7 @@ def test_add_verified_program_course_enrollment_incomplete_profile(
     mocked_export_compliance.side_effect = verify_user_with_exports
     mocker.patch("compliance.api.get_cybersource_client")
     program = ProgramEnrollmentFactory.create(
-        user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     ).program
     course_run = CourseRunFactory.create()
     program.add_requirement(course_run.course)
@@ -2163,7 +2273,7 @@ def test_add_verified_program_course_enrollment_audit_only_run_falls_back_to_aud
     )
 
     prog_enrollment = ProgramEnrollmentFactory.create(
-        user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
     program = prog_enrollment.program
 
@@ -2206,7 +2316,7 @@ def _verified_program_enrollment_with_product(user):
     """Set up a verified program enrollment whose program has a product."""
 
     prog_enrollment = ProgramEnrollmentFactory.create(
-        user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
     program = prog_enrollment.program
 
@@ -2422,7 +2532,7 @@ def test_add_verified_program_course_enrollment_export_compliance_blocked(
     [
         None,
         EDX_ENROLLMENT_AUDIT_MODE,
-        EDX_ENROLLMENT_VERIFIED_MODE,
+        PROGRAM_ENROLLMENT_UPGRADE_MODE,
     ],
 )
 @pytest.mark.parametrize(
@@ -2430,7 +2540,7 @@ def test_add_verified_program_course_enrollment_export_compliance_blocked(
     [
         None,
         EDX_ENROLLMENT_AUDIT_MODE,
-        EDX_ENROLLMENT_VERIFIED_MODE,
+        PROGRAM_ENROLLMENT_UPGRADE_MODE,
     ],
 )
 def test_add_nested_verified_program_course_enrollment(
@@ -2456,7 +2566,7 @@ def test_add_nested_verified_program_course_enrollment(
 
     expected_enrollment = (
         EDX_ENROLLMENT_VERIFIED_MODE
-        if EDX_ENROLLMENT_VERIFIED_MODE
+        if PROGRAM_ENROLLMENT_UPGRADE_MODE
         in [base_program_enrollment_type, crogram_enrollment_type]
         else EDX_ENROLLMENT_AUDIT_MODE
     )
@@ -2561,8 +2671,8 @@ def test_add_nested_verified_program_course_enrollment(
         return
 
     if (
-        crogram_enrollment_type == EDX_ENROLLMENT_VERIFIED_MODE
-        and base_program_enrollment_type != EDX_ENROLLMENT_VERIFIED_MODE
+        crogram_enrollment_type == PROGRAM_ENROLLMENT_UPGRADE_MODE
+        and base_program_enrollment_type != PROGRAM_ENROLLMENT_UPGRADE_MODE
     ):
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
         return
@@ -2570,8 +2680,8 @@ def test_add_nested_verified_program_course_enrollment(
     assert resp.status_code == status.HTTP_201_CREATED
 
     if [base_program_enrollment_type, crogram_enrollment_type] == [
-        EDX_ENROLLMENT_VERIFIED_MODE,
-        EDX_ENROLLMENT_VERIFIED_MODE,
+        PROGRAM_ENROLLMENT_UPGRADE_MODE,
+        PROGRAM_ENROLLMENT_UPGRADE_MODE,
     ]:
         # If we were making verified enrollments, then we should have verified
         # enrollments for both programs too.
@@ -2580,7 +2690,7 @@ def test_add_nested_verified_program_course_enrollment(
             ProgramEnrollment.objects.filter(
                 user=user,
                 program__in=[base_program, crogram],
-                enrollment_mode=expected_enrollment,
+                enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
             ).count()
             == 2
         )

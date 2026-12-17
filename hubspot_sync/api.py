@@ -40,7 +40,10 @@ from mitol.hubspot_api.exceptions import TooManyRequestsException
 from mitol.hubspot_api.models import HubspotObject
 from reversion.models import Version
 
-from courses.constants import ALL_ENROLL_CHANGE_STATUSES
+from courses.constants import (
+    ALL_ENROLL_CHANGE_STATUSES,
+    PROGRAM_ENROLLMENT_UPGRADE_MODE,
+)
 from ecommerce import models
 from ecommerce.constants import (
     DISCOUNT_TYPE_DOLLARS_OFF,
@@ -753,6 +756,12 @@ CUSTOM_ECOMMERCE_PROPERTIES = {
                         "value": EDX_ENROLLMENT_VERIFIED_MODE,
                         "label": EDX_ENROLLMENT_VERIFIED_MODE,
                         "displayOrder": 1,
+                        "hidden": False,
+                    },
+                    {
+                        "value": PROGRAM_ENROLLMENT_UPGRADE_MODE,
+                        "label": PROGRAM_ENROLLMENT_UPGRADE_MODE,
+                        "displayOrder": 2,
                         "hidden": False,
                     },
                 ],
@@ -2418,55 +2427,6 @@ def _find_target_deal_id_by_unique_app_id(
     except Exception:
         log.exception("Failed to search for deal by unique_app_id: %s", unique_app_id)
     return None
-
-
-def _find_target_line_item_id_by_unique_app_id(
-    hubspot_client: HubspotApi, unique_app_id: str
-) -> str | None:
-    """Find line item id in target account by unique_app_id."""
-    wait_for_hubspot_rate_limit()
-    try:
-        response = hubspot_client.crm.objects.search_api.do_search(
-            object_type=HubspotObjectType.LINES.value,
-            public_object_search_request=PublicObjectSearchRequest(
-                filter_groups=[
-                    FilterGroup(
-                        filters=[
-                            Filter(
-                                property_name="unique_app_id",
-                                operator="EQ",
-                                value=unique_app_id,
-                            )
-                        ]
-                    )
-                ],
-                limit=1,
-            ),
-        )
-        if response.results:
-            return response.results[0].id
-        else:
-            return None
-    except TooManyRequestsException:
-        # Re-raise rate limit errors so calling code can retry
-        # to avoid creating duplicates when we can't search
-        log.warning(
-            "Rate limited searching for line item with unique_app_id %s",
-            unique_app_id,
-        )
-        raise
-    except ApiException:
-        log.exception(
-            "Failed to search for line item with unique_app_id %s",
-            unique_app_id,
-        )
-        return None
-    except Exception:
-        log.exception(
-            "Unexpected error searching for line item with unique_app_id %s",
-            unique_app_id,
-        )
-        return None
 
 
 def _find_target_deal_line_item_id_by_product(

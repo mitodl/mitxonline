@@ -6,7 +6,8 @@ import random
 import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
-from urllib.parse import urljoin
+from unittest.mock import call
+from urllib.parse import parse_qs, urljoin
 from zoneinfo import ZoneInfo
 
 import freezegun
@@ -29,22 +30,31 @@ from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_STRIPE,
 )
 from reversion.models import Version
-from stripe import APIConnectionError, convert_to_stripe_object
+from stripe import (
+    APIConnectionError,
+    InvalidRequestError,
+    convert_to_stripe_object,
+)
 from zeal import zeal_context
 
 from b2b.constants import CONTRACT_MEMBERSHIP_CODE
 from b2b.factories import ContractPageFactory
 from compliance.exceptions import ExportComplianceDataError
-from courses.constants import ENROLL_CHANGE_STATUS_REFUNDED
+from courses.constants import (
+    ENROLL_CHANGE_STATUS_REFUNDED,
+    PROGRAM_ENROLLMENT_UPGRADE_MODE,
+)
 from courses.factories import (
     CourseRunEnrollmentFactory,
     CourseRunFactory,
     ProgramEnrollmentFactory,
     ProgramFactory,
 )
-from courses.models import PaidCourseRun
+from courses.models import PaidCourseRun, PaidProgram
 from ecommerce.api import (
     ANONYMOUS_BASKET_SESSION_KEY,
+    _cancel_if_no_stripe_session,
+    _has_gateway_refundable_payment,
     _retrieve_pending_cybersource_orders,
     apply_discount_to_basket,
     apply_user_discounts,
@@ -63,7 +73,9 @@ from ecommerce.api import (
     downgrade_learner_from_order,
     establish_basket,
     establish_basket_for_request,
+    expire_stripe_checkout_session,
     find_order_for_stripe_payment_intent,
+    find_order_for_stripe_payment_record,
     find_paid_program_order_for_zero_value_order,
     fulfill_completed_order,
     fulfill_order_from_cybersource_transaction,
@@ -72,13 +84,18 @@ from ecommerce.api import (
     get_auto_apply_discounts_for_basket,
     get_checkout_cancel_url,
     get_checkout_success_url,
+    is_checkout_cancel_signed,
     log_stripe_event,
     process_cybersource_payment_response,
+    process_stripe_checkout_async_payment_failed,
     process_stripe_checkout_completed,
     process_stripe_checkout_expired,
     process_stripe_refund_updated,
     quote_user_price,
     refund_order,
+    restore_paid_course_run_enrollment,
+    sign_checkout_cancel,
+    supersede_open_stripe_checkouts,
     unenroll_learner_from_order,
 )
 from ecommerce.constants import (
@@ -88,10 +105,14 @@ from ecommerce.constants import (
     PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
     REDEMPTION_TYPE_INTERNAL,
     REFUND_WINDOW_DAYS,
+    STRIPE_CANCEL_REASON_EXPIRED_UNPAID,
     STRIPE_CHECKOUT_SESSION_STATUS_COMPLETE,
     STRIPE_CHECKOUT_SESSION_STATUS_EXPIRED,
     STRIPE_CHECKOUT_SESSION_STATUS_OPEN,
+    STRIPE_ERROR_CODE_RESOURCE_MISSING,
     STRIPE_EVENT_CHARGE_REFUND_UPDATED,
+    STRIPE_EVENT_CHECKOUT_SESSION_ASYNC_PAYMENT_SUCCEEDED,
+    STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED,
     STRIPE_EVENT_CHECKOUT_SESSION_EXPIRED,
     STRIPE_EVENT_REFUND_UPDATED,
     STRIPE_OBJECT_CHECKOUT_SESSION,
@@ -99,7 +120,6 @@ from ecommerce.constants import (
     STRIPE_OVERALL_CHECKOUT_STATUS_PAID,
     STRIPE_OVERALL_CHECKOUT_STATUS_PENDING,
     STRIPE_OVERALL_CHECKOUT_STATUS_PENDING_ACTION,
-    STRIPE_PAYMENT_INTENT_STATUS_CANCELLED,
     STRIPE_PAYMENT_INTENT_STATUS_PROCESSING,
     STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_ACTION,
     STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_CAPTURE,
@@ -109,10 +129,12 @@ from ecommerce.constants import (
     STRIPE_PAYMENT_STATUS_NPR,
     STRIPE_PAYMENT_STATUS_PAID,
     STRIPE_PAYMENT_STATUS_UNPAID,
+    STRIPE_REFUND_PENDING_MESSAGE,
     STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
     TRANSACTION_TYPE_PAYMENT,
     TRANSACTION_TYPE_REFUND,
     ZERO_PAYMENT_DATA,
+    DiscountApplication,
 )
 from ecommerce.exceptions import (
     VerifiedProgramCourseNotInProgramError,
@@ -163,7 +185,11 @@ from flexiblepricing.factories import (
     FlexiblePriceTierFactory,
     approve_flexible_price,
 )
-from main.constants import USER_MSG_TYPE_PROFILE_INCOMPLETE
+from main.constants import (
+    USER_MSG_TYPE_PAYMENT_ERROR,
+    USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+    USER_MSG_TYPE_PROFILE_INCOMPLETE,
+)
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
 from openedx.factories import OpenEdxUserFactory
 from users.factories import UserFactory
@@ -235,7 +261,9 @@ def user(db):
 
 @pytest.fixture(autouse=True)
 def mock_create_run_enrollments(mocker):
-    return mocker.patch("courses.api.create_run_enrollments", autospec=True)
+    return mocker.patch(
+        "courses.api.create_run_enrollments", autospec=True, return_value=([], True)
+    )
 
 
 @pytest.fixture
@@ -1057,6 +1085,152 @@ def test_downgrade_learner_from_order_downgrades_active_enrollment(mocker, user)
     assert kwargs["change_status"] == ENROLL_CHANGE_STATUS_REFUNDED
 
 
+def test_downgrade_learner_from_order_unenrolls_when_no_audit_track(mocker, user):
+    """
+    If the run has no audit mode, the refunded learner should be unenrolled
+    rather than downgraded to an audit enrollment.
+    """
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", return_value=enrollment
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    create_run_enrollments_mock.assert_not_called()
+    deactivate_mock.assert_called_once_with(enrollment, ENROLL_CHANGE_STATUS_REFUNDED)
+
+
+def test_downgrade_learner_from_order_unenroll_falls_back_when_edx_fails(mocker, user):
+    """If edX rejects the unenrollment, the local enrollment is still deactivated."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", side_effect=[None, enrollment]
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    assert deactivate_mock.call_args_list == [
+        call(enrollment, ENROLL_CHANGE_STATUS_REFUNDED),
+        call(enrollment, ENROLL_CHANGE_STATUS_REFUNDED, keep_failed_enrollments=True),
+    ]
+
+
+def test_downgrade_learner_from_order_mixed_audit_and_non_audit_runs(mocker, user):
+    """Audit runs are downgraded while runs with no audit track are unenrolled."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    audit_enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    no_audit_enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    # Modes are shared between runs, so unlink rather than delete the audit mode.
+    no_audit_enrollment.run.enrollment_modes.remove(
+        *no_audit_enrollment.run.enrollment_modes.filter(
+            mode_slug=EDX_ENROLLMENT_AUDIT_MODE
+        )
+    )
+    for enrollment in (audit_enrollment, no_audit_enrollment):
+        LineFactory.create(
+            order=order, purchased_object=enrollment.run, product_version=version
+        )
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch(
+        "ecommerce.api.deactivate_run_enrollment", return_value=no_audit_enrollment
+    )
+    downgrade_learner_from_order(order_id=order.id)
+
+    deactivate_mock.assert_called_once_with(
+        no_audit_enrollment, ENROLL_CHANGE_STATUS_REFUNDED
+    )
+    _, kwargs = create_run_enrollments_mock.call_args
+    assert kwargs["runs"] == [audit_enrollment.run]
+
+
+def test_downgrade_learner_from_order_keeps_run_covered_by_other_order(mocker, user):
+    """A refund doesn't unenroll a run another fulfilled order still covers."""
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(user=user, active=True)
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    orders = [
+        OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+        for _ in range(2)
+    ]
+    for order in orders:
+        LineFactory.create(
+            order=order, purchased_object=enrollment.run, product_version=version
+        )
+
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=orders[0].id)
+
+    deactivate_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("has_audit", [True, False])
+def test_downgrade_learner_from_order_keeps_run_covered_by_program_purchase(
+    mocker, user, has_audit
+):
+    """A refunded course order leaves a run alone while a program purchase covers it."""
+    run = CourseRunFactory.create()
+    if not has_audit:
+        run.enrollment_modes.remove(
+            *run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE)
+        )
+    CourseRunEnrollmentFactory.create(user=user, run=run, active=True)
+    program = ProgramFactory.create()
+    program.add_requirement(run.course)
+    course_order = make_purchase(user, run, Decimal("500.00")).order
+    make_purchase(user, program, Decimal("1000.00"))
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=course_order.id)
+
+    create_run_enrollments_mock.assert_not_called()
+    deactivate_mock.assert_not_called()
+
+
+def test_downgrade_learner_from_order_skips_b2b_enrollment(mocker, user):
+    """B2B-provisioned enrollments are left to their contract."""
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(
+        user=user, active=True, b2b_contract=ContractPageFactory.create()
+    )
+    enrollment.run.enrollment_modes.filter(mode_slug=EDX_ENROLLMENT_AUDIT_MODE).delete()
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+
+    deactivate_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    downgrade_learner_from_order(order_id=order.id)
+
+    deactivate_mock.assert_not_called()
+
+
 def test_downgrade_learner_from_order_skips_unenrolled_learner(mocker, user):
     """
     If the learner has unenrolled entirely (inactive enrollment) before the
@@ -1080,6 +1254,85 @@ def test_downgrade_learner_from_order_skips_unenrolled_learner(mocker, user):
     downgrade_learner_from_order(order_id=order.id)
 
     create_run_enrollments_mock.assert_not_called()
+
+
+def test_downgrade_learner_from_order_downgrades_deferred_to_run(mocker, user):
+    """
+    After a deferral the PaidCourseRun points at the new run while the order
+    line still points at the original, so the refund must downgrade both.
+    """
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    original = CourseRunEnrollmentFactory.create(user=user, active=True)
+    deferred = CourseRunEnrollmentFactory.create(
+        user=user, active=True, run__course=original.run.course
+    )
+    LineFactory.create(
+        order=order, purchased_object=original.run, product_version=version
+    )
+    PaidCourseRun.objects.create(user=user, course_run=deferred.run, order=order)
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    downgrade_learner_from_order(order_id=order.id)
+
+    _, kwargs = create_run_enrollments_mock.call_args
+    assert set(kwargs["runs"]) == {original.run, deferred.run}
+
+
+def test_downgrade_learner_from_order_skips_run_paid_by_other_order(mocker, user):
+    """
+    A deferred-to run that another fulfilled order also paid for must not be
+    downgraded when this order is refunded.
+    """
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    other_order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    original = CourseRunEnrollmentFactory.create(user=user, active=True)
+    deferred = CourseRunEnrollmentFactory.create(
+        user=user, active=True, run__course=original.run.course
+    )
+    LineFactory.create(
+        order=order, purchased_object=original.run, product_version=version
+    )
+    PaidCourseRun.objects.create(user=user, course_run=deferred.run, order=order)
+    PaidCourseRun.objects.create(user=user, course_run=deferred.run, order=other_order)
+
+    create_run_enrollments_mock = mocker.patch("ecommerce.api.create_run_enrollments")
+    downgrade_learner_from_order(order_id=order.id)
+
+    _, kwargs = create_run_enrollments_mock.call_args
+    assert set(kwargs["runs"]) == {original.run}
+
+
+def test_unenrollment_unenrolls_deferred_to_run(mocker, user):
+    """
+    unenroll_learner_from_order should deactivate enrollments in both the run on
+    the order line and the run the PaidCourseRun was deferred to.
+    """
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    original = CourseRunEnrollmentFactory.create(user=user, active=True)
+    deferred = CourseRunEnrollmentFactory.create(
+        user=user, active=True, run__course=original.run.course
+    )
+    LineFactory.create(
+        order=order, purchased_object=original.run, product_version=version
+    )
+    PaidCourseRun.objects.create(user=user, course_run=deferred.run, order=order)
+
+    unenroll_mock = mocker.patch("ecommerce.api.deactivate_run_enrollment")
+    unenroll_learner_from_order(order_id=order.id)
+
+    assert {call.args[0] for call in unenroll_mock.call_args_list} == {
+        original,
+        deferred,
+    }
 
 
 def test_order_purchased_programs(user):
@@ -1541,6 +1794,78 @@ def test_duplicate_redemption_check(peruser):
     assert discount.id in seen_ids
 
 
+def test_duplicate_redemption_check_logs_ids_not_codes(caplog):
+    """The log names the discount, user and orders by ID, not the code or username"""
+    discount = OneTimePerUserDiscountFactory.create()
+    user = UserFactory.create()
+    orders = OrderFactory.create_batch(2, purchaser=user, state=OrderStatus.FULFILLED)
+    for order in orders:
+        DiscountRedemptionFactory.create(
+            redeemed_by=user, redeemed_discount=discount, redeemed_order=order
+        )
+
+    with caplog.at_level(logging.ERROR, logger="ecommerce.api"):
+        caplog.clear()
+        assert check_for_duplicate_discount_redemptions() == [discount.id]
+
+    assert f"Discount {discount.id} " in caplog.text
+    assert f"user {user.id} " in caplog.text
+    for order in orders:
+        assert order.reference_number in caplog.text
+    assert discount.discount_code not in caplog.text
+    assert user.username not in caplog.text
+
+
+def test_duplicate_redemption_check_ignores_unfulfilled_per_user_redemptions(caplog):
+    """
+    A one-time-per-user code redeemed on one fulfilled and one unfulfilled order
+    by the same learner isn't a double redemption, even when another learner's
+    fulfilled redemption brings the code's total above one.
+    """
+    discount = OneTimePerUserDiscountFactory.create()
+    user = UserFactory.create()
+    for state in (OrderStatus.FULFILLED, OrderStatus.PENDING):
+        DiscountRedemptionFactory.create(
+            redeemed_by=user,
+            redeemed_discount=discount,
+            redeemed_order=OrderFactory.create(purchaser=user, state=state),
+        )
+    other_user = UserFactory.create()
+    DiscountRedemptionFactory.create(
+        redeemed_by=other_user,
+        redeemed_discount=discount,
+        redeemed_order=OrderFactory.create(
+            purchaser=other_user, state=OrderStatus.FULFILLED
+        ),
+    )
+
+    with caplog.at_level(logging.ERROR, logger="ecommerce.api"):
+        caplog.clear()
+        assert check_for_duplicate_discount_redemptions() == []
+
+    assert caplog.text == ""
+
+
+def test_duplicate_redemption_check_query_count(django_assert_num_queries):
+    """The check runs a fixed number of queries however many redemptions exist"""
+    for discount in [
+        *OneTimeDiscountFactory.create_batch(3),
+        *OneTimePerUserDiscountFactory.create_batch(3),
+    ]:
+        for _ in range(2):
+            user = UserFactory.create()
+            DiscountRedemptionFactory.create(
+                redeemed_by=user,
+                redeemed_discount=discount,
+                redeemed_order=OrderFactory.create(
+                    purchaser=user, state=OrderStatus.FULFILLED
+                ),
+            )
+
+    with django_assert_num_queries(2):
+        check_for_duplicate_discount_redemptions()
+
+
 def test_duplicate_redemption_monitor_flags_shared_source_lines(
     paid_amount_off_source, caplog
 ):
@@ -1607,7 +1932,7 @@ def test_create_verified_program_course_run_enrollment(
     (program, _, _, courserun, _) = bootstrapped_verified_program
 
     ProgramEnrollmentFactory.create(
-        program=program, user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        program=program, user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
 
     request = RequestFactory().get("/")
@@ -1652,7 +1977,7 @@ def test_create_verified_program_course_run_order(
     )
     (program, prog_product, _, courserun, cr_product) = bootstrapped_verified_program
     ProgramEnrollmentFactory.create(
-        program=program, user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        program=program, user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
     basket = Basket.objects.create(user=user)
     BasketItem.objects.create(basket=basket, product=prog_product, quantity=1)
@@ -1695,7 +2020,7 @@ def test_create_vpcro_no_product(bootstrapped_verified_program, user):
 
     (program, _, _, courserun, cr_product) = bootstrapped_verified_program
     ProgramEnrollmentFactory.create(
-        program=program, user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        program=program, user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
     cr_product.is_active = False
     cr_product.save()
@@ -1723,7 +2048,7 @@ def test_create_vpcro_no_program(bootstrapped_verified_program, user):
     with pytest.raises(VerifiedProgramNoEnrollmentError) as exc:
         create_verified_program_course_run_enrollment(request, courserun, program)
 
-    assert "No verified enrollment" in str(exc.value)
+    assert "No upgraded enrollment" in str(exc.value)
 
 
 def test_create_vpcro_run_not_in_program(bootstrapped_verified_program, user):
@@ -1734,7 +2059,7 @@ def test_create_vpcro_run_not_in_program(bootstrapped_verified_program, user):
     """
     (program, _, _, _, _) = bootstrapped_verified_program
     ProgramEnrollmentFactory.create(
-        program=program, user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        program=program, user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
     other_run = CourseRunFactory.create()
 
@@ -1764,7 +2089,7 @@ def test_create_vpcro_bad_basket(
     (program, _, _, courserun, _) = bootstrapped_verified_program
 
     prog_enrollment = ProgramEnrollmentFactory.create(
-        program=program, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        program=program, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     )
 
     request = RequestFactory().get("/")
@@ -1805,27 +2130,23 @@ def test_create_vpcro_bad_basket(
 
 
 @pytest.mark.parametrize(
-    "better_discount",
+    ("new_amount", "is_valid", "expected"),
     [
-        True,
-        False,
+        (60, True, DiscountApplication.APPLIED),
+        # A tie replaces the applied discount.
+        (50, True, DiscountApplication.APPLIED),
+        (10, True, DiscountApplication.NOT_BETTER),
+        (60, False, DiscountApplication.NOT_VALID),
     ],
 )
-@pytest.mark.parametrize(
-    "is_valid",
-    [
-        True,
-        False,
-    ],
-)
-@pytest.mark.parametrize("_count", range(100))
-def test_apply_discount_to_basket(user, better_discount, is_valid, _count):
+def test_apply_discount_to_basket(user, new_amount, is_valid, expected):
     """
     Test that applying a discount to a basket works as expected.
 
     A new discount should only apply if it's valid (not expired, not finaid unless
-    the flag is set, applies to the user/product in the basket) and it provides
-    a better discount than anything else that's applied already.
+    the flag is set, applies to the user/product in the basket) and it prices the
+    item at or below what the discount that's applied already charges. The return
+    value says which of those happened.
     """
 
     run = CourseRunFactory.create()
@@ -1845,19 +2166,40 @@ def test_apply_discount_to_basket(user, better_discount, is_valid, _count):
     )
 
     new_discount = UnlimitedUseDiscountFactory.create(
-        amount=(60 if better_discount else 10), discount_type="percent-off"
+        amount=new_amount, discount_type="percent-off"
     )
 
     if not is_valid:
         new_discount.activation_date = now_in_utc() + timedelta(days=30)
         new_discount.save()
 
-    apply_discount_to_basket(basket, new_discount)
+    assert apply_discount_to_basket(basket, new_discount) == expected
 
-    if better_discount and is_valid:
-        assert basket.discounts.filter(redeemed_discount=new_discount).exists()
-    else:
-        assert basket.discounts.filter(redeemed_discount=existing_discount).exists()
+    applied = (
+        new_discount if expected == DiscountApplication.APPLIED else existing_discount
+    )
+    assert basket.discounts.get().redeemed_discount == applied
+
+
+def test_apply_discount_to_basket_compares_line_totals(user):
+    """A weaker discount doesn't win on a multi-unit line."""
+    basket, _ = Basket.objects.get_or_create(user=user)
+    BasketItem.objects.create(
+        basket=basket, product=ProductFactory.create(), quantity=2
+    )
+    existing_discount = UnlimitedUseDiscountFactory.create(
+        amount=50, discount_type="percent-off"
+    )
+    BasketDiscount.objects.create(
+        redeemed_by=user,
+        redemption_date=now_in_utc(),
+        redeemed_discount=existing_discount,
+        redeemed_basket=basket,
+    )
+    weaker = UnlimitedUseDiscountFactory.create(amount=10, discount_type="percent-off")
+
+    assert apply_discount_to_basket(basket, weaker) == DiscountApplication.NOT_BETTER
+    assert basket.discounts.get().redeemed_discount == existing_discount
 
 
 def test_apply_discount_to_basket_prefers_a_full_credit_discount(user):
@@ -2749,6 +3091,56 @@ def test_cull_stale_pending_orders_checks_stripe(mocker, settings, user, stripe_
         mock_fulfill.assert_not_called()
 
 
+@pytest.mark.django_db(transaction=True)
+def test_cull_stale_pending_orders_fulfills_paid_order_outside_transaction(
+    mocker, settings
+):
+    """
+    The cull runs from a Celery task, which isn't in a transaction. Fulfilling a
+    paid stale order there should work, so its row lock needs a transaction of
+    its own. The other tests can't catch this: each runs in a transaction.
+    """
+    settings.PENDING_ORDER_CULL_AGE_DAYS = 60
+    mocker.patch(
+        "ecommerce.api.process_stripe_checkout_session_status",
+        return_value={
+            "status": STRIPE_OVERALL_CHECKOUT_STATUS_PAID,
+            "transaction": {
+                "id": "cs_test_stale_paid",
+                "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+                "payment_status": STRIPE_PAYMENT_STATUS_PAID,
+                "payment_record": STRIPE_TEST_PAYMENT_RECORD_ID,
+                "amount_total": 1000,
+            },
+        },
+    )
+    mocker.patch("ecommerce.api.sync_hubspot_deal")
+    mock_receipt = mocker.patch("ecommerce.models.send_ecommerce_order_receipt")
+
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    TransactionFactory.create(
+        order=order,
+        transaction_id="cs_test_stale_paid",
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+        data={"object": STRIPE_OBJECT_CHECKOUT_SESSION, "id": "cs_test_stale_paid"},
+    )
+    Order.objects.filter(pk=order.pk).update(
+        created_on=now_in_utc() - timedelta(days=61)
+    )
+
+    cull_stale_pending_orders()
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.FULFILLED
+    assert order.transactions.get().amount == Decimal("10.00")
+    assert find_order_for_stripe_payment_record(STRIPE_TEST_PAYMENT_RECORD_ID) == order
+    mock_receipt.delay.assert_called_once_with(order.id)
+
+
 def test_log_stripe_event():
     """Test that the event logging functionality works as expected."""
 
@@ -2832,13 +3224,14 @@ class MockedCheckoutSessionClient:
     cancel_reason = ""
     reference_number = ""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         session_status,
         payment_status,
         payment_intent_status,
         cancel_reason,
         ref_no,
+        payment_record_id="",
     ):
         """Set up the session with the noted statuses."""
 
@@ -2848,9 +3241,14 @@ class MockedCheckoutSessionClient:
         # These get ignored later on if expand doesn't get set.
         self.payment_intent_status = payment_intent_status
         self.cancel_reason = cancel_reason
+        # Only returned when retrieved with a preview API version, like Stripe.
+        self.payment_record_id = payment_record_id
+        self.retrieve_options = None
 
-    def retrieve(self, session_id, options=None):
+    def retrieve(self, session_id, params=None, options=None):
         """Retrieve the (fake) checkout session."""
+
+        self.retrieve_options = options
 
         session = stripe_checkout_session()
         session.id = session_id
@@ -2858,10 +3256,15 @@ class MockedCheckoutSessionClient:
         session.payment_status = self.payment_status
         session.client_reference_id = self.reference_number
 
+        if self.payment_record_id and str(
+            (options or {}).get("stripe_version", "")
+        ).endswith(".preview"):
+            session.payment_record = self.payment_record_id
+
         if (
-            isinstance(options, dict)
-            and "expand" in options
-            and "payment_intent" in options["expand"]
+            isinstance(params, dict)
+            and "expand" in params
+            and "payment_intent" in params["expand"]
             and len(self.payment_intent_status) > 0
         ):
             session.payment_intent = stripe_payment_intent()
@@ -2940,7 +3343,8 @@ class MockedCheckoutSessionClient:
         (
             STRIPE_CHECKOUT_SESSION_STATUS_COMPLETE,
             STRIPE_PAYMENT_STATUS_UNPAID,
-            STRIPE_PAYMENT_INTENT_STATUS_CANCELLED,
+            # Stripe's own spelling, so the constant can't drift from it
+            "canceled",
             "",
             STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED,
         ),
@@ -3028,13 +3432,103 @@ def test_process_stripe_checkout_completed(  # noqa: PLR0913
         assert updated_order.state == OrderStatus.ERRORED
 
 
-def test_process_stripe_checkout_expired(bootstrapped_verified_program):
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED,
+        STRIPE_EVENT_CHECKOUT_SESSION_ASYNC_PAYMENT_SUCCEEDED,
+    ],
+)
+@pytest.mark.parametrize("payment_method_types_enabled", [True, False])
+def test_process_stripe_checkout_completed_custom_payment_method(
+    mocker,
+    settings,
+    bootstrapped_verified_program,
+    payment_method_types_enabled,
+    event_type,
+):
+    """
+    A custom payment method (e.g. PayPal) checkout has no PaymentIntent, just a
+    PaymentRecord. The order should be fulfilled, and the PaymentRecord saved
+    with the payment so the refund can be matched to it later. The PaymentRecord
+    is only on preview API versions, so it's only requested if custom payment
+    method types are turned on. Delayed payments are fulfilled from the async
+    payment succeeded event the same way.
+    """
+
+    settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = (
+        payment_method_types_enabled
+    )
+    *_, cr_product = bootstrapped_verified_program
+    order_line = LineFactory.create(
+        product_version=Version.objects.get_for_object(cr_product).get(),
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+    )
+    cs_client = MockedCheckoutSessionClient(
+        STRIPE_CHECKOUT_SESSION_STATUS_COMPLETE,
+        STRIPE_PAYMENT_STATUS_PAID,
+        "",
+        "",
+        order_line.order.reference_number,
+        payment_record_id=STRIPE_TEST_PAYMENT_RECORD_ID,
+    )
+    mocker.patch(
+        "ecommerce.api._get_stripe_checkout_session_v1", return_value=cs_client
+    )
+
+    event = _configure_checkout_session_object(order_line)
+    event.type = event_type
+    updated_order = process_stripe_checkout_completed(event)
+
+    assert updated_order.state == OrderStatus.FULFILLED
+    payment_data = updated_order.transactions.get(
+        transaction_type=TRANSACTION_TYPE_PAYMENT
+    ).data
+    if payment_method_types_enabled:
+        assert cs_client.retrieve_options["stripe_version"].endswith(".preview")
+        assert (
+            payment_data["data"]["object"]["payment_record"]
+            == STRIPE_TEST_PAYMENT_RECORD_ID
+        )
+        assert (
+            find_order_for_stripe_payment_record(STRIPE_TEST_PAYMENT_RECORD_ID)
+            == updated_order
+        )
+    else:
+        assert cs_client.retrieve_options is None
+        assert "payment_record" not in payment_data["data"]["object"]
+
+
+@pytest.mark.parametrize("state", [OrderStatus.PENDING, OrderStatus.CANCELED])
+def test_process_stripe_checkout_expired(bootstrapped_verified_program, state):
     """
     Test that expiry works as expected.
 
     This works a bit differenty than the completed webhook; a hit here signifies
-    that the order is effectively cancelled so we can do less processing.
+    that the order is effectively cancelled so we can do less processing. The
+    order may already be cancelled, as expiring a session ourselves cancels it.
     """
+
+    *_, cr_product = bootstrapped_verified_program
+
+    product_version = Version.objects.get_for_object(cr_product).get()
+    order_line = LineFactory.create(
+        product_version=product_version,
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        order__state=state,
+    )
+
+    event = _configure_checkout_session_object(order_line, is_expired=True)
+
+    updated_order = process_stripe_checkout_expired(event)
+
+    assert updated_order
+    assert updated_order.id == order_line.order.id
+    assert updated_order.state == OrderStatus.CANCELED
+
+
+def test_process_stripe_checkout_expired_no_order(bootstrapped_verified_program):
+    """An expired session that doesn't belong to an order (e.g. the admin's check) is ignored."""
 
     *_, cr_product = bootstrapped_verified_program
 
@@ -3045,12 +3539,126 @@ def test_process_stripe_checkout_expired(bootstrapped_verified_program):
     )
 
     event = _configure_checkout_session_object(order_line, is_expired=True)
+    event.data.object.client_reference_id = "payment-method-validation"
 
-    updated_order = process_stripe_checkout_expired(event)
+    assert process_stripe_checkout_expired(event) is False
+    order_line.order.refresh_from_db()
+    assert order_line.order.state == OrderStatus.PENDING
 
-    assert updated_order
+
+def _mock_paid_checkout_session(mocker, order_line):
+    """Make the session status lookup report a paid session for the order."""
+
+    mocker.patch(
+        "ecommerce.api._get_stripe_checkout_session_v1",
+        side_effect=lambda: MockedCheckoutSessionClient(
+            STRIPE_CHECKOUT_SESSION_STATUS_COMPLETE,
+            STRIPE_PAYMENT_STATUS_PAID,
+            STRIPE_PAYMENT_INTENT_STATUS_SUCCEEDED,
+            "",
+            order_line.order.reference_number,
+        ),
+    )
+
+
+def test_process_stripe_checkout_async_payment_succeeded_fulfills(
+    mocker, bootstrapped_verified_program
+):
+    """A delayed payment clearing should fulfill the pending order."""
+
+    *_, cr_product = bootstrapped_verified_program
+
+    product_version = Version.objects.get_for_object(cr_product).get()
+    order_line = LineFactory.create(
+        product_version=product_version,
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        order__state=OrderStatus.PENDING,
+    )
+    _mock_paid_checkout_session(mocker, order_line)
+    mocked_fulfill = mocker.patch("ecommerce.api.fulfill_completed_order")
+
+    event = _configure_checkout_session_object(order_line)
+    event.type = "checkout.session.async_payment_succeeded"
+
+    process_stripe_checkout_completed(event)
+
+    mocked_fulfill.assert_called_once()
+    assert mocked_fulfill.call_args.args[0] == order_line.order
+
+
+@pytest.mark.parametrize(
+    ("order_state", "is_error"),
+    [
+        (OrderStatus.FULFILLED, False),
+        (OrderStatus.REFUNDED, False),
+        (OrderStatus.PARTIALLY_REFUNDED, False),
+        (OrderStatus.CANCELED, True),
+        (OrderStatus.DECLINED, True),
+        (OrderStatus.ERRORED, True),
+        (OrderStatus.REVIEW, True),
+    ],
+)
+def test_process_stripe_checkout_completed_paid_order_not_pending(
+    mocker, bootstrapped_verified_program, order_state, is_error
+):
+    """
+    A paid event for an order that isn't pending isn't fulfilled again.
+
+    A repeat event for an order that was already fulfilled is expected, so it's
+    only logged; one for an order that was canceled, declined or errored means
+    the learner paid for nothing, so it's logged as an error.
+    """
+
+    *_, cr_product = bootstrapped_verified_program
+
+    product_version = Version.objects.get_for_object(cr_product).get()
+    order_line = LineFactory.create(
+        product_version=product_version,
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        order__state=order_state,
+    )
+    _mock_paid_checkout_session(mocker, order_line)
+    mocked_fulfill = mocker.patch("ecommerce.api.fulfill_completed_order")
+    mocked_log = mocker.patch("ecommerce.api.log")
+
+    event = _configure_checkout_session_object(order_line)
+    event.type = "checkout.session.async_payment_succeeded"
+
+    updated_order = process_stripe_checkout_completed(event)
+
+    mocked_fulfill.assert_not_called()
+    assert updated_order.state == order_state
+    assert mocked_log.error.called is is_error
+
+
+@pytest.mark.parametrize(
+    ("starting_state", "expected_state"),
+    [
+        (OrderStatus.PENDING, OrderStatus.ERRORED),
+        (OrderStatus.FULFILLED, OrderStatus.FULFILLED),
+    ],
+)
+def test_process_stripe_checkout_async_payment_failed(
+    bootstrapped_verified_program, starting_state, expected_state
+):
+    """A failed delayed payment should error a pending order and leave others alone."""
+
+    *_, cr_product = bootstrapped_verified_program
+
+    product_version = Version.objects.get_for_object(cr_product).get()
+    order_line = LineFactory.create(
+        product_version=product_version,
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        order__state=starting_state,
+    )
+
+    event = _configure_checkout_session_object(order_line, was_successful=False)
+    event.type = "checkout.session.async_payment_failed"
+
+    updated_order = process_stripe_checkout_async_payment_failed(event)
+
     assert updated_order.id == order_line.order.id
-    assert updated_order.state == OrderStatus.CANCELED
+    assert updated_order.state == expected_state
 
 
 @pytest.mark.parametrize("test_type", ["empty", "completed", "cancelled"])
@@ -3130,9 +3738,16 @@ def test_revalidation_passes_a_resolvable_program_child_purchase_discount(
 
 
 STRIPE_TEST_PAYMENT_INTENT_ID = "pi_1GszsK2eZvKYlo2CfhZyoZLp"
+STRIPE_TEST_PAYMENT_RECORD_ID = "pr_test_65Vn0dl402JSKo4eCDq41Ae4ZdXmfNLVJQ"
 
 
-def _stripe_payment_transaction_data(data_shape, payment_intent_id):
+def _stripe_payment_transaction_data(
+    data_shape,
+    payment_intent_id,
+    *,
+    payment_status="paid",
+    amount_total=1000,
+):
     """
     Return payment transaction data for a Stripe order.
 
@@ -3140,7 +3755,32 @@ def _stripe_payment_transaction_data(data_shape, payment_intent_id):
     - session: a CheckoutSession with an unexpanded PaymentIntent
     - session_expanded: a CheckoutSession with the PaymentIntent expanded
       (from the pending order check)
+    - record_event / record_session: the event or CheckoutSession for a custom
+      payment method payment, which has a PaymentRecord and no PaymentIntent
+      (payment_intent_id is used as the PaymentRecord ID)
     """
+
+    if data_shape == "record_event":
+        return {
+            "id": f"evt_{uuid.uuid4().hex}",
+            "object": "event",
+            "data": {
+                "object": {
+                    "id": "cs_test",
+                    "object": "checkout.session",
+                    "payment_intent": None,
+                    "payment_record": payment_intent_id,
+                }
+            },
+        }
+
+    if data_shape == "record_session":
+        return {
+            "id": f"cs_{uuid.uuid4().hex}",
+            "object": "checkout.session",
+            "payment_intent": None,
+            "payment_record": payment_intent_id,
+        }
 
     if data_shape == "event":
         return {
@@ -3151,6 +3791,9 @@ def _stripe_payment_transaction_data(data_shape, payment_intent_id):
                     "id": "cs_test",
                     "object": "checkout.session",
                     "payment_intent": payment_intent_id,
+                    "payment_status": payment_status,
+                    "amount_total": amount_total,
+                    "currency": "usd",
                 }
             },
         }
@@ -3160,12 +3803,18 @@ def _stripe_payment_transaction_data(data_shape, payment_intent_id):
             "id": f"cs_{uuid.uuid4().hex}",
             "object": "checkout.session",
             "payment_intent": payment_intent_id,
+            "payment_status": payment_status,
+            "amount_total": amount_total,
+            "currency": "usd",
         }
 
     return {
         "id": f"cs_{uuid.uuid4().hex}",
         "object": "checkout.session",
         "payment_intent": {"id": payment_intent_id, "object": "payment_intent"},
+        "payment_status": payment_status,
+        "amount_total": amount_total,
+        "currency": "usd",
     }
 
 
@@ -3174,6 +3823,7 @@ def _create_stripe_order_with_payment(
     state=OrderStatus.FULFILLED,
     data_shape="event",
     payment_intent_id=STRIPE_TEST_PAYMENT_INTENT_ID,
+    **data_kwargs,
 ):
     """Create a Stripe order with a payment transaction for the PaymentIntent."""
 
@@ -3182,7 +3832,9 @@ def _create_stripe_order_with_payment(
         gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
         total_price_paid=Decimal("10.00"),
     )
-    data = _stripe_payment_transaction_data(data_shape, payment_intent_id)
+    data = _stripe_payment_transaction_data(
+        data_shape, payment_intent_id, **data_kwargs
+    )
     TransactionFactory.create(
         order=order,
         transaction_id=data["id"],
@@ -3198,6 +3850,7 @@ def _configure_refund_event(
     *,
     status="succeeded",
     payment_intent_id=STRIPE_TEST_PAYMENT_INTENT_ID,
+    payment_record_id=None,
     amount=1000,
 ):
     """Generate a Stripe refund event."""
@@ -3205,6 +3858,7 @@ def _configure_refund_event(
     refund = stripe_refund()
     refund.status = status
     refund.payment_intent = payment_intent_id
+    refund.payment_record = payment_record_id
     refund.amount = amount
 
     event = stripe_event()
@@ -3223,6 +3877,112 @@ def test_find_order_for_stripe_payment_intent(data_shape):
     _create_stripe_order_with_payment(payment_intent_id="pi_someotherintent")
 
     assert find_order_for_stripe_payment_intent(STRIPE_TEST_PAYMENT_INTENT_ID) == order
+
+
+@pytest.mark.parametrize("data_shape", ["record_event", "record_session"])
+def test_find_order_for_stripe_payment_record(data_shape):
+    """The order should be found from the PaymentRecord of a custom payment."""
+
+    order = _create_stripe_order_with_payment(
+        data_shape=data_shape, payment_intent_id=STRIPE_TEST_PAYMENT_RECORD_ID
+    )
+    _create_stripe_order_with_payment(
+        data_shape=data_shape, payment_intent_id="pr_test_someotherrecord"
+    )
+    _create_stripe_order_with_payment()
+
+    assert find_order_for_stripe_payment_record(STRIPE_TEST_PAYMENT_RECORD_ID) == order
+    assert find_order_for_stripe_payment_record("pr_test_nomatch") is None
+
+
+@pytest.mark.parametrize(
+    ("paid_session_payment", "find_order", "payment_id"),
+    [
+        (
+            {"payment_intent": None, "payment_record": STRIPE_TEST_PAYMENT_RECORD_ID},
+            find_order_for_stripe_payment_record,
+            STRIPE_TEST_PAYMENT_RECORD_ID,
+        ),
+        (
+            {"payment_intent": {"id": STRIPE_TEST_PAYMENT_INTENT_ID}},
+            find_order_for_stripe_payment_intent,
+            STRIPE_TEST_PAYMENT_INTENT_ID,
+        ),
+    ],
+)
+def test_stripe_order_fulfilled_from_session_can_be_found_for_refund(
+    paid_session_payment, find_order, payment_id
+):
+    """
+    The pending and stale order checks fulfill an order with its CheckoutSession,
+    which has the same ID as the session logged at checkout. The paid session
+    should replace that one, since only it has the PaymentIntent or
+    PaymentRecord that refunds are matched on.
+    """
+
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    session = {
+        "id": "cs_test_fulfilled_from_session",
+        "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+    }
+    order.get_object_flow().create_transaction(
+        {**session, "payment_intent": None},
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+    )
+    assert find_order(payment_id) is None
+
+    PendingOrder.objects.get(pk=order.id).get_object_flow().fulfill(
+        {
+            **session,
+            **paid_session_payment,
+            "payment_status": STRIPE_PAYMENT_STATUS_PAID,
+            "amount_total": 1000,
+        }
+    )
+
+    assert find_order(payment_id) == order
+    assert order.transactions.count() == 1
+    assert order.transactions.get().amount == Decimal("10.00")
+
+
+def test_stripe_order_cancelled_from_session_records_no_amount():
+    """
+    The pending order check cancels an order whose CheckoutSession expired, and
+    passes that session along. Nothing was paid, so the transaction logged at
+    checkout shouldn't pick up the session's total as its amount.
+    """
+
+    order = OrderFactory.create(
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    session = {
+        "id": "cs_test_cancelled_from_session",
+        "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+        "payment_intent": None,
+        "amount_total": 1000,
+    }
+    order.get_object_flow().create_transaction(
+        {**session, "status": "open", "payment_status": STRIPE_PAYMENT_STATUS_UNPAID},
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+    )
+
+    PendingOrder.objects.get(pk=order.id).get_object_flow().cancel(
+        api_response_data={
+            **session,
+            "status": "expired",
+            "payment_status": STRIPE_PAYMENT_STATUS_UNPAID,
+        }
+    )
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.CANCELED
+    assert order.transactions.get().amount == Decimal(0)
 
 
 def test_find_order_for_stripe_payment_intent_no_match():
@@ -3261,6 +4021,36 @@ def test_process_stripe_refund_updated(
     assert refund_transaction.amount == Decimal(amount) / 100
     assert refund_transaction.data == event.data.object.to_dict(for_json=True)
 
+    downgrade_task_mock.assert_called_once_with(order.id)
+
+
+def test_process_stripe_refund_updated_payment_record(
+    mocker, django_capture_on_commit_callbacks
+):
+    """
+    A refund for a custom payment method (e.g. PayPal) has a PaymentRecord and
+    no PaymentIntent; it should refund the order paid with that PaymentRecord.
+    """
+
+    downgrade_task_mock = mocker.patch(
+        "ecommerce.tasks.perform_downgrade_from_order.delay"
+    )
+    order = _create_stripe_order_with_payment(
+        data_shape="record_event", payment_intent_id=STRIPE_TEST_PAYMENT_RECORD_ID
+    )
+    event = _configure_refund_event(
+        payment_intent_id=None, payment_record_id=STRIPE_TEST_PAYMENT_RECORD_ID
+    )
+
+    with django_capture_on_commit_callbacks(execute=True):
+        result = process_stripe_refund_updated(event)
+
+    assert result == order
+    assert result.state == OrderStatus.REFUNDED
+    assert (
+        order.transactions.get(transaction_type=TRANSACTION_TYPE_REFUND).transaction_id
+        == event.data.object.id
+    )
     downgrade_task_mock.assert_called_once_with(order.id)
 
 
@@ -3342,8 +4132,17 @@ def test_process_stripe_refund_updated_wrong_order_state(
     downgrade_task_mock.assert_not_called()
 
 
-@pytest.mark.parametrize("payment_intent_id", [None, "pi_nomatchingorder"])
-def test_process_stripe_refund_updated_no_order(mocker, payment_intent_id):
+@pytest.mark.parametrize(
+    ("payment_intent_id", "payment_record_id"),
+    [
+        (None, None),
+        ("pi_nomatchingorder", None),
+        (None, "pr_test_nomatchingorder"),
+    ],
+)
+def test_process_stripe_refund_updated_no_order(
+    mocker, payment_intent_id, payment_record_id
+):
     """The refund should fail if there's no order for it."""
 
     downgrade_task_mock = mocker.patch(
@@ -3353,7 +4152,10 @@ def test_process_stripe_refund_updated_no_order(mocker, payment_intent_id):
 
     assert (
         process_stripe_refund_updated(
-            _configure_refund_event(payment_intent_id=payment_intent_id)
+            _configure_refund_event(
+                payment_intent_id=payment_intent_id,
+                payment_record_id=payment_record_id,
+            )
         )
         is False
     )
@@ -3492,19 +4294,26 @@ def test_generate_checkout_payload_compliance_data_error(
             "profile_incomplete": True,
             "error": USER_MSG_TYPE_PROFILE_INCOMPLETE,
             "missing_fields": ["last_name"],
+            "reason_code": "CS_701",
         }
     assert not PendingOrder.objects.filter(purchaser=user).exists()
 
 
 @pytest.mark.parametrize("get_url", [get_checkout_success_url, get_checkout_cancel_url])
 def test_get_checkout_return_url_cybersource(settings, get_url):
-    """CyberSource keeps returning to the callback route with no reference number."""
+    """
+    CyberSource keeps returning to the callback route on this app's host, with
+    no reference number, even for a checkout started from Learn.
+    """
 
     settings.SITE_BASE_URL = "https://mitxonline.example.com"
+    settings.MIT_LEARN_API_BASE_URL = "https://api.learn.example.com"
 
-    assert get_url(MITOL_PAYMENT_GATEWAY_CYBERSOURCE, "mitxonline-test-1") == urljoin(
-        settings.SITE_BASE_URL, reverse("checkout-result-callback")
-    )
+    assert get_url(
+        MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
+        "mitxonline-test-1",
+        return_to_learn=True,
+    ) == urljoin(settings.SITE_BASE_URL, reverse("checkout-result-callback"))
 
 
 @pytest.mark.parametrize(
@@ -3520,13 +4329,78 @@ def test_get_checkout_return_url_stripe(settings, get_url, route, path_part):
     settings.SITE_BASE_URL = "https://mitxonline.example.com"
     reference_number = "mitxonline-test-1"
 
-    url = get_url(MITOL_PAYMENT_GATEWAY_STRIPE, reference_number)
+    url, _, query = get_url(MITOL_PAYMENT_GATEWAY_STRIPE, reference_number).partition(
+        "?"
+    )
 
     assert url == urljoin(
         settings.SITE_BASE_URL,
         reverse(route, kwargs={"reference_number": reference_number}),
     )
     assert url.endswith(f"/checkout/result/{path_part}/{reference_number}/")
+    # Only the cancel URL is signed, since only it changes anything.
+    params = parse_qs(query)
+    tokens = params.get("token", [])
+    if path_part == "cancel":
+        assert len(tokens) == 1
+        assert is_checkout_cancel_signed(reference_number, tokens[0])
+    else:
+        assert tokens == []
+    assert "return" not in params
+
+
+@pytest.mark.parametrize(
+    ("learn_api_base_url", "expected_base_url", "expected_return"),
+    [
+        (
+            "https://api.learn.example.com/",
+            "https://api.learn.example.com/mitxonline",
+            ["learn"],
+        ),
+        # Unset, the checkout returns like one from this app's own cart.
+        ("", "https://mitxonline.example.com", []),
+    ],
+)
+@pytest.mark.parametrize("path_part", ["success", "cancel"])
+def test_get_checkout_return_url_stripe_for_learn(
+    settings, learn_api_base_url, expected_base_url, expected_return, path_part
+):
+    """
+    A checkout started from Learn's cart returns through this app's prefix on
+    Learn's API host, with both return URLs marked as Learn's. Without that
+    host it returns to this app's host, unmarked.
+    """
+
+    settings.SITE_BASE_URL = "https://mitxonline.example.com"
+    settings.MIT_LEARN_API_BASE_URL = learn_api_base_url
+    reference_number = "mitxonline-test-1"
+    get_url = (
+        get_checkout_success_url if path_part == "success" else get_checkout_cancel_url
+    )
+
+    url, _, query = get_url(
+        MITOL_PAYMENT_GATEWAY_STRIPE, reference_number, return_to_learn=True
+    ).partition("?")
+
+    assert url == f"{expected_base_url}/checkout/result/{path_part}/{reference_number}/"
+    params = parse_qs(query)
+    assert params.pop("return", []) == expected_return
+    if path_part == "cancel":
+        assert is_checkout_cancel_signed(reference_number, params.pop("token")[0])
+    assert params == {}
+
+
+@pytest.mark.parametrize(
+    ("token_reference", "expected"),
+    [("mitxonline-test-1", True), ("mitxonline-test-2", False), (None, False)],
+)
+def test_is_checkout_cancel_signed(token_reference, expected):
+    """A cancel token is only valid for the order it was signed for."""
+
+    token = sign_checkout_cancel(token_reference) if token_reference else None
+
+    assert is_checkout_cancel_signed("mitxonline-test-1", token) is expected
+    assert is_checkout_cancel_signed("mitxonline-test-1", "forged:token") is False
 
 
 @pytest.mark.parametrize("get_url", [get_checkout_success_url, get_checkout_cancel_url])
@@ -3574,7 +4448,1169 @@ def test_generate_checkout_payload_return_urls(
         assert success_url.endswith(
             f"/checkout/result/success/{order.reference_number}/"
         )
-        assert cancel_url.endswith(f"/checkout/result/cancel/{order.reference_number}/")
+        assert cancel_url.partition("?")[0].endswith(
+            f"/checkout/result/cancel/{order.reference_number}/"
+        )
     else:
         assert success_url.endswith(reverse("checkout-result-callback"))
         assert cancel_url.endswith(reverse("checkout-result-callback"))
+
+
+@pytest.mark.parametrize(
+    ("gateway_type", "enabled", "retry_fails", "expect_retry"),
+    [
+        (MITOL_PAYMENT_GATEWAY_STRIPE, True, False, True),
+        (MITOL_PAYMENT_GATEWAY_STRIPE, True, True, True),
+        (MITOL_PAYMENT_GATEWAY_STRIPE, False, False, False),
+        (MITOL_PAYMENT_GATEWAY_CYBERSOURCE, True, False, False),
+    ],
+)
+def test_generate_checkout_payload_retries_without_payment_method_types(  # noqa: PLR0913
+    mocker, settings, user, products, gateway_type, enabled, retry_fails, expect_retry
+):
+    """
+    If Stripe rejects the session, checkout should try once more without the
+    default payment method types, so a bad default doesn't stop learners paying.
+    """
+
+    settings.MITOL_PAYMENT_GATEWAY_STRIPE_ENABLE_PAYMENT_METHOD_TYPES = enabled
+    rejection = InvalidRequestError("Invalid allowed_payment_method_types", None)
+    session = mocker.MagicMock()
+    mock_start_payment = mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        side_effect=[
+            rejection,
+            rejection if retry_fails else {"payload": session},
+        ],
+    )
+    # Stripe logs the CheckoutSession as a transaction; that's not under test.
+    mocker.patch("ecommerce.models.Order.get_object_flow")
+    create_basket(user, products)
+    request = authed_request(user)
+
+    if expect_retry and not retry_fails:
+        result = generate_checkout_payload(request, gateway_type=gateway_type)
+        assert result["payload"] is session
+    else:
+        with pytest.raises(InvalidRequestError):
+            generate_checkout_payload(request, gateway_type=gateway_type)
+
+    assert mock_start_payment.call_count == (2 if expect_retry else 1)
+    first, last = (
+        mock_start_payment.call_args_list[0],
+        mock_start_payment.call_args_list[-1],
+    )
+    assert "payment_method_types" not in first.kwargs
+    if expect_retry:
+        assert last.args == first.args
+        assert last.kwargs["payment_method_types"] == []
+        assert last.kwargs["merchant_fields"] == first.kwargs["merchant_fields"]
+
+
+def _create_stripe_order(user, product):
+    """Create a pending Stripe order for the product."""
+
+    return LineFactory.create(
+        product_version=Version.objects.get_for_object(product).first(),
+        order__purchaser=user,
+        order__state=OrderStatus.PENDING,
+        order__gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+    ).order
+
+
+def _create_stripe_checkout_order(user, product, session_id="cs_test_open"):
+    """Create a pending Stripe order for the product, with its CheckoutSession logged."""
+
+    order = _create_stripe_order(user, product)
+    TransactionFactory.create(
+        order=order,
+        transaction_id=session_id,
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+        data={"object": STRIPE_OBJECT_CHECKOUT_SESSION, "id": session_id},
+    )
+    return order
+
+
+@pytest.mark.parametrize(
+    ("session_status", "action_reason", "cancel_reason", "expected", "cancelled"),
+    [
+        # Expired: the call goes through
+        (None, None, "", True, True),
+        # Refused: the session already expired
+        (
+            STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED,
+            None,
+            STRIPE_CANCEL_REASON_EXPIRED_UNPAID,
+            True,
+            True,
+        ),
+        # Refused: the payment was cancelled
+        (STRIPE_OVERALL_CHECKOUT_STATUS_CANCELLED, None, "abandoned", True, True),
+        # Refused: the payment failed and needs a new payment method
+        (
+            STRIPE_OVERALL_CHECKOUT_STATUS_PENDING_ACTION,
+            STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_PAYMENT_METHOD,
+            "",
+            True,
+            True,
+        ),
+        # Refused: the payment went through or is still in flight
+        (STRIPE_OVERALL_CHECKOUT_STATUS_PAID, None, "", False, False),
+        (STRIPE_OVERALL_CHECKOUT_STATUS_PENDING, None, "", False, False),
+        (
+            STRIPE_OVERALL_CHECKOUT_STATUS_PENDING_ACTION,
+            STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_ACTION,
+            "",
+            False,
+            False,
+        ),
+    ],
+)
+def test_expire_stripe_checkout_session(  # noqa: PLR0913
+    mocker,
+    user,
+    products,
+    session_status,
+    action_reason,
+    cancel_reason,
+    expected,
+    cancelled,
+):
+    """
+    The order's CheckoutSession is expired. If Stripe refuses, the session's
+    payment is checked, and only one that can't succeed counts as expired.
+    The order is cancelled once its session is expired, without waiting for
+    the webhook.
+    """
+
+    mock_client = mocker.patch("ecommerce.api._get_stripe_checkout_session_v1")()
+    mock_status = mocker.patch(
+        "ecommerce.api.process_stripe_checkout_session_status",
+        return_value={
+            "status": session_status,
+            "action_reason": action_reason,
+            "cancel_reason": cancel_reason,
+        },
+    )
+    if session_status:
+        mock_client.expire.side_effect = InvalidRequestError("not open", None)
+    order = _create_stripe_checkout_order(user, products[0])
+
+    assert expire_stripe_checkout_session(order) is expected
+
+    mock_client.expire.assert_called_once_with("cs_test_open")
+    if session_status:
+        mock_status.assert_called_once_with("cs_test_open")
+    else:
+        mock_status.assert_not_called()
+    order.refresh_from_db()
+    assert order.state == (OrderStatus.CANCELED if cancelled else OrderStatus.PENDING)
+
+
+@pytest.mark.parametrize(
+    "state", [OrderStatus.FULFILLED, OrderStatus.CANCELED, OrderStatus.ERRORED]
+)
+def test_expire_stripe_checkout_session_keeps_moved_order(
+    mocker, user, products, state
+):
+    """An order that left pending meanwhile keeps its state when its session expires."""
+
+    mocker.patch("ecommerce.api._get_stripe_checkout_session_v1")
+    order = _create_stripe_checkout_order(user, products[0])
+    Order.objects.filter(pk=order.pk).update(state=state)
+
+    assert expire_stripe_checkout_session(order) is True
+
+    order.refresh_from_db()
+    assert order.state == state
+
+
+@pytest.mark.parametrize(
+    ("error_code", "expected"),
+    [(STRIPE_ERROR_CODE_RESOURCE_MISSING, True), ("parameter_invalid", None)],
+)
+def test_expire_stripe_checkout_session_missing_in_stripe(
+    mocker, user, products, error_code, expected
+):
+    """
+    A session Stripe has no record of can't be paid, so it doesn't block
+    checkout; any other refusal to look it up still raises.
+    """
+
+    mock_client = mocker.patch("ecommerce.api._get_stripe_checkout_session_v1")()
+    mock_client.expire.side_effect = InvalidRequestError("No such session", None)
+    mock_client.retrieve.side_effect = InvalidRequestError(
+        "No such session", None, code=error_code
+    )
+    order = _create_stripe_checkout_order(user, products[0])
+
+    if expected is None:
+        with pytest.raises(InvalidRequestError):
+            expire_stripe_checkout_session(order)
+    else:
+        assert expire_stripe_checkout_session(order) is expected
+
+    # No webhook will come for a session Stripe doesn't have.
+    order.refresh_from_db()
+    assert order.state == (
+        OrderStatus.PENDING if expected is None else OrderStatus.CANCELED
+    )
+
+
+def test_expire_stripe_checkout_session_no_session(mocker, user):
+    """An order with no CheckoutSession logged has nothing to expire."""
+
+    mock_get_client = mocker.patch("ecommerce.api._get_stripe_checkout_session_v1")
+    order = OrderFactory.create(
+        purchaser=user, gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE
+    )
+
+    assert expire_stripe_checkout_session(order) is True
+    mock_get_client.assert_not_called()
+
+
+PAYMENT_IN_PROGRESS = {
+    "payment_in_progress": True,
+    "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+}
+
+
+@pytest.mark.parametrize(
+    ("already_paid", "same_product", "refused"),
+    [
+        (False, True, False),
+        (True, True, True),
+        (True, False, False),
+    ],
+)
+def test_supersede_open_stripe_checkouts(  # noqa: PLR0913
+    mocker, user, products, already_paid, same_product, refused
+):
+    """
+    Earlier in-flight Stripe orders have their sessions expired, however old
+    they are. Checkout is only refused when one of them is already paid for
+    something in the new order.
+    """
+
+    mock_expire = mocker.patch(
+        "ecommerce.api.expire_stripe_checkout_session", return_value=not already_paid
+    )
+    order = _create_stripe_checkout_order(
+        user, products[0] if same_product else products[1]
+    )
+    # A delayed webhook can leave a paid order pending past a session's lifetime.
+    Order.objects.filter(pk=order.pk).update(
+        created_on=now_in_utc() - timedelta(days=3)
+    )
+
+    new_order = _create_stripe_order(user, products[0])
+
+    assert supersede_open_stripe_checkouts(new_order) == (
+        {**PAYMENT_IN_PROGRESS, "order": order, "order_id": order.id}
+        if refused
+        else None
+    )
+    mock_expire.assert_called_once_with(order)
+
+
+def test_supersede_open_stripe_checkouts_skips_other_orders(mocker, user, products):
+    """
+    The new order, and orders that aren't pending Stripe checkouts for this
+    user, are left alone.
+    """
+
+    mock_expire = mocker.patch("ecommerce.api.expire_stripe_checkout_session")
+
+    _create_stripe_checkout_order(UserFactory.create(), products[0])
+    OrderFactory.create(
+        purchaser=user,
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
+    )
+    OrderFactory.create(
+        purchaser=user,
+        state=OrderStatus.CANCELED,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+    )
+
+    new_order = _create_stripe_order(user, products[0])
+
+    assert supersede_open_stripe_checkouts(new_order) is None
+    mock_expire.assert_not_called()
+
+
+def test_supersede_open_stripe_checkouts_session_still_opening(mocker, user, products):
+    """
+    An earlier order whose session another checkout is still opening is
+    cancelled, so that checkout refuses its page once it logs the session.
+    """
+
+    mock_expire = mocker.patch("ecommerce.api.expire_stripe_checkout_session")
+    opening_order = _create_stripe_order(user, products[0])
+
+    new_order = _create_stripe_order(user, products[0])
+
+    assert supersede_open_stripe_checkouts(new_order) is None
+
+    opening_order.refresh_from_db()
+    assert opening_order.state == OrderStatus.CANCELED
+    mock_expire.assert_not_called()
+
+
+def test_supersede_open_stripe_checkouts_skips_free_orders(mocker, user, products):
+    """
+    A free order is only pending while it's being fulfilled, and never opens a
+    payment page, so it isn't cancelled.
+    """
+
+    mock_expire = mocker.patch("ecommerce.api.expire_stripe_checkout_session")
+    free_order = _create_stripe_order(user, products[0])
+    Order.objects.filter(pk=free_order.pk).update(total_price_paid=0)
+
+    new_order = _create_stripe_order(user, products[0])
+
+    assert supersede_open_stripe_checkouts(new_order) is None
+
+    free_order.refresh_from_db()
+    assert free_order.state == OrderStatus.PENDING
+    mock_expire.assert_not_called()
+
+
+def test_supersede_open_stripe_checkouts_leaves_newer_orders(mocker, user, products):
+    """
+    A newer order isn't superseded, so two checkouts at once don't cancel each
+    other.
+    """
+
+    mock_expire = mocker.patch("ecommerce.api.expire_stripe_checkout_session")
+    order = _create_stripe_order(user, products[0])
+    newer_order = _create_stripe_order(user, products[0])
+
+    assert supersede_open_stripe_checkouts(order) is None
+
+    newer_order.refresh_from_db()
+    assert newer_order.state == OrderStatus.PENDING
+    mock_expire.assert_not_called()
+
+
+def test_supersede_open_stripe_checkouts_fulfilled_before_lock(mocker, user, products):
+    """
+    An earlier order a webhook fulfils after it was read, but before it's
+    locked, refuses checkout rather than being skipped.
+    """
+
+    earlier_order = _create_stripe_order(user, products[0])
+    new_order = _create_stripe_order(user, products[0])
+
+    def _lock_sees_fulfilled(order):
+        # The webhook fulfils the order just before it's locked.
+        Order.objects.filter(pk=earlier_order.pk).update(state=OrderStatus.FULFILLED)
+        return _cancel_if_no_stripe_session(order)
+
+    mocker.patch(
+        "ecommerce.api._cancel_if_no_stripe_session", side_effect=_lock_sees_fulfilled
+    )
+
+    payload = supersede_open_stripe_checkouts(new_order)
+
+    assert payload == {
+        **PAYMENT_IN_PROGRESS,
+        "order": earlier_order,
+        "order_id": earlier_order.id,
+    }
+    # The Learn redirect reports this state, so it has to be the current one.
+    assert payload["order"].state == OrderStatus.FULFILLED
+
+
+def test_supersede_open_stripe_checkouts_stripe_error(mocker, user, products):
+    """
+    If Stripe can't confirm an earlier session can't be paid, checkout is
+    refused with an error the learner can retry.
+    """
+
+    mock_expire = mocker.patch(
+        "ecommerce.api.expire_stripe_checkout_session",
+        side_effect=APIConnectionError("Stripe is down"),
+    )
+    mock_log = mocker.patch("ecommerce.api.log")
+    order = _create_stripe_checkout_order(user, products[1])
+
+    new_order = _create_stripe_order(user, products[0])
+
+    assert supersede_open_stripe_checkouts(new_order) == {
+        "checkout_unavailable": True,
+        "error": USER_MSG_TYPE_PAYMENT_ERROR,
+    }
+    mock_expire.assert_called_once_with(order)
+    mock_log.exception.assert_called_once()
+
+
+def test_supersede_open_stripe_checkouts_paid_beats_stripe_error(
+    mocker, user, products
+):
+    """
+    An earlier order already being paid is reported even if Stripe errors on
+    another one, so the learner isn't told to retry a payment that went through.
+    """
+
+    paid_order = _create_stripe_checkout_order(user, products[0])
+    erroring_order = _create_stripe_checkout_order(
+        user, products[1], session_id="cs_test_other"
+    )
+    mock_expire = mocker.patch(
+        "ecommerce.api.expire_stripe_checkout_session",
+        side_effect=[False, APIConnectionError("Stripe is down")],
+    )
+
+    new_order = _create_stripe_order(user, products[0])
+
+    assert supersede_open_stripe_checkouts(new_order) == {
+        **PAYMENT_IN_PROGRESS,
+        "order": paid_order,
+        "order_id": paid_order.id,
+    }
+    assert mock_expire.call_args_list == [
+        mocker.call(paid_order),
+        mocker.call(erroring_order),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fulfilled_after_start", "same_product", "refused"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_supersede_open_stripe_checkouts_fulfilled_since_start(
+    user, products, fulfilled_after_start, same_product, refused
+):
+    """
+    An order for the same thing fulfilled after this checkout started (e.g. by
+    a webhook racing it) refuses checkout; one fulfilled before it was already
+    covered by the checkout's duplicate checks.
+    """
+
+    fulfilled_order = _create_stripe_order(
+        user, products[0] if same_product else products[1]
+    )
+    Order.objects.filter(pk=fulfilled_order.pk).update(
+        state=OrderStatus.FULFILLED,
+        updated_on=now_in_utc()
+        + timedelta(seconds=1 if fulfilled_after_start else -60),
+    )
+
+    new_order = _create_stripe_order(user, products[0])
+
+    assert supersede_open_stripe_checkouts(new_order, since=now_in_utc()) == (
+        {
+            **PAYMENT_IN_PROGRESS,
+            "order": fulfilled_order,
+            "order_id": fulfilled_order.id,
+        }
+        if refused
+        else None
+    )
+
+
+@pytest.mark.parametrize("supersede_error", [None, PAYMENT_IN_PROGRESS])
+def test_generate_checkout_payload_supersedes_checkouts(
+    mocker, user, products, supersede_error
+):
+    """
+    Checkout supersedes earlier checkouts before starting the payment, and
+    cancels the new order if that returns an error.
+    """
+
+    create_basket(user, products)
+    mock_supersede = mocker.patch(
+        "ecommerce.api.supersede_open_stripe_checkouts", return_value=supersede_error
+    )
+    mock_start_payment = mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value={
+            "payload": mocker.Mock(
+                to_dict=mocker.Mock(
+                    return_value={
+                        "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+                        "id": "cs_new",
+                    }
+                )
+            )
+        },
+    )
+
+    payload = generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE
+    )
+
+    order = Order.objects.get(purchaser=user)
+    mock_supersede.assert_called_once_with(order, since=mocker.ANY)
+    if supersede_error:
+        assert payload == supersede_error
+        assert order.state == OrderStatus.CANCELED
+        mock_start_payment.assert_not_called()
+    else:
+        assert order.state == OrderStatus.PENDING
+        mock_start_payment.assert_called_once()
+
+
+def test_generate_checkout_payload_cancelled_during_start_payment(
+    mocker, user, products
+):
+    """
+    An order staff cancel while Stripe opens its session has that session
+    expired once it's logged, and its payment page isn't handed out.
+    """
+
+    create_basket(user, products)
+    mocker.patch("ecommerce.api.supersede_open_stripe_checkouts", return_value=None)
+    mock_expire = mocker.patch("ecommerce.api.expire_cancelled_stripe_checkout.delay")
+
+    def _start_payment(*args, **kwargs):
+        Order.objects.filter(purchaser=user).update(state=OrderStatus.CANCELED)
+        return {
+            "payload": mocker.Mock(
+                to_dict=mocker.Mock(
+                    return_value={
+                        "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+                        "id": "cs_new",
+                    }
+                )
+            )
+        }
+
+    mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment", side_effect=_start_payment
+    )
+
+    payload = generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE
+    )
+
+    order = Order.objects.get(purchaser=user)
+    assert payload == {
+        "order_cancelled": True,
+        "error": USER_MSG_TYPE_PAYMENT_ERROR,
+    }
+    assert order.transactions.filter(
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION
+    ).exists()
+    mock_expire.assert_called_once_with(order.id)
+
+
+def _stripe_session_payload(mocker, session_id):
+    """Return what start_payment returns for a Stripe CheckoutSession."""
+
+    return {
+        "payload": mocker.Mock(
+            to_dict=mocker.Mock(
+                return_value={
+                    "object": STRIPE_OBJECT_CHECKOUT_SESSION,
+                    "id": session_id,
+                }
+            )
+        )
+    }
+
+
+def test_generate_checkout_payload_superseded_while_opening(mocker, user, products):
+    """
+    A newer checkout that supersedes this one while Stripe opens its session
+    cancels the order, so this checkout expires the session once it's logged
+    and doesn't hand out the page.
+    """
+
+    create_basket(user, products[:1])
+    mock_expire_later = mocker.patch(
+        "ecommerce.api.expire_cancelled_stripe_checkout.delay"
+    )
+    mock_expire_now = mocker.patch("ecommerce.api.expire_stripe_checkout_session")
+
+    def _start_payment(*args, **kwargs):
+        # The newer checkout runs while this one waits on Stripe.
+        newer_order = _create_stripe_order(user, products[0])
+        assert supersede_open_stripe_checkouts(newer_order) is None
+        return _stripe_session_payload(mocker, "cs_first")
+
+    mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment", side_effect=_start_payment
+    )
+
+    payload = generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE
+    )
+
+    first_order = Order.objects.filter(purchaser=user).order_by("id").first()
+    assert payload == {
+        "order_cancelled": True,
+        "error": USER_MSG_TYPE_PAYMENT_ERROR,
+    }
+    assert first_order.state == OrderStatus.CANCELED
+    mock_expire_now.assert_not_called()
+    mock_expire_later.assert_called_once_with(first_order.id)
+
+
+def test_generate_checkout_payload_superseded_after_opening(mocker, user, products):
+    """
+    A newer checkout that runs once this one has logged its session expires
+    that session through Stripe instead of cancelling the order.
+    """
+
+    create_basket(user, products[:1])
+    mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value=_stripe_session_payload(mocker, "cs_first"),
+    )
+    payload = generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE
+    )
+    first_order = Order.objects.get(purchaser=user)
+    assert "payload" in payload
+
+    mock_expire = mocker.patch(
+        "ecommerce.api.expire_stripe_checkout_session", return_value=True
+    )
+    newer_order = _create_stripe_order(user, products[0])
+
+    assert supersede_open_stripe_checkouts(newer_order) is None
+    mock_expire.assert_called_once_with(first_order)
+    first_order.refresh_from_db()
+    assert first_order.state == OrderStatus.PENDING
+
+
+def test_generate_checkout_payload_free_skips_supersede(mocker, user):
+    """A free checkout opens no payment page, so it leaves open ones alone."""
+
+    with reversion.create_revision():
+        product = ProductFactory.create(price=0)
+    create_basket(user, [product])
+    mock_supersede = mocker.patch("ecommerce.api.supersede_open_stripe_checkouts")
+    mock_start_payment = mocker.patch("ecommerce.api.PaymentGateway.start_payment")
+    mocker.patch("ecommerce.api.fulfill_completed_order")
+
+    payload = generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE
+    )
+
+    assert payload["no_checkout"] is True
+    mock_supersede.assert_not_called()
+    mock_start_payment.assert_not_called()
+
+
+def test_generate_checkout_payload_cybersource_skips_supersede(mocker, user, products):
+    """A CyberSource checkout doesn't touch the learner's Stripe checkouts."""
+
+    create_basket(user, products)
+    mock_supersede = mocker.patch("ecommerce.api.supersede_open_stripe_checkouts")
+    mock_start_payment = mocker.patch("ecommerce.api.PaymentGateway.start_payment")
+
+    payload = generate_checkout_payload(
+        authed_request(user), gateway_type=MITOL_PAYMENT_GATEWAY_CYBERSOURCE
+    )
+
+    assert payload == mock_start_payment.return_value
+    mock_supersede.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("order_total", "discount", "holds_program", "program_entitled", "restored"),
+    [
+        (10, None, False, False, True),  # bought the run
+        (0, "code", False, False, True),  # bought it with a 100%-off code
+        (0, "program", True, False, True),  # free with a program the learner holds
+        (0, "program", False, True, True),  # free with a program, caller checked it
+        (0, "program", False, False, False),  # free with a program that was refunded
+    ],
+)
+def test_restore_paid_course_run_enrollment_payment(  # noqa: PLR0913
+    mocker, user, order_total, discount, holds_program, program_entitled, restored
+):
+    """An order that came free with a program only counts while the program is paid for"""
+    run = CourseRunFactory.create()
+    enrollment = CourseRunEnrollmentFactory.create(
+        user=user, run=run, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+    )
+    order = OrderFactory.create(
+        purchaser=user, state=OrderStatus.FULFILLED, total_price_paid=order_total
+    )
+    PaidCourseRun.objects.create(user=user, course_run=run, order=order)
+    if discount:
+        DiscountRedemptionFactory.create(
+            redeemed_by=user,
+            redeemed_order=order,
+            redeemed_discount=(
+                InternalDiscountFactory
+                if discount == "program"
+                else UnlimitedUseDiscountFactory
+            ).create(amount=100, discount_type=DISCOUNT_TYPE_PERCENT_OFF),
+        )
+    if holds_program:
+        program = ProgramFactory.create()
+        program.add_requirement(run.course)
+        PaidProgram.objects.create(
+            user=user,
+            program=program,
+            order=OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED),
+        )
+    mocker.patch(
+        "courses.models.CourseRun.is_upgradable",
+        new_callable=mocker.PropertyMock,
+        return_value=True,
+    )
+    mock_enroll = mocker.patch(
+        "ecommerce.api.create_run_enrollments", return_value=([enrollment], True)
+    )
+
+    result = restore_paid_course_run_enrollment(
+        user, run, program_entitled=program_entitled
+    )
+
+    assert (result == enrollment) is restored
+    assert mock_enroll.called is restored
+
+
+@pytest.mark.parametrize("case", ["already_verified", "not_upgradable"])
+def test_restore_paid_course_run_enrollment_no_reenroll(mocker, user, case):
+    """
+    An enrollment that's already verified is returned without re-enrolling, and
+    a run past its upgrade deadline isn't restored.
+    """
+    run = CourseRunFactory.create()
+    enrollment = CourseRunEnrollmentFactory.create(
+        user=user,
+        run=run,
+        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        if case == "already_verified"
+        else EDX_ENROLLMENT_AUDIT_MODE,
+    )
+    PaidCourseRun.objects.create(
+        user=user,
+        course_run=run,
+        order=OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED),
+    )
+    mocker.patch(
+        "courses.models.CourseRun.is_upgradable",
+        new_callable=mocker.PropertyMock,
+        return_value=case != "not_upgradable",
+    )
+    mock_enroll = mocker.patch("ecommerce.api.create_run_enrollments")
+
+    result = restore_paid_course_run_enrollment(user, run)
+
+    assert result == (enrollment if case == "already_verified" else None)
+    mock_enroll.assert_not_called()
+
+
+@pytest.mark.parametrize("edx_enrolled", [True, False])
+def test_restore_paid_course_run_enrollment_resets_edx_retries(
+    mocker, user, edx_enrolled
+):
+    """A restore whose edX call fails gets a fresh repair retry budget"""
+    run = CourseRunFactory.create()
+    enrollment = CourseRunEnrollmentFactory.create(
+        user=user,
+        run=run,
+        enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE,
+        edx_enrolled=edx_enrolled,
+        edx_enrollment_retry_count=5,
+    )
+    PaidCourseRun.objects.create(
+        user=user,
+        course_run=run,
+        order=OrderFactory.create(
+            purchaser=user, state=OrderStatus.FULFILLED, total_price_paid=10
+        ),
+    )
+    mocker.patch(
+        "courses.models.CourseRun.is_upgradable",
+        new_callable=mocker.PropertyMock,
+        return_value=True,
+    )
+    mocker.patch(
+        "ecommerce.api.create_run_enrollments", return_value=([enrollment], True)
+    )
+
+    restore_paid_course_run_enrollment(user, run)
+
+    enrollment.refresh_from_db()
+    assert enrollment.edx_enrollment_retry_count == (5 if edx_enrolled else 0)
+
+
+def _stripe_refund_response(status="succeeded", **overrides):
+    """A ProcessorResponse like the one StripePaymentGateway.perform_refund returns."""
+
+    refund = stripe_refund()
+    refund.status = status
+    refund.amount = 1000
+    state = {
+        "succeeded": ProcessorResponse.STATE_ACCEPTED,
+        "pending": ProcessorResponse.STATE_PENDING,
+        "requires_action": ProcessorResponse.STATE_PENDING,
+        "canceled": ProcessorResponse.STATE_CANCELLED,
+        "failed": ProcessorResponse.STATE_ERROR,
+    }[status]
+
+    return ProcessorResponse(
+        state=state,
+        message=f"Stripe refund {refund.id} status: {status}",
+        response_code=status,
+        transaction_id=refund.id,
+        response_data=refund.to_dict(for_json=True),
+        **overrides,
+    )
+
+
+@pytest.fixture
+def stripe_refund_gateway(mocker):
+    """Mock the Stripe client call; returns the mock for PaymentGateway.start_refund."""
+
+    mocker.patch("ecommerce.tasks.perform_downgrade_from_order.delay")
+    return mocker.patch(
+        "mitol.payment_gateway.api.PaymentGateway.start_refund",
+        return_value=_stripe_refund_response("succeeded"),
+    )
+
+
+@pytest.mark.parametrize("data_shape", ["event", "session", "session_expanded"])
+def test_refund_order_stripe_succeeded(
+    settings,
+    stripe_refund_gateway,
+    data_shape,
+    django_capture_on_commit_callbacks,
+    mocker,
+):
+    """A succeeded Stripe refund is recorded now; the order's gateway is used, not the default."""
+
+    settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY = MITOL_PAYMENT_GATEWAY_CYBERSOURCE
+    downgrade_mock = mocker.patch("ecommerce.tasks.perform_downgrade_from_order.delay")
+    order = _create_stripe_order_with_payment(data_shape=data_shape)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        result = refund_order(
+            order_id=order.id, refund_reason="Learner asked", unenroll=True
+        )
+
+    assert result == (True, "")
+    assert stripe_refund_gateway.call_args.args[0] == MITOL_PAYMENT_GATEWAY_STRIPE
+    refund_request = stripe_refund_gateway.call_args.args[1]
+    assert refund_request.transaction_id == STRIPE_TEST_PAYMENT_INTENT_ID
+    assert refund_request.refund_amount == Decimal("10.00")
+    # Our free-text reason is not passed to Stripe as its refund reason.
+    assert "refund_reason" not in stripe_refund_gateway.call_args.kwargs
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.REFUNDED
+    refund_transaction = order.transactions.get(
+        transaction_type=TRANSACTION_TYPE_REFUND
+    )
+    assert refund_transaction.transaction_id == "re_1Nispe2eZvKYlo2Cd31jOCgZ"
+    assert refund_transaction.amount == Decimal("10.00")
+    assert refund_transaction.reason == "Learner asked"
+    assert refund_transaction.data["object"] == "refund"
+    downgrade_mock.assert_called_once_with(order.id)
+
+
+@pytest.mark.parametrize("status", ["pending", "requires_action"])
+def test_refund_order_stripe_pending(stripe_refund_gateway, status):
+    """A refund Stripe hasn't finished isn't recorded; the webhook does that."""
+
+    stripe_refund_gateway.return_value = _stripe_refund_response(status)
+    order = _create_stripe_order_with_payment()
+
+    assert refund_order(order_id=order.id, unenroll=True) == (
+        True,
+        STRIPE_REFUND_PENDING_MESSAGE,
+    )
+
+    order.refresh_from_db()
+    assert order.state == OrderStatus.FULFILLED
+    assert not order.transactions.filter(
+        transaction_type=TRANSACTION_TYPE_REFUND
+    ).exists()
+
+
+@pytest.mark.parametrize("status", ["failed", "canceled"])
+def test_refund_order_stripe_unsuccessful(stripe_refund_gateway, status):
+    """Failed or canceled Stripe refunds return a failure and change nothing."""
+
+    stripe_refund_gateway.return_value = _stripe_refund_response(status)
+    order = _create_stripe_order_with_payment()
+
+    success, message = refund_order(order_id=order.id)
+
+    assert success is False
+    assert "was not successful" in message
+    order.refresh_from_db()
+    assert order.state == OrderStatus.FULFILLED
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        InvalidRequestError(
+            "Charge ch_123 has already been refunded.", param="payment_intent"
+        ),
+        APIConnectionError("no connection"),
+    ],
+)
+def test_refund_order_stripe_api_error(stripe_refund_gateway, error):
+    """Stripe errors (including an already-refunded PaymentIntent) return a failure."""
+
+    stripe_refund_gateway.side_effect = error
+    order = _create_stripe_order_with_payment()
+
+    success, message = refund_order(order_id=order.id)
+
+    assert success is False
+    assert str(error) in message
+    order.refresh_from_db()
+    assert order.state == OrderStatus.FULFILLED
+
+
+def test_refund_order_stripe_no_payment_intent(stripe_refund_gateway):
+    """Orders with no PaymentIntent can't be refunded through the gateway."""
+
+    order = _create_stripe_order_with_payment(payment_intent_id=None)
+
+    success, message = refund_order(order_id=order.id)
+
+    assert success is False
+    assert "no Stripe PaymentIntent" in message
+    stripe_refund_gateway.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("refund_amount", "allowed"),
+    [(None, True), (10.0, True), ("10.00", True), (5.0, False), (11, False)],
+)
+def test_refund_order_stripe_amount(stripe_refund_gateway, refund_amount, allowed):
+    """Only a refund of the full order total is allowed for Stripe orders."""
+
+    order = _create_stripe_order_with_payment()
+
+    success, message = refund_order(order_id=order.id, refund_amount=refund_amount)
+
+    assert success is allowed
+    if not allowed:
+        assert "only a full refund" in message
+        stripe_refund_gateway.assert_not_called()
+
+
+@pytest.mark.parametrize("webhook_first", [True, False])
+def test_refund_order_stripe_webhook_race(
+    mocker,
+    stripe_refund_gateway,
+    webhook_first,
+    django_capture_on_commit_callbacks,
+):
+    """
+    refund_order and process_stripe_refund_updated recording the same refund,
+    in either order, makes one refund transaction and one downgrade.
+    """
+
+    downgrade_mock = mocker.patch("ecommerce.tasks.perform_downgrade_from_order.delay")
+    order = _create_stripe_order_with_payment()
+    event = _configure_refund_event()
+
+    def run_webhook():
+        process_stripe_refund_updated(event)
+
+    def webhook_lands_during_refund(*_args, **_kwargs):
+        run_webhook()
+        return _stripe_refund_response("succeeded")
+
+    with django_capture_on_commit_callbacks(execute=True):
+        if webhook_first:
+            # The webhook lands while refund_order waits on Stripe.
+            stripe_refund_gateway.side_effect = webhook_lands_during_refund
+            result = refund_order(order_id=order.id, unenroll=True)
+        else:
+            result = refund_order(order_id=order.id, unenroll=True)
+            run_webhook()
+
+    assert result == (True, "")
+    order.refresh_from_db()
+    assert order.state == OrderStatus.REFUNDED
+    assert (
+        order.transactions.filter(transaction_type=TRANSACTION_TYPE_REFUND).count() == 1
+    )
+    downgrade_mock.assert_called_once_with(order.id)
+
+
+@pytest.mark.parametrize("data_shape", ["event", "session", "session_expanded"])
+def test_has_gateway_refundable_payment_stripe(data_shape):
+    """A paid Stripe card payment is refundable, whatever shape the data is in."""
+
+    order = _create_stripe_order_with_payment(data_shape=data_shape)
+
+    assert _has_gateway_refundable_payment(order) is True
+
+
+@pytest.mark.parametrize(
+    "data_kwargs",
+    [
+        {"payment_intent_id": None},
+        {"amount_total": 0},
+    ],
+)
+def test_has_gateway_refundable_payment_stripe_not_refundable(data_kwargs):
+    """No PaymentIntent or a $0 session isn't refundable."""
+
+    order = _create_stripe_order_with_payment(**data_kwargs)
+
+    assert _has_gateway_refundable_payment(order) is False
+
+
+def test_has_gateway_refundable_payment_stripe_stale_unpaid_status():
+    """
+    The order was only fulfilled because Stripe reported the payment, so a
+    stored session snapshot that still says unpaid (a delayed payment method
+    that settled before the webhook arrived) doesn't make it unrefundable.
+    """
+
+    order = _create_stripe_order_with_payment(payment_status="unpaid")
+
+    assert _has_gateway_refundable_payment(order) is True
+
+
+def test_has_gateway_refundable_payment_stripe_administrative():
+    """Administratively fulfilled orders aren't refundable."""
+
+    order = OrderFactory.create(
+        state=OrderStatus.FULFILLED, gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE
+    )
+    TransactionFactory.create(
+        order=order,
+        transaction_type=TRANSACTION_TYPE_PAYMENT,
+        data={**ADMIN_FULFILLED_PAYMENT_DATA},
+    )
+
+    assert _has_gateway_refundable_payment(order) is False
+
+
+def test_has_gateway_refundable_payment_stripe_card_with_payment_record():
+    """A PaymentRecord alone doesn't make a card payment non-refundable."""
+
+    order = _create_stripe_order_with_payment()
+    payment = order.transactions.get(transaction_type=TRANSACTION_TYPE_PAYMENT)
+    payment.data["data"]["object"]["payment_record"] = "pr_123"
+    payment.save()
+
+    assert _has_gateway_refundable_payment(order) is True
+
+
+def test_has_gateway_refundable_payment_stripe_ignores_cybersource_fields():
+    """Stripe orders are judged by Stripe data, not CyberSource's req_amount."""
+
+    order = _create_stripe_order_with_payment(payment_intent_id=None)
+    payment = order.transactions.get(transaction_type=TRANSACTION_TYPE_PAYMENT)
+    payment.data.update({"req_amount": 10, "req_currency": "USD"})
+    payment.save()
+
+    assert _has_gateway_refundable_payment(order) is False
+
+
+def test_auto_refund_request_stripe_refunds_and_approves(stripe_refund_gateway):
+    """A Stripe order is auto-refunded and the request approved."""
+
+    order = _create_stripe_order_with_payment()
+    request = _refund_request(order)
+
+    assert auto_refund_request(request.id) == (True, "")
+
+    request.refresh_from_db()
+    order.refresh_from_db()
+    assert request.status == RefundRequestStatus.APPROVED
+    assert order.state == OrderStatus.REFUNDED
+
+
+def test_auto_refund_request_stripe_pending_stays_approved(stripe_refund_gateway):
+    """A Stripe refund that's pending keeps the request approved."""
+
+    stripe_refund_gateway.return_value = _stripe_refund_response("pending")
+    order = _create_stripe_order_with_payment()
+    request = _refund_request(order)
+
+    assert auto_refund_request(request.id) == (True, "")
+
+    request.refresh_from_db()
+    order.refresh_from_db()
+    assert request.status == RefundRequestStatus.APPROVED
+    assert order.state == OrderStatus.FULFILLED
+
+
+def test_auto_refund_request_stripe_failure_reverts_to_pending(stripe_refund_gateway):
+    """A definite Stripe failure puts the request back to pending."""
+
+    stripe_refund_gateway.return_value = _stripe_refund_response("failed")
+    order = _create_stripe_order_with_payment()
+    request = _refund_request(order)
+
+    refunded, message = auto_refund_request(request.id)
+
+    assert refunded is False
+    assert message
+    request.refresh_from_db()
+    assert request.status == RefundRequestStatus.PENDING
+
+
+def _log_initial_stripe_session(order, session_id="cs_initial"):
+    """Log the unpaid CheckoutSession as checkout does, before the payment."""
+
+    return TransactionFactory.create(
+        order=order,
+        transaction_id=session_id,
+        transaction_type=TRANSACTION_TYPE_PAYMENT,
+        reason=STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
+        data={
+            "id": session_id,
+            "object": "checkout.session",
+            "payment_intent": None,
+            "payment_status": "unpaid",
+            "amount_total": 1000,
+            "currency": "usd",
+        },
+    )
+
+
+def test_stripe_refund_uses_paid_transaction_not_initial_session(
+    stripe_refund_gateway,
+):
+    """The unpaid session logged at checkout (oldest row) isn't mistaken for the payment."""
+
+    order = OrderFactory.create(
+        state=OrderStatus.FULFILLED,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    _log_initial_stripe_session(order)
+    data = _stripe_payment_transaction_data("event", STRIPE_TEST_PAYMENT_INTENT_ID)
+    TransactionFactory.create(
+        order=order,
+        transaction_id=data["id"],
+        transaction_type=TRANSACTION_TYPE_PAYMENT,
+        data=data,
+    )
+
+    assert _has_gateway_refundable_payment(order) is True
+    assert refund_order(order_id=order.id) == (True, "")
+    refund_request = stripe_refund_gateway.call_args.args[1]
+    assert refund_request.transaction_id == STRIPE_TEST_PAYMENT_INTENT_ID
+
+
+def test_fulfillment_refreshes_reused_initial_session_transaction():
+    """Fulfilling from the session itself (same ID) stores the paid session data."""
+
+    order = OrderFactory.create(
+        state=OrderStatus.FULFILLED,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        total_price_paid=Decimal("10.00"),
+    )
+    _log_initial_stripe_session(order, session_id="cs_reused")
+    paid_session = _stripe_payment_transaction_data(
+        "session", STRIPE_TEST_PAYMENT_INTENT_ID
+    )
+    paid_session["id"] = "cs_reused"
+
+    order.get_object_flow().create_transaction(paid_session)
+
+    assert order.transactions.count() == 1
+    assert _has_gateway_refundable_payment(order) is True

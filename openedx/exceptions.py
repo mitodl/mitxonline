@@ -15,8 +15,8 @@ class EdxApiUserUpdateError(Exception):
     """Exception updating the edX user via API"""
 
 
-class EdxApiUserDoesNotExistError(Exception):
-    """An edX user does not exist"""
+class EdxEnrollmentsJwtError(Exception):
+    """A new enrollments JWT, requested after edX rejected the cached one, could not be got"""
 
 
 class EdxApiEnrollErrorException(Exception):  # noqa: N818
@@ -104,25 +104,6 @@ class UnknownEdxApiEmailSettingsException(Exception):  # noqa: N818
         self.base_exc = base_exc
         if msg is None:
             msg = f"Unexpected error for user {self.user.edx_username} ({self.user.email}) email subscription in course run '{self.course_run.courseware_id}' ({type(base_exc).__name__}: {base_exc!s})"
-        super().__init__(msg)
-
-
-class EdxApiRegistrationValidationException(Exception):  # noqa: N818
-    """An edX Registration Validation API call resulted in an error response"""
-
-    def __init__(self, username, response, msg=None):
-        """
-        Sets exception properties and adds a default message
-
-        Args:
-            username (str): The username being compared for uniqueness
-            response (requests.Response): edX response for username validation
-        """
-        self.edx_username = username
-        self.response = response
-        if msg is None:
-            # Set some default useful error message
-            msg = f"EdX API error validating registration username {self.edx_username}.\n{get_error_response_summary(self.response)}"
         super().__init__(msg)
 
 

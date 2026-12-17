@@ -13,8 +13,13 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Count, Q
-from django.http import Http404, HttpResponse, HttpResponseRedirect
-from django.shortcuts import render
+from django.http import (
+    Http404,
+    HttpResponse,
+    HttpResponseForbidden,
+    HttpResponseRedirect,
+)
+from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
@@ -23,6 +28,7 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema
 from mitol.common.utils import now_in_utc
 from mitol.olposthog.features import is_enabled as is_posthog_enabled
 from mitol.payment_gateway.api import PaymentGateway
+from mitol.payment_gateway.constants import MITOL_PAYMENT_GATEWAY_STRIPE
 from rest_framework import mixins, serializers, status
 from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.decorators import action
@@ -40,6 +46,9 @@ from rest_framework.viewsets import (
 from rest_framework_extensions.mixins import NestedViewSetMixin
 
 from b2b.api import is_product_courserun, is_product_program
+from compliance.exceptions import ExportComplianceError
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
+from courses.exceptions import CountryBlockedError
 from courses.models import (
     Course,
     CourseRun,
@@ -51,7 +60,12 @@ from courses.models import (
 )
 from courses.utils import is_uai_course_run, is_uai_program, is_xpro_course_run
 from ecommerce import api
-from ecommerce.constants import PAYMENT_TYPE_FINANCIAL_ASSISTANCE
+from ecommerce.constants import (
+    CHECKOUT_RETURN_LEARN,
+    CHECKOUT_RETURN_PARAM,
+    LEARN_API_MITXONLINE_PATH_PREFIX,
+    PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
+)
 from ecommerce.discounts import DiscountType
 from ecommerce.exceptions import (
     VerifiedProgramCourseNotInProgramError,
@@ -87,6 +101,7 @@ from ecommerce.serializers import (
     UserDiscountMetaSerializer,
     UserDiscountSerializer,
 )
+from ecommerce.tasks import expire_cancelled_stripe_checkout
 from ecommerce.views.utils import AttachDiscountProductMixin
 from flexiblepricing.api import determine_courseware_flexible_price_discount
 from flexiblepricing.models import FlexiblePriceTier
@@ -105,7 +120,6 @@ from main.constants import (
     USER_MSG_TYPE_PAYMENT_DECLINED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_ERROR_UNKNOWN,
-    USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
     USER_MSG_TYPE_PROFILE_INCOMPLETE,
 )
 from main.utils import redirect_with_user_message
@@ -120,6 +134,29 @@ def _learn_dashboard_redirect(order, order_status=OrderStatus.FULFILLED):
     """Build an HttpResponseRedirect to the Learn dashboard with order info."""
     return HttpResponseRedirect(
         f"{settings.MIT_LEARN_DASHBOARD_URL}?order_status={order_status}&order_id={order.id}"
+    )
+
+
+def _is_learn_checkout_return(request):
+    """Whether Stripe returned the learner from a checkout in Learn's cart."""
+    return request.GET.get(CHECKOUT_RETURN_PARAM) == CHECKOUT_RETURN_LEARN
+
+
+def _learn_login_redirect(request):
+    """
+    Send a logged-out learner returning from a Learn-cart checkout to log in on
+    Learn, then back to this page.
+
+    These returns come through Learn's API host, whose gateway serves this app
+    under a path prefix it strips before Django sees the request. This app's
+    own login builds `next` from the path it sees, so it would send the learner
+    back outside this app. Learn's login redirects to a relative `next` on its
+    API host, so `next` is this page's path with the prefix put back.
+    """
+    learn_api_base_url = settings.MIT_LEARN_API_BASE_URL.rstrip("/")
+    next_path = f"{LEARN_API_MITXONLINE_PATH_PREFIX}{request.get_full_path()}"
+    return HttpResponseRedirect(
+        f"{learn_api_base_url}/login?{urlencode({'next': next_path})}"
     )
 
 
@@ -282,10 +319,14 @@ class BasketItemViewSet(
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
+        """Return just basket items owned by the user."""
+
         return BasketItem.objects.filter(basket__user=self.request.user)
 
     def create(self, request, *args, **kwargs):  # noqa: ARG002
-        basket = Basket.objects.get(user=request.user)
+        """Create a basket item, ensuring the item/basket is owned by the current user."""
+
+        basket = api.establish_basket_for_request(request)
         product_id = request.data.get("product")
         serializer = self.get_serializer(
             data={"product": product_id, "basket": basket.id}
@@ -860,7 +901,7 @@ class CheckoutCallbackView(View):
         ):
             user_email = (
                 "anonymous"
-                if not request.user or request.user.is_anomymous
+                if not request.user or request.user.is_anonymous
                 else request.user.email
             )
 
@@ -868,9 +909,7 @@ class CheckoutCallbackView(View):
                 "CheckoutCallbackView: unable to validate the processor payload for user %s",
                 user_email,
             )
-            return Response(
-                "Unable to validate request.", status=status.HTTP_403_UNAUTHORIZED
-            )
+            return HttpResponseForbidden("Unable to validate request.")
 
         with transaction.atomic():
             order = api.get_order_from_cybersource_payment_response(request)
@@ -919,13 +958,19 @@ class CheckoutResultSuccessView(View):
     Landing page for a user returning from a successful Stripe checkout.
 
     Stripe sends the actual result of the transaction to the webhook
-    asynchronously, so landing here doesn't mean the payment went through.
-    This only redirects the user to their dashboard with a message saying the
-    payment is being processed; it doesn't touch the order.
+    asynchronously, so landing here doesn't mean the order is fulfilled yet.
+    This redirects the user to the Learn dashboard with the order's current
+    state, or to the Learn dashboard alone if they aren't logged in or have no
+    order with this reference; it doesn't touch the order. A logged-out learner
+    returning from Learn's cart logs in on Learn first (see
+    _learn_login_redirect).
     """
 
     def get(self, request, reference_number):
         """Redirect the user to the appropriate dashboard."""
+
+        if not request.user.is_authenticated and _is_learn_checkout_return(request):
+            return _learn_login_redirect(request)
 
         order = (
             Order.objects.filter(
@@ -936,24 +981,71 @@ class CheckoutResultSuccessView(View):
         )
 
         if order:
+            # The state logged here is the order_status sent to Learn, so this
+            # line shows whether the webhook fulfilled the order before the
+            # learner returned from Stripe.
+            log.info(
+                "CheckoutResultSuccessView: order=%s order_state=%s user=%s",
+                order.reference_number,
+                order.state,
+                request.user.id,
+            )
             return _learn_dashboard_redirect(order, order_status=order.state)
 
-        return redirect_with_user_message(
-            reverse("user-dashboard"),
-            {"type": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING},
+        log.info(
+            "CheckoutResultSuccessView: no matching order: order=%s user=%s",
+            reference_number,
+            request.user.id,
         )
+        return HttpResponseRedirect(settings.MIT_LEARN_DASHBOARD_URL)
 
 
 class CheckoutResultCancelView(LoginRequiredMixin, View):
     """
     Landing page for a user who cancelled a Stripe checkout.
 
-    This only redirects the user back to the cart; the order is left for the
-    webhook to resolve when Stripe expires the checkout session.
+    This queues expiring the order's checkout session, so the payment page
+    can't still be used (e.g. from another tab), and redirects the user back to
+    the cart they checked out from: MIT Learn's, if the cancel URL says so, or
+    this app's. The order is cancelled once Stripe confirms the session
+    expired. Only the signed cancel URL given to Stripe expires the session, so
+    a link from elsewhere can't cancel the learner's checkout.
+
+    A logged-out learner logs in first and comes back here, on Learn for a
+    checkout from Learn's cart (see _learn_login_redirect).
     """
 
-    def get(self, request, reference_number):  # noqa: ARG002
+    def handle_no_permission(self):
+        """Send a logged-out learner to log in, on Learn if they came from there."""
+        if _is_learn_checkout_return(self.request):
+            return _learn_login_redirect(self.request)
+        return super().handle_no_permission()
+
+    def get(self, request, reference_number):
         """Redirect the user to the cart with the payment cancelled message."""
+
+        log.info(
+            "CheckoutResultCancelView: order=%s user=%s",
+            reference_number,
+            request.user.id,
+        )
+
+        order = Order.objects.filter(
+            reference_number=reference_number,
+            purchaser=request.user,
+            state=OrderStatus.PENDING,
+            gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+        ).first()
+
+        if order and api.is_checkout_cancel_signed(
+            reference_number, request.GET.get("token")
+        ):
+            expire_cancelled_stripe_checkout.delay(order.id)
+
+        if _is_learn_checkout_return(request):
+            return HttpResponseRedirect(
+                f"{settings.MIT_LEARN_BASE_URL}/cart?order_status={OrderStatus.CANCELED}"
+            )
 
         return redirect_with_user_message(
             reverse("cart"), {"type": USER_MSG_TYPE_PAYMENT_CANCELLED}
@@ -1094,20 +1186,21 @@ class CheckoutProductView(RedirectView):
             return None
         run = runs[0]
 
-        # Only a program the learner actually paid for counts - a verified
+        # Only a program the learner actually paid for counts - an upgraded
         # enrollment can also be set without a purchase (e.g. by staff), and
         # that shouldn't make the program's courses free.
         # order_by keeps this deterministic if the learner somehow holds more
-        # than one matching verified program enrollment (e.g. the course is
+        # than one matching upgraded program enrollment (e.g. the course is
         # in multiple programs) -- prefer the most recently created one.
         program_enrollment = (
             ProgramEnrollment.objects.filter(
                 user=self.request.user,
-                enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+                enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
                 active=True,
                 program__all_requirements__course=run.course,
                 program__id__in=PaidProgram.objects.filter(
-                    user=self.request.user
+                    user=self.request.user,
+                    order__state=OrderStatus.FULFILLED,
                 ).values_list("program__id", flat=True),
             )
             .distinct()
@@ -1132,6 +1225,11 @@ class CheckoutProductView(RedirectView):
             api.create_verified_program_course_run_enrollment(
                 self.request, run, program_enrollment.program
             )
+        except (CountryBlockedError, ExportComplianceError):
+            # Restoring a run the learner already paid for enrolls directly, so
+            # a block surfaces as these rather than as a checkout result. The
+            # cause is logged where it's raised.
+            return None
         except (
             VerifiedProgramNoEnrollmentError,
             VerifiedProgramCourseNotInProgramError,
@@ -1200,6 +1298,46 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
             )
         return ga_purchase_payload
 
+    def _restore_paid_basket_runs(self, request):
+        """
+        If the basket holds just a course run the learner already paid for,
+        restore that verified enrollment and empty the basket.
+
+        Checkout refuses it as a duplicate purchase, but the learner reaches it
+        by upgrading an enrollment that was moved off verified (e.g. set to
+        audit), so give them back what the existing order paid for. An upgrade
+        puts a single run in the basket; anything else keeps the duplicate
+        message rather than restoring part of the basket.
+
+        Returns:
+        - bool: True if the enrollment was restored
+        """
+        with transaction.atomic():
+            basket = api.establish_basket_for_request(request, for_update=True)
+            items = list(basket.basket_items.select_related("product"))
+            if len(items) != 1:
+                return False
+            run = items[0].product.purchasable_object
+            if not isinstance(run, CourseRun):
+                return False
+            if CourseRunEnrollment.objects.filter(
+                user=request.user,
+                run=run,
+                enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+            ).exists():
+                # Already verified: nothing to restore, keep the duplicate message
+                return False
+            try:
+                restored = api.restore_paid_course_run_enrollment(request.user, run)
+            except (CountryBlockedError, ExportComplianceError):
+                # The cause is logged where it's raised.
+                return False
+            if restored is None:
+                return False
+            basket.basket_items.all().delete()
+            BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+        return True
+
     def get(self, request):  # noqa: PLR0911, C901
         try:
             checkout_payload = api.generate_checkout_payload(request)
@@ -1241,6 +1379,8 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
         if "no_checkout" in checkout_payload:
             return _learn_dashboard_redirect(checkout_payload["order"])
         if "purchased_same_courserun" in checkout_payload:
+            if self._restore_paid_basket_runs(request):
+                return redirect(reverse("user-dashboard"))
             return redirect_with_user_message(
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_ENROLL_DUPLICATED},
@@ -1260,6 +1400,17 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_BASKET_EMPTY},
             )
+        if (
+            "checkout_unavailable" in checkout_payload
+            or "order_cancelled" in checkout_payload
+        ):
+            return redirect_with_user_message(
+                reverse("cart"),
+                {"type": USER_MSG_TYPE_PAYMENT_ERROR},
+            )
+        if "payment_in_progress" in checkout_payload:
+            paid_order = checkout_payload["order"]
+            return _learn_dashboard_redirect(paid_order, order_status=paid_order.state)
 
         if checkout_payload["method"] == "GET":
             # GET method means we redirect the learner

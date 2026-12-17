@@ -1,8 +1,10 @@
+import logging
 import operator as op
 import random
 import uuid
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import freezegun
@@ -14,14 +16,19 @@ from django.test import Client, RequestFactory
 from django.urls import resolve, reverse
 from mitol.common.utils.datetime import now_in_utc
 from mitol.payment_gateway.api import PaymentGateway
-from mitol.payment_gateway.constants import MITOL_PAYMENT_GATEWAY_CYBERSOURCE
+from mitol.payment_gateway.constants import (
+    MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
+    MITOL_PAYMENT_GATEWAY_STRIPE,
+)
 from rest_framework import status
 from rest_framework.test import APIClient
 from reversion.models import Version
 
 from b2b.factories import ContractPageFactory
 from compliance.api import verify_user_with_exports
-from compliance.exceptions import ExportComplianceDataError
+from compliance.exceptions import ExportComplianceDataError, ExportComplianceError
+from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
+from courses.exceptions import CountryBlockedError
 from courses.factories import (
     CourseRunEnrollmentFactory,
     CourseRunFactory,
@@ -36,6 +43,7 @@ from courses.models import (
     ProgramEnrollment,
 )
 from ecommerce import api
+from ecommerce.api import sign_checkout_cancel
 from ecommerce.constants import (
     DISCOUNT_TYPE_FIXED_PRICE,
     DISCOUNT_TYPE_PERCENT_OFF,
@@ -55,6 +63,7 @@ from ecommerce.factories import (
     ProductFactory,
     UnlimitedUseDiscountFactory,
 )
+from ecommerce.fixtures import stripe_checkout_session
 from ecommerce.models import (
     Basket,
     BasketDiscount,
@@ -84,6 +93,7 @@ from main.constants import (
     USER_MSG_TYPE_ENROLL_DUPLICATED,
     USER_MSG_TYPE_ENROLL_FAILED,
     USER_MSG_TYPE_PAYMENT_CANCELLED,
+    USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
     USER_MSG_TYPE_PROFILE_INCOMPLETE,
 )
@@ -131,7 +141,9 @@ def user(db):
 @pytest.fixture(autouse=True)
 def mock_create_run_enrollments(request, mocker):
     return (
-        mocker.patch("courses.api.create_run_enrollments", autospec=True)
+        mocker.patch(
+            "courses.api.create_run_enrollments", autospec=True, return_value=([], True)
+        )
         if "dont_mock_enrollments" not in request.keywords
         else None
     )
@@ -208,10 +220,11 @@ def test_delete_basket_item(user_drf_client, user):
     basket_item = BasketItemFactory.create(basket__user=user)
     basket = basket_item.basket
     assert basket.basket_items.count() == 1
-    user_drf_client.delete(
+    resp = user_drf_client.delete(
         f"/api/baskets/{user.edx_username}/items/{basket_item.id}/",
         content_type="application/json",
     )
+    assert resp.status_code == 204
     assert BasketItem.objects.filter(basket=basket).count() == 0
 
 
@@ -223,7 +236,7 @@ def test_add_basket_item(user_drf_client, user):
     assert BasketItem.objects.filter(basket__user=user).count() == 1
 
     user_drf_client.post(
-        f"/api/baskets/{basket.id}/items/",
+        f"/api/baskets/{user.edx_username}/items/",
         data={"product": new_product.id},
         follow=True,
     )
@@ -645,6 +658,37 @@ def test_start_checkout_with_stripe(mocker, user, user_client, fake):
 
 
 @pytest.mark.skip_nplusone_check
+def test_checkout_interstitial_stripe_returns_here(
+    mocker, settings, user, user_client, products
+):
+    """
+    Stripe returns a learner who checked out from this app's cart to this
+    app's own host, not through Learn.
+    """
+
+    settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY = MITOL_PAYMENT_GATEWAY_STRIPE
+    settings.SITE_BASE_URL = "https://mitxonline.example.com"
+    settings.MIT_LEARN_API_BASE_URL = "https://api.learn.example.com"
+    session = stripe_checkout_session()
+    mock_start_payment = mocker.patch(
+        "ecommerce.api.PaymentGateway.start_payment",
+        return_value={"payload": session, "url": session.url, "method": "GET"},
+    )
+    create_basket(user, products)
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    assert resp.status_code == 302
+    assert resp.url == session.url
+    order = Order.objects.get(purchaser=user)
+    success_url, cancel_url = mock_start_payment.call_args.args[2:4]
+    result_url = "https://mitxonline.example.com/checkout/result"
+    assert success_url == f"{result_url}/success/{order.reference_number}/"
+    assert cancel_url.startswith(f"{result_url}/cancel/{order.reference_number}/?")
+    assert "return" not in parse_qs(urlparse(cancel_url).query)
+
+
+@pytest.mark.skip_nplusone_check
 @pytest.mark.parametrize(
     "decision, expected_redirect_url, expected_state, basket_exists",  # noqa: PT006
     [
@@ -774,6 +818,41 @@ def test_checkout_result_redirects_to_learn_without_global_id(
     )
 
 
+@pytest.mark.skip_nplusone_check
+def test_checkout_result_anonymous_invalid_payload(
+    caplog, client, mocker, user, products
+):
+    """
+    An anonymous post to the callback that fails processor validation is
+    refused with a 403, logged as anonymous, and leaves the order untouched.
+    """
+    mocker.patch(
+        "mitol.payment_gateway.api.PaymentGateway.validate_processor_response",
+        return_value=False,
+    )
+    create_basket(user, products)
+    checkout_payload = create_pending_order(user)
+    order = Order.objects.get(state=OrderStatus.PENDING, purchaser=user)
+
+    payload = {
+        **{f"req_{key}": value for key, value in checkout_payload["payload"].items()},
+        "decision": "ACCEPT",
+        "message": "payment processor message",
+        "transaction_id": "12345",
+    }
+
+    with caplog.at_level(logging.ERROR):
+        resp = client.post(reverse("checkout-result-callback"), payload)
+
+    assert resp.status_code == status.HTTP_403_FORBIDDEN
+    assert (
+        "CheckoutCallbackView: unable to validate the processor payload for user anonymous"
+        in caplog.text
+    )
+    order.refresh_from_db()
+    assert order.state == OrderStatus.PENDING
+
+
 @pytest.mark.parametrize(
     ("order_state", "to_learn_with_order"),
     [
@@ -875,7 +954,7 @@ def test_checkout_product_with_no_active_product_uses_cart(user, user_client):
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -910,7 +989,7 @@ def test_checkout_product_with_verified_program_enrollment(
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -928,6 +1007,190 @@ def test_checkout_product_with_verified_program_enrollment(
     enrollment = CourseRunEnrollment.objects.get(user=user, run=course_run)
     assert enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
     assert not Basket.objects.filter(user=user).exists()
+
+
+@pytest.mark.dont_mock_enrollments
+@pytest.mark.skip_nplusone_check
+def test_checkout_product_restores_paid_run_set_to_audit(user, user_client):
+    """
+    If the learner already paid for the run but the enrollment was later set
+    to audit, /cart/add restores the verified enrollment instead of failing
+    checkout as a duplicate purchase and sending the learner to the cart.
+    """
+    program = ProgramFactory.create()
+    course_run = CourseRunFactory.create()
+    program.add_requirement(course_run.course)
+    with reversion.create_revision():
+        ProductFactory.create(purchasable_object=program)
+        ProductFactory.create(purchasable_object=course_run)
+    ProgramEnrollmentFactory.create(
+        program=program,
+        user=user,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
+        active=True,
+    )
+    _pay_for_program(user, program)
+    params = {"course_id": course_run.courseware_id}
+
+    user_client.get(reverse("checkout-product"), params)
+    CourseRunEnrollment.objects.filter(user=user, run=course_run).update(
+        enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+    )
+    order_count = Order.objects.filter(purchaser=user).count()
+
+    resp = user_client.get(reverse("checkout-product"), params)
+
+    assert resp.status_code == 302
+    assert resp.url == reverse("user-dashboard")
+    enrollment = CourseRunEnrollment.objects.get(user=user, run=course_run)
+    assert enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+    assert Order.objects.filter(purchaser=user).count() == order_count
+
+
+@pytest.mark.dont_mock_enrollments
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize("block", ["country", "export_compliance"])
+def test_checkout_product_paid_run_restore_blocked_uses_cart(
+    mocker, caplog, user, user_client, block
+):
+    """
+    If restoring a paid run's verified enrollment is refused by the country
+    block or the export compliance check, /cart/add falls back to the cart
+    rather than returning a 500. It logs no error, since the block is logged
+    where it's raised.
+    """
+    program = ProgramFactory.create()
+    course_run = CourseRunFactory.create()
+    program.add_requirement(course_run.course)
+    with reversion.create_revision():
+        ProductFactory.create(purchasable_object=program)
+        ProductFactory.create(purchasable_object=course_run)
+    ProgramEnrollmentFactory.create(
+        program=program,
+        user=user,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
+        active=True,
+    )
+    _pay_for_program(user, program)
+    params = {"course_id": course_run.courseware_id}
+
+    user_client.get(reverse("checkout-product"), params)
+    CourseRunEnrollment.objects.filter(user=user, run=course_run).update(
+        enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+    )
+    if block == "country":
+        mocker.patch("courses.models.Course.is_country_blocked", return_value=True)
+    else:
+        mocker.patch(
+            "courses.api._verify_exports_compliance_for_enrollment",
+            side_effect=ExportComplianceError(user, "REJECT", "DECLINED"),
+        )
+    caplog.clear()
+
+    resp = user_client.get(reverse("checkout-product"), params)
+
+    assert resp.status_code == 302
+    assert resp.url == reverse("cart")
+    enrollment = CourseRunEnrollment.objects.get(user=user, run=course_run)
+    assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.dont_mock_enrollments
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        lambda user, run: CountryBlockedError(user, run.course),
+        lambda user, _run: ExportComplianceError(user, "REJECT", "DECLINED"),
+    ],
+    ids=["country", "export_compliance"],
+)
+def test_checkout_paid_run_restore_blocked_keeps_duplicate_message(
+    mocker, caplog, user, user_client, make_error
+):
+    """
+    If restoring a paid run from the cart is blocked, checkout keeps the
+    duplicate-purchase message and logs no error, since the block is logged
+    where it's raised.
+    """
+    course_run = CourseRunFactory.create()
+    with reversion.create_revision():
+        product = ProductFactory.create(purchasable_object=course_run)
+    PaidCourseRun.objects.create(
+        user=user,
+        course_run=course_run,
+        order=OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED),
+    )
+    CourseRunEnrollment.objects.create(
+        user=user, run=course_run, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+    )
+    basket = BasketFactory.create(user=user)
+    BasketItem.objects.create(basket=basket, product=product)
+    mocker.patch(
+        "ecommerce.api.restore_paid_course_run_enrollment",
+        side_effect=make_error(user, course_run),
+    )
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    assert resp.status_code == 302
+    assert resp.url == reverse("cart")
+    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
+        {"type": USER_MSG_TYPE_ENROLL_DUPLICATED}
+    )
+    enrollment = CourseRunEnrollment.objects.get(user=user, run=course_run)
+    assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    assert BasketItem.objects.filter(basket=basket).exists()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.dont_mock_enrollments
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize(
+    ("change_status", "active", "restored"),
+    [(None, True, True), ("deferred", True, False), ("unenrolled", False, False)],
+)
+def test_checkout_restores_paid_run_set_to_audit(
+    user, user_client, change_status, active, restored
+):
+    """
+    Checking out a run the learner already paid for, whose enrollment was set
+    to audit, restores the verified enrollment and empties the basket, unless
+    the enrollment is deferred or inactive.
+    """
+    course_run = CourseRunFactory.create()
+    with reversion.create_revision():
+        product = ProductFactory.create(purchasable_object=course_run)
+    PaidCourseRun.objects.create(
+        user=user,
+        course_run=course_run,
+        order=OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED),
+    )
+    CourseRunEnrollment.all_objects.create(
+        user=user,
+        run=course_run,
+        enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE,
+        change_status=change_status,
+        active=active,
+    )
+    basket = BasketFactory.create(user=user)
+    BasketItem.objects.create(basket=basket, product=product)
+    order_count = Order.objects.filter(purchaser=user).count()
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    enrollment = CourseRunEnrollment.all_objects.get(user=user, run=course_run)
+    assert Order.objects.filter(purchaser=user).count() == order_count
+    if restored:
+        assert resp.status_code == 302
+        assert resp.url == reverse("user-dashboard")
+        assert enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+        assert not BasketItem.objects.filter(basket=basket).exists()
+    else:
+        assert reverse("cart") in resp.url
+        assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+        assert enrollment.change_status == change_status
 
 
 @pytest.mark.dont_mock_enrollments
@@ -949,7 +1212,7 @@ def test_checkout_product_with_unpaid_verified_program_enrollment_uses_cart(
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
 
@@ -982,7 +1245,7 @@ def test_checkout_product_verified_program_shortcut_with_unusable_profile(
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -1015,7 +1278,7 @@ def test_checkout_product_with_existing_verified_run_enrollment(user, user_clien
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -1082,7 +1345,7 @@ def test_checkout_product_with_program_product_id_uses_cart(user, user_client):
     ProgramEnrollmentFactory.create(
         program=program,
         user=user,
-        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
         active=True,
     )
     _pay_for_program(user, program)
@@ -1688,6 +1951,12 @@ def test_paid_and_unpaid_courserun_checkout(
     )
     order_flow = order.get_object_flow()
     order_flow.fulfill({"result": "Payment succeeded", "transaction_id": "12345"})
+    # Fulfillment's enrollment call is mocked here, so add the verified enrollment it makes
+    CourseRunEnrollmentFactory.create(
+        user=user,
+        run=product.purchasable_object,
+        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+    )
 
     basket.delete()
 
@@ -2139,7 +2408,7 @@ def test_program_product_purchasing(user, user_drf_client):
     assert "no_checkout" in checkout_payload
 
     assert ProgramEnrollment.objects.filter(
-        user=user, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
     ).exists()
 
 
@@ -2243,9 +2512,10 @@ def test_checkout_result_routes_resolve_to_new_views(route):
     assert match.func.view_class is not CheckoutCallbackView
 
 
-def test_checkout_result_success_redirects_to_dashboard(user, client):
+def test_checkout_result_success_redirects_to_dashboard(settings, user, client):
     """Hitting the success endpoint redirects to the dashboard if unauthenticated."""
 
+    settings.MIT_LEARN_DASHBOARD_URL = "https://learn.example.com/dashboard"
     order = OrderFactory.create(purchaser=user, state=OrderStatus.PENDING)
 
     resp = client.get(
@@ -2256,27 +2526,27 @@ def test_checkout_result_success_redirects_to_dashboard(user, client):
     )
 
     assert resp.status_code == 302
-    assert resp.url == reverse("user-dashboard")
-    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
-        {"type": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING}
-    )
+    assert resp.url == "https://learn.example.com/dashboard"
     order.refresh_from_db()
     assert order.state == OrderStatus.PENDING
     assert not order.transactions.exists()
 
 
-def test_checkout_result_success_redirects_to_learn(settings, user, user_client):
-    """Orders that go to the Learn dashboard are sent there as pending, not fulfilled."""
+def test_checkout_result_success_redirects_to_learn(
+    settings, caplog, user, user_client
+):
+    """Orders that go to the Learn dashboard are sent there with their current state."""
 
     settings.MIT_LEARN_DASHBOARD_URL = "https://learn.mit.edu/dashboard"
     order = OrderFactory.create(purchaser=user, state=OrderStatus.PENDING)
 
-    resp = user_client.get(
-        reverse(
-            "checkout-result-success",
-            kwargs={"reference_number": order.reference_number},
+    with caplog.at_level(logging.INFO):
+        resp = user_client.get(
+            reverse(
+                "checkout-result-success",
+                kwargs={"reference_number": order.reference_number},
+            )
         )
-    )
 
     assert resp.status_code == 302
     assert (
@@ -2285,42 +2555,83 @@ def test_checkout_result_success_redirects_to_learn(settings, user, user_client)
     )
     order.refresh_from_db()
     assert order.state == OrderStatus.PENDING
+    assert (
+        f"CheckoutResultSuccessView: order={order.reference_number} "
+        f"order_state={OrderStatus.PENDING} user={user.id}"
+    ) in caplog.text
 
 
 @pytest.mark.parametrize("is_anonymous", [True, False])
 def test_checkout_result_success_ignores_other_users_orders(
-    user, user_client, is_anonymous
+    settings, caplog, user, user_client, is_anonymous
 ):
     """Another user's reference number (or no login) gets the plain dashboard redirect."""
 
+    settings.MIT_LEARN_DASHBOARD_URL = "https://learn.example.com/dashboard"
     order = OrderFactory.create(state=OrderStatus.PENDING)
     client = Client() if is_anonymous else user_client
 
-    resp = client.get(
-        reverse(
-            "checkout-result-success",
-            kwargs={"reference_number": order.reference_number},
+    with caplog.at_level(logging.INFO):
+        resp = client.get(
+            reverse(
+                "checkout-result-success",
+                kwargs={"reference_number": order.reference_number},
+            )
         )
-    )
 
     assert resp.status_code == 302
-    assert resp.url == reverse("user-dashboard")
-    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
-        {"type": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING}
+    assert resp.url == "https://learn.example.com/dashboard"
+    assert (
+        f"CheckoutResultSuccessView: no matching order: order={order.reference_number} "
+        f"user={None if is_anonymous else user.id}"
+    ) in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("own_order", "state", "gateway_type", "signed", "expect_expire"),
+    [
+        (True, OrderStatus.PENDING, MITOL_PAYMENT_GATEWAY_STRIPE, True, True),
+        (True, OrderStatus.PENDING, MITOL_PAYMENT_GATEWAY_STRIPE, False, False),
+        (False, OrderStatus.PENDING, MITOL_PAYMENT_GATEWAY_STRIPE, True, False),
+        (True, OrderStatus.CANCELED, MITOL_PAYMENT_GATEWAY_STRIPE, True, False),
+        (True, OrderStatus.PENDING, MITOL_PAYMENT_GATEWAY_CYBERSOURCE, True, False),
+    ],
+)
+def test_checkout_result_cancel_redirects_to_cart(  # noqa: PLR0913
+    caplog,
+    mocker,
+    user,
+    user_client,
+    own_order,
+    state,
+    gateway_type,
+    signed,
+    expect_expire,
+):
+    """
+    The cancel handler redirects to the cart with the cancelled message, and
+    queues expiring the checkout session of the user's pending Stripe order,
+    but only from the signed URL given to Stripe. The order itself is left for
+    the queued task.
+    """
+
+    mock_expire = mocker.patch(
+        "ecommerce.views.legacy.expire_cancelled_stripe_checkout.delay"
+    )
+    order = OrderFactory.create(
+        purchaser=user if own_order else UserFactory.create(),
+        state=state,
+        gateway_type=gateway_type,
     )
 
-
-def test_checkout_result_cancel_redirects_to_cart(user, user_client):
-    """The cancel handler redirects to the cart with the cancelled message."""
-
-    order = OrderFactory.create(purchaser=user, state=OrderStatus.PENDING)
-
-    resp = user_client.get(
-        reverse(
-            "checkout-result-cancel",
-            kwargs={"reference_number": order.reference_number},
+    with caplog.at_level(logging.INFO):
+        resp = user_client.get(
+            reverse(
+                "checkout-result-cancel",
+                kwargs={"reference_number": order.reference_number},
+            ),
+            {"token": sign_checkout_cancel(order.reference_number) if signed else "x"},
         )
-    )
 
     assert resp.status_code == 302
     assert resp.url == reverse("cart")
@@ -2328,4 +2639,140 @@ def test_checkout_result_cancel_redirects_to_cart(user, user_client):
         {"type": USER_MSG_TYPE_PAYMENT_CANCELLED}
     )
     order.refresh_from_db()
-    assert order.state == OrderStatus.PENDING
+    assert order.state == state
+    if expect_expire:
+        mock_expire.assert_called_once_with(order.id)
+    else:
+        mock_expire.assert_not_called()
+    assert (
+        f"CheckoutResultCancelView: order={order.reference_number} user={user.id}"
+    ) in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("return_to", "expected_url"),
+    [
+        ("learn", "https://learn.example.com/cart?order_status=canceled"),
+        # The marker only picks between fixed destinations; it's never a URL.
+        ("https://evil.example.com", reverse("cart")),
+    ],
+)
+def test_checkout_result_cancel_return_marker(  # noqa: PLR0913
+    settings, mocker, user, user_client, return_to, expected_url
+):
+    """
+    A cancel URL marked as Learn's sends the learner back to Learn's cart; any
+    other marker value goes to this app's cart. Either way the checkout
+    session's expiry is still queued.
+    """
+
+    settings.MIT_LEARN_BASE_URL = "https://learn.example.com"
+    mock_expire = mocker.patch(
+        "ecommerce.views.legacy.expire_cancelled_stripe_checkout.delay"
+    )
+    order = OrderFactory.create(
+        purchaser=user,
+        state=OrderStatus.PENDING,
+        gateway_type=MITOL_PAYMENT_GATEWAY_STRIPE,
+    )
+
+    resp = user_client.get(
+        reverse(
+            "checkout-result-cancel",
+            kwargs={"reference_number": order.reference_number},
+        ),
+        {"token": sign_checkout_cancel(order.reference_number), "return": return_to},
+    )
+
+    assert resp.status_code == 302
+    assert resp.url == expected_url
+    mock_expire.assert_called_once_with(order.id)
+
+
+@pytest.mark.parametrize("route", ["checkout-result-success", "checkout-result-cancel"])
+def test_checkout_result_logged_out_learn_return_logs_in_on_learn(
+    settings, client, route
+):
+    """
+    A logged-out learner returning from a Learn-cart checkout logs in on Learn,
+    which sends them back to this page through this app's prefix.
+    """
+
+    settings.MIT_LEARN_API_BASE_URL = "https://api.learn.example.com/"
+    path = reverse(route, kwargs={"reference_number": "mitxonline-test-1"})
+
+    resp = client.get(path, {"return": "learn"})
+
+    assert resp.status_code == 302
+    login_url = urlparse(resp.url)
+    assert f"{login_url.scheme}://{login_url.netloc}{login_url.path}" == (
+        "https://api.learn.example.com/login"
+    )
+    assert parse_qs(login_url.query)["next"] == [f"/mitxonline{path}?return=learn"]
+
+
+def test_checkout_result_cancel_logged_out_logs_in(client):
+    """
+    A logged-out learner cancelling a checkout from this app's cart logs in
+    first, then comes back to the same cancel URL.
+    """
+
+    order = OrderFactory.create()
+    cancel_url = reverse(
+        "checkout-result-cancel",
+        kwargs={"reference_number": order.reference_number},
+    )
+
+    resp = client.get(cancel_url, {"token": "x"})
+
+    assert resp.status_code == 302
+    login_url = urlparse(resp.url)
+    assert login_url.path == reverse("gateway-login")
+    assert parse_qs(login_url.query)["next"] == [f"{cancel_url}?token=x"]
+
+
+def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):
+    """
+    A learner who's already paying for the basket is sent to the Learn
+    dashboard with that order's status, since Learn can't read our message
+    cookie.
+    """
+
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.PENDING)
+    mocker.patch(
+        "ecommerce.api.generate_checkout_payload",
+        return_value={
+            "payment_in_progress": True,
+            "error": USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
+            "order": order,
+        },
+    )
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    assert resp.status_code == 302
+    assert resp.url == (
+        f"{settings.MIT_LEARN_DASHBOARD_URL}"
+        f"?order_status={OrderStatus.PENDING}&order_id={order.id}"
+    )
+
+
+@pytest.mark.parametrize("refusal", ["checkout_unavailable", "order_cancelled"])
+def test_checkout_interstitial_payment_error(mocker, user_client, refusal):
+    """
+    A learner whose earlier checkout couldn't be checked, or whose order was
+    cancelled while its payment page opened, goes back to the cart.
+    """
+
+    mocker.patch(
+        "ecommerce.api.generate_checkout_payload",
+        return_value={refusal: True, "error": USER_MSG_TYPE_PAYMENT_ERROR},
+    )
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    assert resp.status_code == 302
+    assert resp.url == reverse("cart")
+    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
+        {"type": USER_MSG_TYPE_PAYMENT_ERROR}
+    )

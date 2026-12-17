@@ -15,12 +15,6 @@ import {
 import FormError from "./elements/FormError"
 import CardLabel from "../input/CardLabel"
 
-import {
-  newPasswordField,
-  usernameField,
-  passwordFieldErrorMessage
-} from "../../lib/validation"
-
 export const NAME_REGEX =
   /^(?![~!@&)(+:'.?,-])(?!.*[(/^$#*=[\]`%_;\\<>{}"|)]).*$/
 
@@ -117,11 +111,6 @@ export const needsComplianceInfo = (user: ?CurrentUser): boolean => {
     missing.some(field => field !== "state" && field !== "postal_code")
 }
 
-export const newAccountValidation = yup.object().shape({
-  password: newPasswordField.label("Password"),
-  username: usernameField
-})
-
 export const profileValidation = yup.object().shape({
   user_profile: yup.object().shape({
     gender:        yup.string().label("Gender").nullable(),
@@ -157,8 +146,7 @@ type LegalAddressProps = {
   countries: Array<Country>,
   setFieldValue: Function,
   setFieldTouched: Function,
-  values: Object,
-  isNewAccount: boolean
+  values: Object
 }
 
 type AddlProfileFieldsProps = {
@@ -490,7 +478,6 @@ export const LegalAddressComplianceFields = ({
 export const LegalAddressFields = ({
   errors,
   countries,
-  isNewAccount,
   values
 }: LegalAddressProps) => {
   const addressErrors = errors && errors.legal_address
@@ -516,49 +503,6 @@ export const LegalAddressFields = ({
         />
         <ErrorMessage name="name" component={FormError} />
       </div>
-      {isNewAccount ? (
-        <React.Fragment>
-          <div className="form-group">
-            <CardLabel
-              htmlFor="username"
-              isRequired={true}
-              label="Public Username"
-              subLabel="Name that will identify you in courses"
-            />
-            <Field
-              type="text"
-              name="username"
-              className="form-control"
-              autoComplete="username"
-              id="username"
-              aria-invalid={errors.username ? "true" : null}
-              aria-describedby={errors.username ? "username-error" : null}
-              aria-description="Name that will identify you in courses."
-              required
-            />
-            <ErrorMessage name="username" component={FormError} />
-          </div>
-          <div className="form-group">
-            <CardLabel htmlFor="password" isRequired={true} label="Password" />
-            <Field
-              type="password"
-              name="password"
-              id="password"
-              aria-invalid={errors.password ? "true" : null}
-              aria-describedby={
-                errors.password ? "password-error" : "password-subtitle"
-              }
-              className="form-control"
-              autoComplete="new-password"
-              required
-            />
-            <ErrorMessage name="password" component={FormError} />
-            <div id="password-subtitle" className="label-secondary">
-              {passwordFieldErrorMessage}
-            </div>
-          </div>
-        </React.Fragment>
-      ) : null}
       <div className="form-group">
         <CardLabel
           htmlFor="legal_address.country"
@@ -631,9 +575,6 @@ export const LegalAddressFields = ({
             component={FormError}
           />
         </div>
-      ) : null}
-      {isNewAccount ? (
-        <div className="form-group">{renderYearOfBirthField(errors)}</div>
       ) : null}
     </React.Fragment>
   )

@@ -1,12 +1,19 @@
 """Constants for ecommerce."""
 
+from enum import StrEnum
+
 from mitol.payment_gateway.api import ProcessorResponse
 from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
     MITOL_PAYMENT_GATEWAY_STRIPE,
 )
 
-from courses.constants import CONTENT_TYPE_MODEL_COURSE, CONTENT_TYPE_MODEL_PROGRAM
+from courses.constants import (
+    CONTENT_TYPE_MODEL_COURSE,
+    CONTENT_TYPE_MODEL_COURSERUN,
+    CONTENT_TYPE_MODEL_PROGRAM,
+    CONTENT_TYPE_MODEL_PROGRAMRUN,
+)
 
 REFERENCE_NUMBER_PREFIX = "mitxonline-"
 
@@ -27,6 +34,25 @@ ALL_DISCOUNT_TYPES = [
     DISCOUNT_TYPE_PAID_AMOUNT_OFF,
 ]
 DISCOUNT_TYPES = list(zip(ALL_DISCOUNT_TYPES, ALL_DISCOUNT_TYPES))
+
+
+class DiscountApplication(StrEnum):
+    """What apply_discount_to_basket did with the discount it was given."""
+
+    APPLIED = "applied"
+    # Valid for the basket, but it would charge more for every item than the
+    # basket's current discount does.
+    NOT_BETTER = "not_better"
+    # Used when a basket item is tied to a contract (BasketItem.b2b_contract)
+    # and the basket holds that contract's code: any other discount isn't
+    # applied, even if it would be cheaper, because checkout rejects an item
+    # tied to a paid contract without its contract's code. Contract codes are
+    # free in practice, so nothing undercuts one. This rule defines concrete
+    # behavior in case the scenario ever arises unintentionally; if that flow
+    # is ever intended, this behavior is subject to change.
+    CONTRACT_CODE_KEPT = "contract_code_kept"
+    NOT_VALID = "not_valid"
+
 
 # paid-amount-off implies the program-child-purchase redemption type and a
 # stored amount of 0, so the randomized test factories and bulk code
@@ -49,6 +75,12 @@ ALL_DISCOUNT_SOURCE_TYPES = [
     CONTENT_TYPE_MODEL_PROGRAM,
 ]
 DISCOUNT_SOURCE_TYPES = list(zip(ALL_DISCOUNT_SOURCE_TYPES, ALL_DISCOUNT_SOURCE_TYPES))
+
+# The `type` each purchasable_object variant publishes, as one-value choice
+# sets so the OpenAPI enum component for each can be named (ENUM_NAME_OVERRIDES).
+COURSERUN_PURCHASABLE_OBJECT_TYPES = [(CONTENT_TYPE_MODEL_COURSERUN,) * 2]
+PROGRAMRUN_PURCHASABLE_OBJECT_TYPES = [(CONTENT_TYPE_MODEL_PROGRAMRUN,) * 2]
+PROGRAM_PURCHASABLE_OBJECT_TYPES = [(CONTENT_TYPE_MODEL_PROGRAM,) * 2]
 
 REDEMPTION_TYPE_ONE_TIME = "one-time"
 REDEMPTION_TYPE_ONE_TIME_PER_USER = "one-time-per-user"
@@ -136,6 +168,10 @@ CYBERSOURCE_CARD_TYPES = {
     "062": "China UnionPay",
 }
 
+STRIPE_REFUND_PENDING_MESSAGE = (
+    "Refund submitted to Stripe; the order is updated when Stripe confirms it"
+)
+
 REFUND_SUCCESS_STATES = [
     ProcessorResponse.STATE_ACCEPTED,
     ProcessorResponse.STATE_PENDING,
@@ -199,9 +235,31 @@ CHECKOUT_CANCEL_ROUTE_MAP = {
     MITOL_PAYMENT_GATEWAY_STRIPE: CHECKOUT_RESULT_CANCEL_ROUTE,
 }
 
+# Signs the order reference number in the Stripe cancel URL.
+CHECKOUT_CANCEL_SIGNING_SALT = "ecommerce.stripe-checkout-cancel"
+
+# MIT Learn's API host serves this app under this path, and its gateway strips
+# the prefix before the request reaches Django, so reverse() doesn't include it.
+# The same path as LEARN_API_MITXONLINE_PATH_PREFIX in ol-infrastructure, which
+# leaves off the leading slash.
+LEARN_API_MITXONLINE_PATH_PREFIX = "/mitxonline"
+
+# Query parameter on the Stripe return URLs of a checkout started from Learn's
+# cart, which go through Learn's API host. It sends the learner back to Learn's
+# cart on cancel, and a logged-out learner to log in on Learn rather than on
+# this app.
+CHECKOUT_RETURN_PARAM = "return"
+CHECKOUT_RETURN_LEARN = "learn"
+
 STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION = "Initial CheckoutSession"
 
 STRIPE_OBJECT_CHECKOUT_SESSION = "checkout.session"
+
+# Our cancel reason for a session that expired without being paid.
+STRIPE_CANCEL_REASON_EXPIRED_UNPAID = "expired-unpaid"
+
+# Stripe's error code for an object it has no record of.
+STRIPE_ERROR_CODE_RESOURCE_MISSING = "resource_missing"
 
 STRIPE_EVENT_CHECKOUT_SESSION_COMPLETED = "checkout.session.completed"
 STRIPE_EVENT_CHECKOUT_SESSION_EXPIRED = "checkout.session.expired"
@@ -243,7 +301,8 @@ STRIPE_CHECKOUT_SESSION_STATUS_OPEN = "open"
 
 STRIPE_PAYMENT_INTENT_STATUS_PROCESSING = "processing"
 STRIPE_PAYMENT_INTENT_STATUS_SUCCEEDED = "succeeded"
-STRIPE_PAYMENT_INTENT_STATUS_CANCELLED = "cancelled"
+# Stripe spells this "canceled".
+STRIPE_PAYMENT_INTENT_STATUS_CANCELLED = "canceled"
 STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_ACTION = "requires_action"
 STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_CAPTURE = "requires_capture"
 STRIPE_PAYMENT_INTENT_STATUS_REQUIRES_CONFIRMATION = "requires_confirmation"

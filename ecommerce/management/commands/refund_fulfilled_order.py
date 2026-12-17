@@ -66,7 +66,7 @@ class Command(BaseCommand):
 
         run_enrollments = (
             CourseRunEnrollment.objects.filter(user=order.purchaser)
-            .filter(run__in=order.purchased_runs)
+            .filter(run__in=order.enrolled_paid_runs)
             .all()
         )
 

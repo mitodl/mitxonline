@@ -10,7 +10,7 @@ from cms import models
 from cms.api import get_wagtail_img_src
 from cms.models import FlexiblePricingRequestForm, ProgramPage
 from cms.utils import strip_html
-from main.serializers import RichTextSerializer
+from main.serializers import DecimalMethodField, RichTextSerializer
 from main.utils import get_learn_product_url
 
 
@@ -44,7 +44,9 @@ class BaseCoursePageSerializer(serializers.ModelSerializer):
         """Get cleaned effort text."""
         return strip_html(instance.effort) if instance.effort else None
 
-    @extend_schema_field(str)
+    @extend_schema_field(
+        serializers.CharField(allow_null=True, help_text="Get cleaned length text.")
+    )
     def get_length(self, instance):
         """Get cleaned length text."""
         return strip_html(instance.length) if instance.length else None
@@ -71,9 +73,14 @@ class CoursePageSerializer(BaseCoursePageSerializer):
     # @extend_schema_field(URLField) put in the checked-in OpenAPI specs.
     financial_assistance_form_url = serializers.URLField(read_only=True)
     instructors = serializers.SerializerMethodField()
-    current_price = serializers.SerializerMethodField()
+    current_price = DecimalMethodField(
+        max_digits=7,
+        decimal_places=2,
+        allow_null=True,
+        help_text="Get the current price of the course product.",
+    )
 
-    def get_current_price(self, instance) -> int | None:
+    def get_current_price(self, instance):
         """Get the current price of the course product."""
         active_products = instance.product.active_products
         if not active_products:
@@ -131,7 +138,7 @@ class ProgramPageSerializer(serializers.ModelSerializer):
     feature_image_src = serializers.SerializerMethodField()
     page_url = serializers.SerializerMethodField()
     price = serializers.SerializerMethodField()
-    list_price = serializers.SerializerMethodField()
+    list_price = DecimalMethodField(max_digits=10, decimal_places=2, allow_null=True)
     financial_assistance_form_url = serializers.SerializerMethodField()
     description = serializers.SerializerMethodField()
 
@@ -158,7 +165,11 @@ class ProgramPageSerializer(serializers.ModelSerializer):
             return strip_html(instance.description)
         return ""
 
-    @extend_schema_field(str)
+    @extend_schema_field(
+        serializers.CharField(
+            allow_null=True, help_text="Get the price text from the program page."
+        )
+    )
     def get_price(self, instance):
         """Get the price text from the program page."""
         if hasattr(instance, "price") and instance.price:
@@ -167,7 +178,6 @@ class ProgramPageSerializer(serializers.ModelSerializer):
             )
         return None
 
-    @extend_schema_field(serializers.DecimalField(max_digits=10, decimal_places=2))
     def get_list_price(self, instance):
         """Get the page list price or fall back to the linked program product price."""
         if instance.list_price is not None:

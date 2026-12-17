@@ -2,14 +2,16 @@ from mitol.google_sheets.utils import ResultType
 from mitol.google_sheets_refunds.hooks import RefundResult, hookimpl
 from mitol.google_sheets_refunds.utils import RefundRequestRow
 
-from ecommerce.api import refund_order
+from ecommerce.api import _has_gateway_refundable_payment, refund_order
+from ecommerce.constants import STRIPE_REFUND_PENDING_MESSAGE
 from ecommerce.models import Order, OrderStatus
 
 
 def _refund_row_mismatch(refund_request_row):
     """
-    Check that the row's order exists and was placed by the row's learner.
-    Return a reason to fail the row, or None if it matches.
+    Check that the row's order exists, was placed by the row's learner, and has
+    a payment the gateway can refund. Return a reason to fail the row, or None
+    if it's fine to refund.
     """
     reference_number = refund_request_row.order_ref_num
     order = (
@@ -29,6 +31,12 @@ def _refund_row_mismatch(refund_request_row):
             f"order {reference_number}"
         )
 
+    if not _has_gateway_refundable_payment(order):
+        return (
+            f"The payment for order {reference_number} can't be refunded "
+            "through the payment gateway - it needs a manual refund."
+        )
+
     return None
 
 
@@ -44,10 +52,14 @@ class RefundPlugin:
         if mismatch:
             return RefundResult(ResultType.FAILED, mismatch)
 
+        reference_number = refund_request_row.order_ref_num
         refund_success, message = refund_order(
-            reference_number=refund_request_row.order_ref_num, unenroll=True
+            reference_number=reference_number, unenroll=True
         )
         if refund_success:
+            if message == STRIPE_REFUND_PENDING_MESSAGE:
+                # Processed, but Stripe hasn't finished the refund yet.
+                return RefundResult(ResultType.PROCESSED, message)
             return RefundResult(ResultType.PROCESSED)
 
         return RefundResult(ResultType.FAILED, message)

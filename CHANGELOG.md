@@ -4,6 +4,108 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [2026.12.15.1] - 2026-12-15
+
+### Changes
+
+- **fix: process Stripe refunds for custom payment methods like PayPal** (#4327) by 88967643+Anas12091101@users.noreply.github.com
+- **Return Learn-cart Stripe checkouts through Learn's API host** (#4408) by christopher.chudzicki@gmail.com
+- **chore(deps): refresh lodash, cross-spawn and websocket-driver; re-enable Renovate npm updates** (#4415) by 1447295+shaidar@users.noreply.github.com
+- **Use a program-only "upgrade" mode for purchased program enrollments** (#4186) by jkachel@mit.edu
+- **Add typed /api/v1/records/ learner record API** (#4412) by ahiguera@mit.edu
+- **Downgrade course entitlements when refunding a program** (#4377) by annagav@users.noreply.github.com
+- **Report ids that match nothing in the verifiable credential backfill** (#4405) by ahiguera@mit.edu
+- **chore: Remove the legacy certificate page** (#4343) by 34372316+arslanashraf7@users.noreply.github.com
+- **Make v0 basket checkout a POST that works for Stripe** (#4400) by christopher.chudzicki@gmail.com
+- **Carry the test settings in pytest-env instead of CI's env** (#4404) by christopher.chudzicki@gmail.com
+- **Remove local email and password writes from the user API** (#4401) by rhysyngsun@users.noreply.github.com
+- **Read the edX migration tables only from StarRocks** (#4379) by tmacey@mit.edu
+- **chore: remove the broken, unused /api/v1/departments/ endpoint** (#4398) by asad.ali@arbisoft.com
+
+## [2026.12.10.1] - 2026-12-10
+
+### Changes
+
+- **Update dependency redis** (#4036) by 29139614+renovate[bot]@users.noreply.github.com
+- **Remove the legacy email/password login and registration flow** (#4402) by rhysyngsun@users.noreply.github.com
+- **Ensure the BasketItems viewset only works on the user's own items** (#4399) by jkachel@mit.edu
+
+## [2026.12.7.1] - 2026-12-07
+
+### Changes
+
+- **fix: Make `add_discount` API not error on every call; provide slightly better response info** (#4391) by christopher.chudzicki@gmail.com
+- **Refresh pytest-split durations and balance shards with least_duration** (#4392) by christopher.chudzicki@gmail.com
+- **check for free audit mode before downgrading on refund** (#4376) by collinp@mit.edu
+- **Remove unused openedx helpers** (#4347) by asad.ali@arbisoft.com
+- **Update dependency mitol-django-scim to v2026.12.2** (#4395) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency prek to v0.5.12** (#4394) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency astral-sh/uv to v0.13.10** (#4393) by 29139614+renovate[bot]@users.noreply.github.com
+- **fix: return a 403 for invalid checkout callbacks** (#4390) by jkachel@mit.edu
+- **chore: keep the test suite passing with the next lockfile refresh** (#4217) by 1447295+shaidar@users.noreply.github.com
+- **Make v0 basket and product responses match the OpenAPI spec** (#4385) by christopher.chudzicki@gmail.com
+- **fix: show the error when a coupon code is rejected on the cart** (#4387) by asad.ali@arbisoft.com
+- **Stop the UserOrganization admin loading every User** (#4339) by 41908054+Ardiea@users.noreply.github.com
+- **fix: show a no-access page instead of looping for non-staff users** (#4388) by asad.ali@arbisoft.com
+- **fix: stop learners paying twice for the same Stripe checkout** (#4337) by 88967643+Anas12091101@users.noreply.github.com
+- **feat: add a --platform option to migrate_edx_data for the xPRO migration** (#4320) by rlougee@mit.edu
+- **Remove unused ecommerce and HubSpot sync leftovers** (#4344) by asad.ali@arbisoft.com
+- **Remove unused courses helpers, serializers and methods** (#4349) by asad.ali@arbisoft.com
+
+## [2026.12.3.1] - 2026-12-03
+
+### Changes
+
+- **Add zero-value/B2B filters and add-to-cart link to Product admin** (#4384) by jkachel@mit.edu
+- **revoke course reevaluate program cert** (#4368) by collinp@mit.edu
+- **Remove two Celery tasks that nothing queues or schedules** (#4348) by asad.ali@arbisoft.com
+- **Remove three unused flexible pricing serializers** (#4345) by asad.ali@arbisoft.com
+- **Show a short clone error instead of Studio's error page** (#4333) by tmacey@mit.edu
+- **Build the production image in CI and smoke-test it** (#4365) by tmacey@mit.edu
+- **Test course run selection in the verifiable credential backfill** (#4341) by ahiguera@mit.edu
+- **Add Optibot configuration** (#4383) by tmacey@mit.edu
+- **Move four mitol packages off the pkg_resources namespace** (#4364) by tmacey@mit.edu
+- **Let staff correct an organization's courseware ID prefix before it has runs** (#4334) by tmacey@mit.edu
+
+## [2026.12.2.1] - 2026-12-02
+
+### Changes
+
+- **Incorporate custom payment type support from payment-gateway to allow PayPal transactions via Stripe** (#4312) by jkachel@mit.edu
+- **Remove Export compliance check from deferrals** (#4381) by annagav@users.noreply.github.com
+- **Fail the verifiable credential backfill when any certificate fails** (#4372) by ahiguera@mit.edu
+- **Drop the home page's leftover columns and featured-products table** (#4301) by christopher.chudzicki@gmail.com
+- **Remove public frontend files and constants that nothing imports** (#4352) by asad.ali@arbisoft.com
+- **Quiet django.template DEBUG logging** (#4378) by jkachel@mit.edu
+- **Remove the unrouted learners pages from the staff dashboard** (#4353) by asad.ali@arbisoft.com
+- **Move edX enrollment calls to the v2 enrollment API with a JWT** (#4183) by tmacey@mit.edu
+- **Fail the verifiable credential backfill when no certificate matches --uuid** (#4369) by ahiguera@mit.edu
+- **Remove the learner's name from the fallback description** (#4282) by dsubak@users.noreply.github.com
+- **Check PaidCourseRun instead of the order line** (#4371) by collinp@mit.edu
+- **Log checkout progression by order reference** (#4373) by christopher.chudzicki@gmail.com
+- **Retry apt downloads longer in CI** (#4367) by tmacey@mit.edu
+- **Remove the unused queue_fastly_purge_url task** (#4346) by asad.ali@arbisoft.com
+- **Error when the verifiable credential backfill is given no ids or uuid** (#4342) by ahiguera@mit.edu
+- **Test program certificates in the verifiable credential backfill** (#4340) by ahiguera@mit.edu
+- **Update dependency cryptography to v50 [SECURITY]** (#4261) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency urllib3 to v2.8.0 [SECURITY]** (#4058) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency mitol-django-apigateway to v2026.11.24** (#4359) by 29139614+renovate[bot]@users.noreply.github.com
+
+## [2026.11.30.1] - 2026-11-30
+
+### Changes
+
+- **Update dependency mitol-django-mail to v2026.10.30** (#4360) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency faker to >=40.63.0,<=40.63.0** (#4324) by 29139614+renovate[bot]@users.noreply.github.com
+- **Report export compliance declines as CS_700 instead of a country block** (#4315) by ahtisham300@gmail.com
+- **fix: let a manual export compliance approval cover every enrollment** (#4326) by 88967643+Anas12091101@users.noreply.github.com
+- **Update dependency astral-sh/uv to v0.13.9** (#4322) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency prek to v0.5.11** (#4323) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency mitol-django-hubspot-api to v2026.10.30** (#4325) by 29139614+renovate[bot]@users.noreply.github.com
+- **fix: create missing LegalAddress/UserProfile in registration details** (#4316) by asad.ali@arbisoft.com
+- **Show why manage_program_certificates didn't create a certificate** (#4305) by annagav@users.noreply.github.com
+- **Sign before replacing a credential in backfill --force** (#4317) by ahiguera@mit.edu
+
 ## [2026.11.24.1] - 2026-11-24
 
 ### Changes
