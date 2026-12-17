@@ -225,7 +225,7 @@ class Command(BaseCommand):
                 income_threshold_usd=tier_config["tier"]["threshold"],
                 courseware_object_id=courseware.id,
                 courseware_content_type=content_type,
-                defaults={"discount": found_discount, "current": True},
+                defaults={"discount": found_discount},
             )
 
             if created:
@@ -244,11 +244,3 @@ class Command(BaseCommand):
         unmatched_discounts = unmatched_discounts_qset.update(expiration_date=last_year)
 
         self.stdout.write(f"{unmatched_discounts} discounts expired")
-
-        unmatched_tiers = FlexiblePriceTier.objects.filter(
-            courseware_object_id=courseware.id,
-            courseware_content_type=content_type,
-            discount__in=unmatched_discounts_qset.all(),
-        ).update(current=False)
-
-        self.stdout.write(f"{unmatched_tiers} tiers deactivated")

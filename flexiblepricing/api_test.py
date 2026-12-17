@@ -196,35 +196,33 @@ def create_courseware(create_tiers=True, past=False):  # noqa: FBT002
     if create_tiers:
         course_tiers = {
             "0k": FlexiblePriceTierFactory.create(
-                courseware_object=course, income_threshold_usd=0, current=True
+                courseware_object=course, income_threshold_usd=0
             ),
             "25k": FlexiblePriceTierFactory.create(
-                courseware_object=course, income_threshold_usd=25000, current=True
+                courseware_object=course, income_threshold_usd=25000
             ),
             "50k": FlexiblePriceTierFactory.create(
-                courseware_object=course, income_threshold_usd=50000, current=True
+                courseware_object=course, income_threshold_usd=50000
             ),
             "75k": FlexiblePriceTierFactory.create(
                 courseware_object=course,
                 income_threshold_usd=75000,
-                current=True,
                 discount__amount=0,
             ),
         }
         program_tiers = {
             "0k": FlexiblePriceTierFactory.create(
-                courseware_object=program, income_threshold_usd=0, current=True
+                courseware_object=program, income_threshold_usd=0
             ),
             "25k": FlexiblePriceTierFactory.create(
-                courseware_object=program, income_threshold_usd=25000, current=True
+                courseware_object=program, income_threshold_usd=25000
             ),
             "50k": FlexiblePriceTierFactory.create(
-                courseware_object=program, income_threshold_usd=50000, current=True
+                courseware_object=program, income_threshold_usd=50000
             ),
             "75k": FlexiblePriceTierFactory.create(
                 courseware_object=program,
                 income_threshold_usd=75000,
-                current=True,
                 discount__amount=0,
             ),
         }
@@ -354,19 +352,6 @@ class FlexiblePriceAPITests(FlexiblePriceBaseTestCase):
             determine_tier_courseware(reload_course, income)
             == self.course_tiers[expected_tier_key]
         )
-
-    @ddt.data(True, False)  # noqa: FBT003
-    def test_determine_tier_courseware_not_current(self, test_program=False):  # noqa: FBT002
-        """
-        A current=False tier should be ignored
-        """
-        courseware_object = self.program if test_program else self.course
-        not_current = FlexiblePriceTierFactory.create(
-            courseware_object=courseware_object,
-            income_threshold_usd=75000,
-            current=False,
-        )
-        assert determine_tier_courseware(courseware_object, 34938234) != not_current
 
     def test_determine_tier_courseware_improper_setup(self):
         """

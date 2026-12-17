@@ -79,7 +79,6 @@ class FlexiblePriceTier(TimestampedModel):
     courseware_object = GenericForeignKey(
         "courseware_content_type", "courseware_object_id"
     )
-    current = models.BooleanField(null=False, default=False)
     income_threshold_usd = models.FloatField(null=False)
 
     def __str__(self):

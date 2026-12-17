@@ -12,6 +12,7 @@ from users.serializers import UserSerializer
 
 class FlexiblePriceTierSerializer(serializers.ModelSerializer):
     courseware_object = serializers.SerializerMethodField()
+    current = serializers.SerializerMethodField()
 
     class Meta:
         model = models.FlexiblePriceTier
@@ -22,6 +23,14 @@ class FlexiblePriceTierSerializer(serializers.ModelSerializer):
             "current",
             "income_threshold_usd",
         ]
+
+    @extend_schema_field(serializers.BooleanField())
+    def get_current(self, instance):  # noqa: ARG002
+        """
+        `FlexiblePriceTier.current` no longer exists; every tier counts as current.
+        Kept so the API response, and the staff dashboard reading it, are unchanged.
+        """
+        return True
 
     @extend_schema_field(BaseCourseSerializer)
     def get_courseware_object(self, instance):
@@ -90,7 +99,6 @@ class FlexiblePriceAdminSerializer(serializers.ModelSerializer):
                 instance.courseware_object
             )
             flexible_price_tier = models.FlexiblePriceTier.objects.filter(
-                current=True,
                 courseware_content_type=courseware_content_type,
                 courseware_object_id=instance.courseware_object_id,
                 discount_id=discount_id,
@@ -131,7 +139,6 @@ class FlexiblePriceAdminSerializer(serializers.ModelSerializer):
             instance.courseware_object
         )
         discounts = Discount.objects.filter(
-            flexible_price_tiers__current=True,
             flexible_price_tiers__courseware_content_type=courseware_content_type,
             flexible_price_tiers__courseware_object_id=instance.courseware_object_id,
         )

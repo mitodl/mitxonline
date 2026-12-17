@@ -6375,11 +6375,13 @@ components:
           type: integer
         current:
           type: boolean
+          readOnly: true
         income_threshold_usd:
           type: number
           format: double
       required:
       - courseware_object
+      - current
       - discount
       - id
       - income_threshold_usd
@@ -6388,8 +6390,6 @@ components:
       properties:
         discount:
           type: integer
-        current:
-          type: boolean
         income_threshold_usd:
           type: number
           format: double
@@ -8322,8 +8322,6 @@ components:
       properties:
         discount:
           type: integer
-        current:
-          type: boolean
         income_threshold_usd:
           type: number
           format: double
