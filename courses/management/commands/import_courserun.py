@@ -101,7 +101,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--block_countries",
             type=str,
-            help="Comma separated list of countries to block enrollments. Both Country Name and ISO code are supported. Use the ISO code if the name has a comma in it.",
+            help="Comma separated list of countries to block enrollments. Both Country Name and two-letter ISO code are supported. Use the ISO code if the name has a comma in it.",
         )
 
         parser.add_argument(

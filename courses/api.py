@@ -2882,6 +2882,11 @@ def import_courserun_from_edx(  # noqa: C901, PLR0913
                     if dept:
                         root_course.departments.add(dept.id)
 
+    # Block before creating the run. If a later step fails, the run is left in
+    # place and importing it again skips it, so its blocks would never be added.
+    for country_code in blocked_country_codes:
+        BlockedCountry.objects.get_or_create(course=root_course, country=country_code)
+
     new_run = CourseRun.all_objects.create(
         course=root_course,
         run_tag=processed_run_key.run,
@@ -2926,11 +2931,6 @@ def import_courserun_from_edx(  # noqa: C901, PLR0913
             )
 
             course_product.save()
-
-    for country_code in blocked_country_codes:
-        BlockedCountry.objects.get_or_create(
-            course=new_run.course, country=country_code
-        )
 
     return (new_run, course_page, course_product)
 
