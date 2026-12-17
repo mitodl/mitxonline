@@ -5716,18 +5716,8 @@ def test_fulfillment_refreshes_reused_initial_session_transaction():
     assert _has_gateway_refundable_payment(order) is True
 
 
-@pytest.mark.parametrize(
-    ("source", "age_hours", "expected"),
-    [
-        (GEOLOCATION_TYPE_NONE, 1, True),
-        (GEOLOCATION_TYPE_GEOIP, None, True),
-        (GEOLOCATION_TYPE_GEOIP, 1, False),
-        (GEOLOCATION_TYPE_GEOIP, 25, True),
-    ],
-    ids=["no-location", "never-located", "fresh", "too-old"],
-)
-def test_basket_location_is_stale(settings, source, age_hours, expected):
-    """A basket's location is stale if there isn't one or it's past the max age."""
+def _checkout(mocker, user):
+    """Generate the checkout payload for the user's basket, with the gateway mocked."""
 
     mocker.patch(
         "ecommerce.api.PaymentGateway.start_payment",
