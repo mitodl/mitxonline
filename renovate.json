@@ -28,10 +28,11 @@
       "description": "wagtail 7.4 needs a newer django-treebeard than we allow, so it can't be locked without that update.",
       "matchManagers": ["pep621"],
       "matchPackageNames": ["django-treebeard", "wagtail"],
+      "matchUpdateTypes": ["minor", "patch"],
       "groupName": "wagtail"
     },
     {
-      "description": "New ruff releases report findings someone has to fix, and the hook and the dev dependency should match.",
+      "description": "New ruff releases report findings someone has to fix.",
       "matchPackageNames": ["ruff", "astral-sh/ruff-pre-commit"],
       "groupName": "ruff",
       "dependencyDashboardApproval": true
@@ -41,7 +42,8 @@
       "matchPackageNames": ["edx-api-client", "eslint-config-mitodl", "mitol-**", "@mitodl/**"],
       "dependencyDashboardApproval": false,
       "groupName": null,
-      "prConcurrentLimit": 0
+      "prConcurrentLimit": 0,
+      "prHourlyLimit": 0
     },
     {
       "description": "Routine runtime npm updates arrive as one PR. The shared preset already groups devDependencies.",
