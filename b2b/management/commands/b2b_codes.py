@@ -766,9 +766,14 @@ class Command(BaseCommand):
                         )
                     )
 
-                unused_codes = contract.get_unused_discounts().exclude(
-                    pk__in=contract.get_assignments().values_list(
-                        "discount_id", flat=True
+                # Codes reserved for a learner (UserDiscount) aren't free to hand out.
+                unused_codes = (
+                    contract.get_unused_discounts()
+                    .filter(user_discount_discount__isnull=True)
+                    .exclude(
+                        pk__in=contract.get_assignments().values_list(
+                            "discount_id", flat=True
+                        )
                     )
                 )
 

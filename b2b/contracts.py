@@ -15,7 +15,7 @@ from django.db.models import Q, QuerySet
 from mitol.common.utils import now_in_utc
 from opaque_keys import InvalidKeyError
 
-from b2b.api import create_contract_run
+from b2b.api import create_contract_run, lock_contract_for_code_assignment
 from b2b.constants import (
     CONTRACT_SETUP_STATUS_COMPLETE,
     CONTRACT_SETUP_STATUS_FAILED,
@@ -507,7 +507,7 @@ def expire_unused_enrollment_codes(
 
     Each code is detached from the contract's products, and deleted if it
     applies to nothing else. Codes redeemed to enroll or to join the contract
-    are left alone.
+    are left alone, as are codes reserved for a learner or assigned to one.
 
     Returns (code, deleted) for each code; with dry_run, what would happen.
     """
@@ -515,15 +515,29 @@ def expire_unused_enrollment_codes(
     contract_products = list(contract.get_products())
     expired = []
 
-    for discount in list(contract.get_unused_discounts()):
-        deleted = not discount.products.exclude(product__in=contract_products).exists()
-
+    with transaction.atomic():
+        # Holding the assignment lock from the selection through the deletes
+        # keeps a learner from reserving a code after it has been picked here.
         if not dry_run:
-            discount.products.filter(product__in=contract_products).delete()
-            if deleted:
-                discount.delete()
+            lock_contract_for_code_assignment(contract)
 
-        expired.append((discount.discount_code, deleted))
+        # Assigned codes (emailed, for attaching or enrolling) already count as
+        # used; a code reserved for a learner at basket time does too.
+        unused = contract.get_unused_discounts().filter(
+            user_discount_discount__isnull=True
+        )
+
+        for discount in list(unused):
+            deleted = not discount.products.exclude(
+                product__in=contract_products
+            ).exists()
+
+            if not dry_run:
+                discount.products.filter(product__in=contract_products).delete()
+                if deleted:
+                    discount.delete()
+
+            expired.append((discount.discount_code, deleted))
 
     return expired
 

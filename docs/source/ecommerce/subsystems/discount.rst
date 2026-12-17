@@ -46,7 +46,7 @@ Data Models
       max_redemptions = models.PositiveIntegerField(null=True)
 
   class UserDiscount(TimestampedModel):
-      """pre-assignment for a discount to a user"""
+      """allow list entry: only the users named by a discount's rows may redeem it"""
       discount = models.ForeignKey(Discount)
       user = models.ForeignKey(User)
 
