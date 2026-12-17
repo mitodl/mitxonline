@@ -8,7 +8,6 @@ from zoneinfo import ZoneInfo
 import ddt
 import freezegun
 import pytest
-from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ImproperlyConfigured
@@ -31,8 +30,7 @@ from courses.models import (
     ProgramRequirement,
     ProgramRequirementNodeType,
 )
-from ecommerce.factories import DiscountFactory, ProductFactory
-from ecommerce.models import Discount
+from ecommerce.factories import ProductFactory
 from flexiblepricing.api import (
     IncomeThreshold,
     create_default_flexible_pricing_page,
@@ -354,40 +352,6 @@ class FlexiblePriceAPITests(FlexiblePriceBaseTestCase):
             determine_tier_courseware(reload_course, income)
             == self.course_tiers[expected_tier_key]
         )
-
-    @ddt.data(True, False)  # noqa: FBT003
-    def test_determine_tier_courseware_expired_discount(self, test_program=False):  # noqa: FBT002
-        """
-        A tier whose discount has expired should be ignored
-        """
-        courseware_object = self.program if test_program else self.course
-        discount = DiscountFactory.create()
-        expired = FlexiblePriceTierFactory.create(
-            courseware_object=courseware_object,
-            income_threshold_usd=75000,
-            discount=discount,
-        )
-        # Discount.clean() rejects past expiration dates, so expire it in place
-        Discount.objects.filter(id=discount.id).update(
-            expiration_date=datetime.now(ZoneInfo(settings.TIME_ZONE))
-            - timedelta(days=1)
-        )
-        assert determine_tier_courseware(courseware_object, 34938234) != expired
-
-    def test_determine_tier_courseware_not_yet_active_discount(self):
-        """
-        A tier whose discount has not activated yet should be ignored
-        """
-        discount = DiscountFactory.create(
-            activation_date=datetime.now(ZoneInfo(settings.TIME_ZONE))
-            + timedelta(days=1)
-        )
-        future = FlexiblePriceTierFactory.create(
-            courseware_object=self.course,
-            income_threshold_usd=75000,
-            discount=discount,
-        )
-        assert determine_tier_courseware(self.course, 34938234) != future
 
     def test_determine_tier_courseware_improper_setup(self):
         """

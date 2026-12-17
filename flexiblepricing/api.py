@@ -129,33 +129,6 @@ def get_ordered_eligible_coursewares(courseware):
     return [courseware]
 
 
-def discount_is_valid_q(prefix="discount__"):
-    """
-    Q object matching rows whose discount is inside its activation/expiration window.
-
-    Args:
-        prefix (str): the lookup path to the Discount ("" if querying Discount itself)
-    """
-    now = datetime.now(ZoneInfo(TIME_ZONE))
-    return (
-        Q(**{f"{prefix}activation_date": None})
-        | Q(**{f"{prefix}activation_date__lte": now})
-    ) & (
-        Q(**{f"{prefix}expiration_date": None})
-        | Q(**{f"{prefix}expiration_date__gte": now})
-    )
-
-
-def is_discount_valid(discount):
-    """
-    Python equivalent of discount_is_valid_q() for an already-loaded Discount.
-    """
-    now = datetime.now(ZoneInfo(TIME_ZONE))
-    return (discount.activation_date is None or discount.activation_date <= now) and (
-        discount.expiration_date is None or discount.expiration_date >= now
-    )
-
-
 def determine_tier_courseware(courseware, income):
     """
     Determines and returns the FlexiblePriceTier for a given income.
@@ -179,7 +152,6 @@ def determine_tier_courseware(courseware, income):
         content_type = ContentType.objects.get_for_model(eligible_courseware)
         tier = (
             FlexiblePriceTier.objects.filter(
-                discount_is_valid_q(),
                 income_threshold_usd__lte=income,
                 courseware_content_type=content_type,
                 courseware_object_id=eligible_courseware.id,
@@ -334,15 +306,11 @@ def is_courseware_flexible_price_approved(course_run, user):
 
     for eligible_courseware in get_ordered_eligible_coursewares(course_run):
         content_type = ContentType.objects.get_for_model(eligible_courseware)
-        flexible_price = (
-            FlexiblePrice.objects.filter(
-                courseware_content_type=content_type,
-                courseware_object_id=eligible_courseware.id,
-                user=user,
-            )
-            .filter(discount_is_valid_q("tier__discount__"))
-            .first()
-        )
+        flexible_price = FlexiblePrice.objects.filter(
+            courseware_content_type=content_type,
+            courseware_object_id=eligible_courseware.id,
+            user=user,
+        ).first()
 
         if flexible_price and flexible_price.status in (
             FlexiblePriceStatus.APPROVED,
