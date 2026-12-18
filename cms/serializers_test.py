@@ -4,7 +4,6 @@ Tests for cms serializers
 
 from decimal import Decimal
 
-import bleach
 import pytest
 from django.test import RequestFactory
 
@@ -16,6 +15,7 @@ from cms.factories import (
 )
 from cms.models import CoursePage, FlexiblePricingRequestForm
 from cms.serializers import CoursePageSerializer, ProgramPageSerializer
+from cms.utils import strip_html
 from courses.factories import (
     CourseFactory,
     CourseRunFactory,
@@ -67,7 +67,7 @@ def test_serialize_course_page(
             "financial_assistance_form_url": f"{course_page.get_url()}{financial_assistance_page.slug}/",
             "instructors": [],
             "current_price": None,
-            "description": bleach.clean(course_page.description, tags={}, strip=True),
+            "description": strip_html(course_page.description),
             "live": True,
             "length": course_page.length,
             "effort": course_page.effort,
@@ -112,7 +112,7 @@ def test_serialize_course_page_with_flex_price_with_program_fk_and_parent(
             "financial_assistance_form_url": f"{program_page.get_url()}{financial_assistance_form.slug}/",
             "instructors": [],
             "current_price": None,
-            "description": bleach.clean(course_page.description, tags={}, strip=True),
+            "description": strip_html(course_page.description),
             "live": True,
             "length": course_page.length,
             "effort": course_page.effort,
@@ -156,7 +156,7 @@ def test_serialize_course_page_with_flex_price_with_program_fk_no_parent(
             "financial_assistance_form_url": f"{course_page.get_url()}{financial_assistance_form.slug}/",
             "instructors": [],
             "current_price": None,
-            "description": bleach.clean(course_page.description, tags={}, strip=True),
+            "description": strip_html(course_page.description),
             "live": True,
             "length": course_page.length,
             "effort": course_page.effort,
@@ -200,7 +200,7 @@ def test_serialize_course_page_with_flex_price_form_as_program_child(
             "financial_assistance_form_url": f"{program_page.get_url()}{financial_assistance_page.slug}/",
             "instructors": [],
             "current_price": None,
-            "description": bleach.clean(course_page.description, tags={}, strip=True),
+            "description": strip_html(course_page.description),
             "live": True,
             "length": course_page.length,
             "effort": course_page.effort,
@@ -241,7 +241,7 @@ def test_serialize_course_page_with_flex_price_form_as_child_no_program(
             "financial_assistance_form_url": f"{course_page.get_url()}{financial_assistance_form.slug}/",
             "instructors": [],
             "current_price": None,
-            "description": bleach.clean(course_page.description, tags={}, strip=True),
+            "description": strip_html(course_page.description),
             "live": True,
             "length": course_page.length,
             "effort": course_page.effort,
@@ -425,7 +425,7 @@ def test_serialize_program_page(
                 "programs", program_page.product.readable_id
             ),
             "financial_assistance_form_url": f"{program_page.get_url()}{financial_assistance_form.slug}/",
-            "description": bleach.clean(program_page.description, tags={}, strip=True),
+            "description": strip_html(program_page.description),
             "live": True,
             "length": program_page.length,
             "effort": program_page.effort,
@@ -479,7 +479,7 @@ def test_serialize_program_page__form_child_of_course_with_program_fk(
                 "programs", program_page.product.readable_id
             ),
             "financial_assistance_form_url": f"{course_page.get_url()}{financial_assistance_form.slug}/",
-            "description": bleach.clean(program_page.description, tags={}, strip=True),
+            "description": strip_html(program_page.description),
             "live": True,
             "length": program_page.length,
             "effort": program_page.effort,
@@ -521,7 +521,7 @@ def test_serialize_program_page__with_related_financial_form(
                 "programs", program_page.product.readable_id
             ),
             "financial_assistance_form_url": f"{other_program_page.get_url()}{financial_assistance_form.slug}/",
-            "description": bleach.clean(program_page.description, tags={}, strip=True),
+            "description": strip_html(program_page.description),
             "live": True,
             "length": program_page.length,
             "effort": program_page.effort,
@@ -557,7 +557,7 @@ def test_serialize_program_page__no_financial_form(
                 "programs", program_page.product.readable_id
             ),
             "financial_assistance_form_url": "",
-            "description": bleach.clean(program_page.description, tags={}, strip=True),
+            "description": strip_html(program_page.description),
             "live": True,
             "length": program_page.length,
             "effort": program_page.effort,
@@ -596,7 +596,7 @@ def test_serialize_program_page__with_related_program_no_financial_form(
                 "programs", program_page.product.readable_id
             ),
             "financial_assistance_form_url": "",
-            "description": bleach.clean(program_page.description, tags={}, strip=True),
+            "description": strip_html(program_page.description),
             "live": True,
             "length": program_page.length,
             "effort": program_page.effort,
