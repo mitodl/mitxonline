@@ -2038,6 +2038,53 @@ def test_create_verified_program_course_run_order(
     mock_send_receipt.assert_not_called()
 
 
+def test_create_verified_program_course_run_order_order_only(
+    mocker,
+    mock_create_run_enrollments,
+    mock_hubspot_order,
+    bootstrapped_verified_program,
+    user,
+):
+    """
+    With order_only, the learner's existing enrollment is not touched: the order
+    is fulfilled and the PaidCourseRun recorded without enrolling in edX or
+    sending any email.
+    """
+
+    mock_send_receipt = mocker.patch(
+        "ecommerce.tasks.send_ecommerce_order_receipt.delay"
+    )
+    (program, _, _, courserun, _) = bootstrapped_verified_program
+    ProgramEnrollmentFactory.create(
+        program=program, user=user, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
+    )
+    existing = CourseRunEnrollmentFactory.create(
+        run=courserun,
+        user=user,
+        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        edx_enrolled=True,
+    )
+
+    enrollment = create_verified_program_course_run_order(
+        user, courserun, program, order_only=True
+    )
+
+    assert enrollment == existing
+    existing.refresh_from_db()
+    assert existing.edx_enrolled is True
+    mock_create_run_enrollments.assert_not_called()
+    order = Order.objects.get(purchaser=user, lines__purchased_object_id=courserun.id)
+    assert order.state == OrderStatus.FULFILLED
+    assert order.total_price_paid == 0
+    assert order.discounts.get().redeemed_discount == create_verified_program_discount(
+        program
+    )
+    assert PaidCourseRun.objects.filter(
+        user=user, course_run=courserun, order=order
+    ).exists()
+    mock_send_receipt.assert_not_called()
+
+
 def test_create_vpcro_no_product(bootstrapped_verified_program, user):
     """
     A run with no active product is refused before an order or the program's
