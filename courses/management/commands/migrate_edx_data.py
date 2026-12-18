@@ -1691,15 +1691,15 @@ class Command(BaseCommand):
 
     def _migrate_program_enrollments(self, conn, options):
         """
-        Create a free program order for each learner who paid for a program run that
-        has not ended. Fulfilling the order creates or upgrades the enrollment.
+        Create an order for each learner who paid on the source platform for a program
+        run that has not ended. Fulfilling the order creates or upgrades the enrollment.
         """
         batch_size = options.get("batch_size", 1000)
         dry_run = bool(options.get("dry_run"))
         discount = self._migration_discount(options)
 
-        # An upgraded enrollment gives free verified runs, so a program run that has
-        # ended, or has no end date, gets no order. The dates are ISO 8601 strings.
+        # An upgraded enrollment gives access to the program's verified runs, so a
+        # program run that has ended, or has no end date, gets no order. The dates are ISO 8601 strings.
         query = (
             "SELECT user_mitxonline_id, program_id "  # noqa: S608
             f"FROM {_warehouse_table(PROGRAM_ENROLLMENTS_TABLE)} "
@@ -1843,7 +1843,7 @@ class Command(BaseCommand):
             help=(
                 "Required for future_course_enrollments and future_program_enrollments "
                 "of a platform other than edxorg: "
-                "the discount code that makes each order free"
+                "the discount code that covers the price already paid there"
             ),
         )
         parser.add_argument(

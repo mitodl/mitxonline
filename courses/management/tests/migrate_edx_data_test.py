@@ -891,7 +891,7 @@ def test_platform_reads_its_rows_of_migration_tables(method, table, expected_whe
     assert f"{expected_where}source = 'xpro'" in query
 
 
-def _free_discount(**kwargs):
+def _full_discount(**kwargs):
     return UnlimitedUseDiscountFactory.create(
         discount_type=DISCOUNT_TYPE_PERCENT_OFF, amount=100, **kwargs
     )
@@ -906,7 +906,7 @@ def test_platform_enrollments_read_new_rows_of_the_platform():
         conn,
         {
             "platform": "xpro",
-            "discount_code": _free_discount().discount_code,
+            "discount_code": _full_discount().discount_code,
             "courserun_readable_ids": "course-v1:xPRO+A+1T2020",
         },
     )
@@ -923,7 +923,7 @@ def test_platform_enrollments_read_new_rows_of_the_platform():
 
 @pytest.mark.parametrize("discount_code", [None, "no-such-code"])
 def test_platform_enrollments_need_an_existing_discount_code(discount_code):
-    """Each xPRO order must be free, so the migration needs a discount code"""
+    """Learners paid on xPRO, so the migration needs a discount code for the price"""
     conn = FakeConnection(columns=[], rows=[])
 
     with pytest.raises(CommandError, match="needs an existing --discount-code"):
@@ -986,8 +986,10 @@ def xpro_enrollment_rows(mocker):
 
 @pytest.mark.skip_nplusone_check
 @pytest.mark.parametrize("amount", [100, 50])
-def test_platform_enrollments_create_only_free_orders(xpro_enrollment_rows, amount):
-    """Each xPRO row gets a fulfilled $0 order with a verified enrollment, and a
+def test_platform_enrollments_create_only_fully_discounted_orders(
+    xpro_enrollment_rows, amount
+):
+    """Each xPRO row gets a fulfilled, fully discounted order with a verified enrollment, and a
     code that leaves a total above 0 creates neither and fails the command
     """
     run, users, conn = xpro_enrollment_rows
@@ -1023,7 +1025,7 @@ def test_platform_enrollments_create_only_free_orders(xpro_enrollment_rows, amou
 def test_platform_enrollments_use_only_the_discount_code(xpro_enrollment_rows):
     """A discount_id in a platform row does not replace --discount-code"""
     run, users, _ = xpro_enrollment_rows
-    row_discount = _free_discount()
+    row_discount = _full_discount()
     conn = FakeConnection(
         [
             "user_mitxonline_id",
@@ -1036,7 +1038,7 @@ def test_platform_enrollments_use_only_the_discount_code(xpro_enrollment_rows):
             for user in users
         ],
     )
-    code_discount = _free_discount()
+    code_discount = _full_discount()
 
     Command(stdout=StringIO())._migrate_enrollments(  # noqa: SLF001
         conn, {"platform": "xpro", "discount_code": code_discount.discount_code}
@@ -1091,7 +1093,7 @@ def test_platform_enrollments_skip_runs_that_have_ended(
 
     stdout = StringIO()
     Command(stdout=stdout)._migrate_enrollments(  # noqa: SLF001
-        conn, {"platform": "xpro", "discount_code": _free_discount().discount_code}
+        conn, {"platform": "xpro", "discount_code": _full_discount().discount_code}
     )
 
     orders = Order.objects.filter(purchaser__in=users)
@@ -1129,7 +1131,7 @@ def test_program_enrollments_read_ordered_rows_of_runs_not_ended():
         conn,
         {
             "platform": "xpro",
-            "discount_code": _free_discount().discount_code,
+            "discount_code": _full_discount().discount_code,
             "limit": 5,
         },
     )
@@ -1145,10 +1147,10 @@ def test_program_enrollments_read_ordered_rows_of_runs_not_ended():
 
 @pytest.mark.skip_nplusone_check
 @pytest.mark.parametrize("is_audit", [True, False])
-def test_program_enrollments_create_free_orders_once(
+def test_program_enrollments_create_orders_once(
     mocker, django_capture_on_commit_callbacks, xpro_program_rows, is_audit
 ):
-    """Each row gets one fulfilled $0 order and an upgraded enrollment, with no
+    """Each row gets one fulfilled, fully discounted order and an upgraded enrollment, with no
     receipt email, and a second run creates nothing
     """
     send_receipt = mocker.patch("ecommerce.models.Order.send_ecommerce_order_receipt")
@@ -1158,7 +1160,7 @@ def test_program_enrollments_create_free_orders_once(
             ProgramEnrollmentFactory.create(
                 user=user, program=program, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
             )
-    options = {"platform": "xpro", "discount_code": _free_discount().discount_code}
+    options = {"platform": "xpro", "discount_code": _full_discount().discount_code}
 
     stdout = StringIO()
     with django_capture_on_commit_callbacks(execute=True):
@@ -1186,7 +1188,7 @@ def test_program_enrollments_create_free_orders_once(
 def test_program_enrollments_roll_back_failed_orders(
     mocker, xpro_program_rows, failure
 ):
-    """An order that is not free, or whose enrollment fails, changes nothing and
+    """An order that is not fully discounted, or whose enrollment fails, changes nothing and
     fails the command
     """
     program, users, conn = xpro_program_rows
@@ -1222,7 +1224,7 @@ def test_program_enrollments_dry_run_creates_nothing(xpro_program_rows):
         conn,
         {
             "platform": "xpro",
-            "discount_code": _free_discount().discount_code,
+            "discount_code": _full_discount().discount_code,
             "dry_run": True,
         },
     )
