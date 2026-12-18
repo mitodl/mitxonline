@@ -36,7 +36,15 @@ from ecommerce.constants import (
     REDEMPTION_TYPE_INTERNAL,
     ZERO_PAYMENT_DATA,
 )
-from ecommerce.models import Discount, Order, OrderStatus, PendingOrder, Product
+from ecommerce.models import (
+    Discount,
+    Order,
+    OrderStatus,
+    PendingOrder,
+    Product,
+    TaxRate,
+)
+from ecommerce.tax import calculate_tax
 from openedx.api import repair_faulty_edx_user
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
 from users.models import GENDER_CHOICES, LegalAddress, User, UserProfile
@@ -1426,22 +1434,49 @@ class Command(BaseCommand):
             raise ValueError(msg)
         return discount
 
-    def _create_paid_order(self, user, product, amount_paid, platform):
-        if amount_paid is None:
+    @staticmethod
+    def _migration_taxes(row, amount):
+        if not row.get("order_tax_amount"):
+            return [], Decimal("0.00")
+        tax_rate = TaxRate.objects.filter(
+            country_code=row["order_tax_country_code"],
+            tax_rate=row["order_tax_rate"],
+        ).first()
+        if not tax_rate:
+            msg = (
+                f"there is no active {row['order_tax_country_code']} "
+                f"tax rate of {row['order_tax_rate']}%"
+            )
+            raise ValueError(msg)
+        return (
+            [calculate_tax(amount, tax_rate)],
+            Decimal(row["order_tax_amount"]).quantize(Decimal("0.01")),
+        )
+
+    def _create_paid_order(self, user, product, row, platform):
+        if row.get("order_total_price_paid") is None:
             msg = f"the row has no {platform} order"
             raise ValueError(msg)
-        amount = Decimal(amount_paid).quantize(Decimal("0.01"))
+        amount = Decimal(row["order_total_price_paid"]).quantize(Decimal("0.01"))
+        taxes, tax_amount = self._migration_taxes(row, amount)
         discount = (
             None
             if amount == product.price
             else self._paid_amount_discount(platform, amount)
         )
-        order = PendingOrder.create_from_product(product, user, discount=discount)
+        # create_from_product can't tax an order, so use the path checkout uses
+        order = PendingOrder._create_with_data(  # noqa: SLF001
+            PendingOrder,
+            [(product, None)],
+            user,
+            [discount],
+            taxes_by_product={product.id: taxes},
+        )
         # A fixed price above the product price does not apply
-        if order.total_price_paid != amount:
+        if order.total_price_paid != amount + tax_amount:
             msg = (
                 f"the order total is {order.total_price_paid}, "
-                f"not the {amount} paid on {platform}"
+                f"not the {amount + tax_amount} paid on {platform}"
             )
             raise ValueError(msg)
         return order
@@ -1655,10 +1690,7 @@ class Command(BaseCommand):
                     with transaction.atomic():
                         order = (
                             self._create_paid_order(
-                                user,
-                                product,
-                                row.get("order_total_price_paid"),
-                                options["platform"],
+                                user, product, row, options["platform"]
                             )
                             if source_filter
                             else PendingOrder.create_from_product(
@@ -1711,7 +1743,8 @@ class Command(BaseCommand):
         # An upgraded enrollment gives access to the program's verified runs, so a
         # program run that has ended, or has no end date, gets no order. The dates are ISO 8601 strings.
         query = (
-            "SELECT user_mitxonline_id, program_id, order_total_price_paid "  # noqa: S608
+            "SELECT user_mitxonline_id, program_id, order_total_price_paid, "  # noqa: S608
+            "order_tax_amount, order_tax_rate, order_tax_country_code "
             f"FROM {_warehouse_table(PROGRAM_ENROLLMENTS_TABLE)} "
             f"WHERE source = '{options['platform']}' "
             "AND user_mitxonline_id IS NOT NULL AND program_id IS NOT NULL "
@@ -1725,9 +1758,11 @@ class Command(BaseCommand):
         program_content_type = ContentType.objects.get_for_model(Program)
         totals = Counter()
 
-        while results := cur.fetchmany(batch_size):
-            user_ids = {row[0] for row in results}
-            program_ids = {row[1] for row in results}
+        columns = [desc[0] for desc in cur.description]
+        while batch := cur.fetchmany(batch_size):
+            results = [dict(zip(columns, result)) for result in batch]
+            user_ids = {row["user_mitxonline_id"] for row in results}
+            program_ids = {row["program_id"] for row in results}
             users = User.objects.in_bulk(user_ids)
             products = {
                 product.object_id: product
@@ -1744,7 +1779,8 @@ class Command(BaseCommand):
                 ).values_list("purchaser_id", "lines__purchased_object_id")
             )
 
-            for user_id, program_id, amount_paid in results:
+            for row in results:
+                user_id, program_id = row["user_mitxonline_id"], row["program_id"]
                 if (user_id, program_id) in ordered:
                     totals["skipped"] += 1
                     continue
@@ -1752,7 +1788,7 @@ class Command(BaseCommand):
                     self._create_program_order(
                         users.get(user_id),
                         products.get(program_id),
-                        amount_paid,
+                        row,
                         options["platform"],
                         dry_run=dry_run,
                     )
@@ -1783,16 +1819,14 @@ class Command(BaseCommand):
             msg = f"{totals['failed']} orders failed"
             raise CommandError(msg)
 
-    def _create_program_order(
-        self, user, product, amount_paid, platform, *, dry_run=False
-    ):
+    def _create_program_order(self, user, product, row, platform, *, dry_run=False):
         if not user or not product:
             msg = f"missing {'user' if not user else 'active product'}"
             raise ValueError(msg)
         if dry_run:
             return
         with transaction.atomic():
-            order = self._create_paid_order(user, product, amount_paid, platform)
+            order = self._create_paid_order(user, product, row, platform)
             # already_enrolled only stops the receipt email
             fulfill_completed_order(
                 order, payment_data=ZERO_PAYMENT_DATA, already_enrolled=True

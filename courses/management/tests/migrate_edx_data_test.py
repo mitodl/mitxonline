@@ -44,7 +44,7 @@ from courses.models import (
     ProgramEnrollment,
 )
 from ecommerce.constants import REDEMPTION_TYPE_INTERNAL
-from ecommerce.factories import ProductFactory
+from ecommerce.factories import ProductFactory, TaxRateFactory
 from ecommerce.models import Discount, Order, OrderStatus
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
 from users.factories import UserFactory
@@ -904,16 +904,19 @@ def test_platform_enrollments_read_new_rows_of_the_platform():
     assert params == ["course-v1:xPRO+A+1T2020"]
 
 
-def _enrollment_rows(run, users, amount_paid):
+def _enrollment_rows(run, users, amount_paid, tax=(None, None, None)):
     return FakeConnection(
         [
             "user_mitxonline_id",
             "courserun_id",
             "courserunenrollment_enrollment_mode",
             "order_total_price_paid",
+            "order_tax_amount",
+            "order_tax_rate",
+            "order_tax_country_code",
         ],
         [
-            (user.id, run.id, EDX_ENROLLMENT_VERIFIED_MODE, amount_paid)
+            (user.id, run.id, EDX_ENROLLMENT_VERIFIED_MODE, amount_paid, *tax)
             for user in users
         ],
     )
@@ -1005,6 +1008,53 @@ def test_platform_enrollments_fail_orders_not_at_the_amount_paid(
             "user_id", "enrollment_mode"
         )
     ) == {(user.id, EDX_ENROLLMENT_AUDIT_MODE) for user in users}
+
+
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize(
+    ("tax_rate", "xpro_tax", "error"),
+    [
+        (Decimal(18), Decimal("5.49"), None),
+        (
+            Decimal(18),
+            Decimal("5.50"),
+            "the order total is 35.99, not the 36.00 paid on xpro",
+        ),
+        (Decimal(20), Decimal("5.49"), "there is no active IN tax rate of 18.0000%"),
+    ],
+)
+def test_platform_enrollments_tax_orders_as_on_xpro(
+    xpro_enrollment_rows, tax_rate, xpro_tax, error
+):
+    """A taxed xPRO order gets the MITx Online rate of the same country and
+    percentage, and fails if the tax differs from what xPRO charged
+    """
+    run, users, _ = xpro_enrollment_rows
+    TaxRateFactory.create(country_code="IN", tax_rate=tax_rate, tax_rate_name="GST")
+    conn = _enrollment_rows(
+        run, users, Decimal("30.5"), (xpro_tax, Decimal("18.0000"), "IN")
+    )
+
+    stdout = StringIO()
+    if error:
+        with pytest.raises(CommandError, match="2 orders failed"):
+            Command(stdout=stdout)._migrate_enrollments(conn, {"platform": "xpro"})  # noqa: SLF001
+        assert stdout.getvalue().count(error) == 2
+        assert not Order.objects.filter(purchaser__in=users).exists()
+        return
+    Command(stdout=stdout)._migrate_enrollments(conn, {"platform": "xpro"})  # noqa: SLF001
+
+    assert (
+        sorted(
+            Order.objects.filter(purchaser__in=users).values_list(
+                "total_price_paid",
+                "lines__taxes__tax_rate_name",
+                "lines__taxes__rate",
+                "lines__taxes__tax_amount",
+            )
+        )
+        == [(Decimal("35.99"), "GST", Decimal(18), Decimal("5.49"))] * 2
+    )
 
 
 @pytest.mark.skip_nplusone_check
