@@ -14,13 +14,19 @@ User = get_user_model()
 COMMAND = retire_users.Command()
 
 
+@pytest.fixture(autouse=True)
+def mock_update_edx_user_email(mocker):
+    """The edX email update makes real HTTP calls, so stub it out"""
+    return mocker.patch("users.retirement.update_edx_user_email")
+
+
 @pytest.mark.django_db
 def test_single_success(mocker):
     """Test retire_users command success with one user"""
     test_username = "test_user"
 
     mock_bulk_retire_edx_users = mocker.patch(
-        "users.management.commands.retire_users.bulk_retire_edx_users",
+        "users.retirement.bulk_retire_edx_users",
         return_value={"successful_user_retirements": [test_username]},
     )
 
@@ -43,7 +49,7 @@ def test_multiple_success(mocker):
     test_usernames = ["foo", "bar", "baz"]
 
     mock_bulk_retire_edx_users = mocker.patch(
-        "users.management.commands.retire_users.bulk_retire_edx_users",
+        "users.retirement.bulk_retire_edx_users",
         return_value={"successful_user_retirements": test_usernames},
     )
 
@@ -70,7 +76,7 @@ def test_retire_user_with_email(mocker):
     user = UserFactory.create(email=test_email, is_active=True)
 
     mock_bulk_retire_edx_users = mocker.patch(
-        "users.management.commands.retire_users.bulk_retire_edx_users",
+        "users.retirement.bulk_retire_edx_users",
         return_value={"successful_user_retirements": [user.edx_username]},
     )
 
@@ -98,7 +104,7 @@ def test_retire_user_blocking_with_email(mocker):
     assert BlockList.objects.all().count() == 0
 
     mock_bulk_retire_edx_users = mocker.patch(
-        "users.management.commands.retire_users.bulk_retire_edx_users",
+        "users.retirement.bulk_retire_edx_users",
         return_value={"successful_user_retirements": [user.edx_username]},
     )
     COMMAND.handle("retire_users", users=[test_email], block_users=True)
@@ -116,7 +122,7 @@ def test_multiple_success_blocking_user(mocker):
     """Test retire_users command blocking emails success with more than one user"""
     test_usernames = ["foo", "bar", "baz"]
     mock_bulk_retire_edx_users = mocker.patch(
-        "users.management.commands.retire_users.bulk_retire_edx_users",
+        "users.retirement.bulk_retire_edx_users",
         return_value={"successful_user_retirements": test_usernames},
     )
 
@@ -151,7 +157,7 @@ def test_user_blocking_if_not_requested(mocker):
     assert BlockList.objects.all().count() == 0
 
     mock_bulk_retire_edx_users = mocker.patch(
-        "users.management.commands.retire_users.bulk_retire_edx_users",
+        "users.retirement.bulk_retire_edx_users",
         return_value={"successful_user_retirements": [user.edx_username]},
     )
     COMMAND.handle("retire_users", users=[test_email])
