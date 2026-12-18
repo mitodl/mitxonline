@@ -1464,6 +1464,11 @@ class ProgramPage(ProductPage):
         null=True,
         help_text="If true, Learn should include this in its catalog.",
     )
+    ingest_content_files_for_ai = models.BooleanField(
+        default=False,
+        null=True,
+        help_text="If true, put this unpublished program in Learn's test mode, so Learn can draft its credential text.",
+    )
     list_price = models.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -1489,6 +1494,7 @@ class ProgramPage(ProductPage):
         + ProductPage.content_panels
         + [
             FieldPanel("include_in_learn_catalog"),
+            FieldPanel("ingest_content_files_for_ai"),
         ]
     )
     api_fields = [
@@ -1496,6 +1502,7 @@ class ProgramPage(ProductPage):
         APIField("program_details"),
         APIField("list_price"),
         APIField("include_in_learn_catalog"),
+        APIField("ingest_content_files_for_ai"),
     ]
 
     @property
