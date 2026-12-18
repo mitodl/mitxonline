@@ -5,7 +5,7 @@ You can use the ``configure_instance`` management command to perform a quick-sta
 
 * Creates a superuser account (if you want)
 * Creates the OAuth2 application record for edX (if you want, and optionally with an existing secret)
-* Creates a set of courseware objects, including a DEDP program and courses with runs that match what ships with a standard devstack instance
+* Creates a set of courseware objects, including a DEDP program and courses with runs that match the demo course Tutor and lehrer import into Open edX
 * Creates a set of CMS pages for the courseware objects that it creates
 * Sets up financial assistance appropriately
 * Adds a couple of products in for the courses it creates
@@ -47,21 +47,21 @@ Running ``configure_instance`` will peform these tasks in order:
 4. Runs ``configure_tiers`` to add the DEDP program and configure financial assistance tiers and discounts.
 5. Runs ``create_courseware_page`` to add a basic about page for the DEDP program (required for the financial assistance form).
 6. Runs ``create_finaid_form`` to create a financial assistance form for the DEDP program.
-7. Runs ``create_courseware`` twice to create two courses, each with a course run, that correspond to the demo courses in devstack. (Details below.)
-8. Runs ``sync_course_run`` to sync the courses with the devstack instance.
+7. Runs ``create_courseware`` twice to create two courses, each with a course run, for the Demonstration Course that Tutor and lehrer import and an E2E test course. (Details below.)
+8. Runs ``sync_course_run`` to sync the courses with the Open edX instance.
 9. Runs ``create_product`` twice to create two products for the courses.
 10. Runs ``create_courseware_page`` twice to add course pages for the two courses. (These are marked as live.)
 11. Runs ``create_user`` to create the learner account.
 
 The courses that are created are:
 
-+----------------------+-----------------------+-------------+-------------+
-| Course               | Readable ID           | Run Tag     | Price       |
-+======================+=======================+=============+=============+
-| Demonstration Course | course-v1:edX+DemoX   | Demo_Course | $999        |
-+----------------------+-----------------------+-------------+-------------+
-| E2E Test Course      | course-v1:edX+E2E-101 | course      | $999        |
-+----------------------+-----------------------+-------------+-------------+
++----------------------+-------------------------+-------------+-------------+
+| Course               | Readable ID             | Run Tag     | Price       |
++======================+=========================+=============+=============+
+| Demonstration Course | course-v1:OpenedX+DemoX | DemoCourse  | $999        |
++----------------------+-------------------------+-------------+-------------+
+| E2E Test Course      | course-v1:edX+E2E-101   | course      | $999        |
++----------------------+-------------------------+-------------+-------------+
 
 The learner account that is created is:
 
@@ -69,7 +69,7 @@ The learner account that is created is:
 * Email: testlearner@mitxonline.odl.local
 * Display Name (split in half for first/last names): Test learner
 * Country Code: US
-* Enrollments: ``course-v1:edX+DemoX+Demo_Course``
+* Enrollments: ``course-v1:OpenedX+DemoX+DemoCourse``
 
 The program that gets created is the standard DEDP program (``program-v1:MITx+DEDP``). The *Demonstration Course* is added to the DEDP program; *E2E Test Course* is not.
 
