@@ -4,11 +4,18 @@ from datetime import timedelta
 
 import pytest
 from django.contrib import admin as django_admin
+from django.forms.models import model_to_dict
 from django.urls import reverse
+from django.utils.html import escape
 from mitol.common.utils.datetime import now_in_utc
 from requests.exceptions import HTTPError
 
-from courses.admin import CourseRunAdmin, CourseRunEnrollmentAdmin
+from courses.admin import (
+    DOWNGRADE_PAID_CHOICE_FIELD,
+    DOWNGRADE_PAID_CONFIRMATION_TEMPLATE,
+    CourseRunAdmin,
+    CourseRunEnrollmentAdmin,
+)
 from courses.api import (
     VERIFIABLE_CREDENTIAL_STATUS_DISABLED,
     VERIFIABLE_CREDENTIAL_STATUS_DISABLED_NO_CRITERIA,
@@ -23,7 +30,12 @@ from courses.factories import (
     PartnerSchoolProgramFactory,
     ProgramFactory,
 )
-from courses.models import CourseRun, CourseRunEnrollment
+from courses.forms import (
+    CONFIRM_PAID_AUDIT_FIELD,
+    PAID_RUN_AUDIT_WARNING,
+    CourseRunEnrollmentAdminForm,
+)
+from courses.models import CourseRun, CourseRunEnrollment, PaidCourseRun
 from main.features import IGNORE_EDX_FAILURES
 from openedx.constants import (
     EDX_ENROLLMENT_AUDIT_MODE,
@@ -567,3 +579,166 @@ def test_downgrade_enrollment_action(mocker, admin_client):
     assert sorted(mock_task.call_args.args[0]) == sorted(e.id for e in selected)
     message_texts = [str(m) for m in response.context["messages"]]
     assert any("Queued 3 enrollment(s)" in t for t in message_texts)
+
+
+def _paid_enrollment(mode=EDX_ENROLLMENT_VERIFIED_MODE):
+    """An enrollment backed by a fulfilled order for its run"""
+    from ecommerce.factories import OrderFactory  # noqa: PLC0415
+    from ecommerce.models import OrderStatus  # noqa: PLC0415
+
+    enrollment = CourseRunEnrollmentFactory.create(enrollment_mode=mode)
+    PaidCourseRun.objects.create(
+        user=enrollment.user,
+        course_run=enrollment.run,
+        order=OrderFactory.create(
+            purchaser=enrollment.user, state=OrderStatus.FULFILLED
+        ),
+    )
+    return enrollment
+
+
+@pytest.mark.parametrize(
+    ("paid", "confirmed", "is_valid"),
+    [
+        (True, False, False),
+        (True, True, True),
+        (False, False, True),
+    ],
+)
+def test_enrollment_admin_form_confirms_audit_for_paid_run(paid, confirmed, is_valid):
+    """Setting a paid enrollment to audit needs staff to confirm it"""
+    enrollment = (
+        _paid_enrollment()
+        if paid
+        else CourseRunEnrollmentFactory.create(
+            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+        )
+    )
+    data = {
+        field: value
+        for field, value in model_to_dict(enrollment).items()
+        if value is not None
+    }
+    data["enrollment_mode"] = EDX_ENROLLMENT_AUDIT_MODE
+    if confirmed:
+        data[CONFIRM_PAID_AUDIT_FIELD] = "on"
+
+    form = CourseRunEnrollmentAdminForm(data=data, instance=enrollment)
+
+    assert form.is_valid() is is_valid
+    if not is_valid:
+        assert PAID_RUN_AUDIT_WARNING in form.errors["enrollment_mode"][0]
+
+
+@pytest.mark.parametrize("paid", [True, False])
+def test_enrollment_change_page_shows_confirmation_only_when_paid(admin_client, paid):
+    """The confirm checkbox only shows on a paid enrollment's change page"""
+    enrollment = _paid_enrollment() if paid else CourseRunEnrollmentFactory.create()
+
+    response = admin_client.get(
+        reverse("admin:courses_courserunenrollment_change", args=[enrollment.id])
+    )
+
+    assert response.status_code == 200
+    assert (f'name="{CONFIRM_PAID_AUDIT_FIELD}"' in response.content.decode()) is paid
+
+
+def test_downgrade_enrollment_action_asks_before_downgrading_paid_runs(
+    mocker, admin_client
+):
+    """A selection with paid enrollments shows a confirmation page first"""
+    paid = _paid_enrollment()
+    unpaid = CourseRunEnrollmentFactory.create()
+    mock_task = mocker.patch("courses.admin.downgrade_enrollments.delay")
+
+    response = admin_client.post(
+        reverse("admin:courses_courserunenrollment_changelist"),
+        {
+            "action": "downgrade_enrollment",
+            "_selected_action": [str(paid.id), str(unpaid.id)],
+        },
+    )
+
+    mock_task.assert_not_called()
+    assert response.status_code == 200
+    assert response.templates[0].name == DOWNGRADE_PAID_CONFIRMATION_TEMPLATE
+    assert escape(PAID_RUN_AUDIT_WARNING) in response.content.decode()
+    assert paid.user.email in response.content.decode()
+    assert unpaid.user.email not in response.content.decode()
+
+
+@pytest.mark.parametrize(
+    ("choice", "expect_paid_downgraded"), [("include", True), ("skip", False)]
+)
+def test_downgrade_enrollment_action_after_confirmation(
+    mocker, admin_client, choice, expect_paid_downgraded
+):
+    """Staff can downgrade the paid enrollments too, or only the unpaid ones"""
+    paid = _paid_enrollment()
+    unpaid = CourseRunEnrollmentFactory.create()
+    mock_task = mocker.patch("courses.admin.downgrade_enrollments.delay")
+
+    response = admin_client.post(
+        reverse("admin:courses_courserunenrollment_changelist"),
+        {
+            "action": "downgrade_enrollment",
+            "_selected_action": [str(paid.id), str(unpaid.id)],
+            DOWNGRADE_PAID_CHOICE_FIELD: choice,
+        },
+        follow=True,
+    )
+
+    expected = [paid.id, unpaid.id] if expect_paid_downgraded else [unpaid.id]
+    assert sorted(mock_task.call_args.args[0]) == sorted(expected)
+    message_texts = [str(m) for m in response.context["messages"]]
+    assert any(f"Queued {len(expected)} enrollment(s)" in t for t in message_texts)
+    assert any(f"IDs {paid.id}" in t for t in message_texts) is (
+        not expect_paid_downgraded
+    )
+
+
+def test_downgrade_enrollment_action_only_paid_skipped(mocker, admin_client):
+    """Skipping the paid enrollments when nothing else is selected queues nothing"""
+    paid = _paid_enrollment()
+    mock_task = mocker.patch("courses.admin.downgrade_enrollments.delay")
+
+    admin_client.post(
+        reverse("admin:courses_courserunenrollment_changelist"),
+        {
+            "action": "downgrade_enrollment",
+            "_selected_action": [str(paid.id)],
+            DOWNGRADE_PAID_CHOICE_FIELD: "skip",
+        },
+        follow=True,
+    )
+
+    mock_task.assert_not_called()
+
+
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("include_paid", [True, False])
+def test_enroll_in_runs_paid_verified_enrollment(
+    mocker, admin_client, active, include_paid
+):
+    """Enroll in runs only moves a paid verified enrollment to audit when asked"""
+    enrollment = _paid_enrollment()
+    enrollment.active = active
+    enrollment.save()
+    enrollment.run.courseware_id = "course-v1:MITx+P+0T2026"
+    enrollment.run.save()
+    mock_enroll = mocker.patch(
+        "courses.admin.create_run_enrollments", return_value=([mocker.Mock()], True)
+    )
+    data = {"user": str(enrollment.user.id), "runs": [enrollment.run.id]}
+    if include_paid:
+        data["include_paid"] = "on"
+
+    response = admin_client.post(reverse(ENROLL_IN_RUNS_URL), data, follow=True)
+
+    message_texts = [str(m) for m in response.context["messages"]]
+    if include_paid:
+        mock_enroll.assert_called_once()
+        assert not any(PAID_RUN_AUDIT_WARNING in t for t in message_texts)
+    else:
+        mock_enroll.assert_not_called()
+        assert any(PAID_RUN_AUDIT_WARNING in t for t in message_texts)

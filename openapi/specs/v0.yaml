@@ -4379,6 +4379,28 @@ components:
           items:
             $ref: '#/components/schemas/BasketDiscountDetail'
           readOnly: true
+        location_country_code:
+          type: string
+          readOnly: true
+        location_source:
+          allOf:
+          - $ref: '#/components/schemas/LocationSourceEnum'
+          readOnly: true
+        tax_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+        grand_total:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+        taxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaxLine'
+          readOnly: true
         discount_result:
           allOf:
           - $ref: '#/components/schemas/DiscountResultEnum'
@@ -4388,7 +4410,12 @@ components:
       - discount_result
       - discounted_price
       - discounts
+      - grand_total
       - id
+      - location_country_code
+      - location_source
+      - tax_amount
+      - taxes
       - total_price
     AssignRevokeCodeRequestRequest:
       type: object
@@ -4742,9 +4769,18 @@ components:
           items:
             $ref: '#/components/schemas/BasketItem'
           readOnly: true
+        location_country_code:
+          type: string
+          readOnly: true
+        location_source:
+          allOf:
+          - $ref: '#/components/schemas/LocationSourceEnum'
+          readOnly: true
       required:
       - basket_items
       - id
+      - location_country_code
+      - location_source
     BasketDiscountDetail:
       type: object
       description: BasketDiscount model serializer
@@ -4784,10 +4820,16 @@ components:
         id:
           type: integer
           readOnly: true
+        taxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaxRecord'
+          readOnly: true
       required:
       - basket
       - id
       - product
+      - taxes
     BasketWithProduct:
       type: object
       description: Serializer for Basket model with product details
@@ -4822,11 +4864,38 @@ components:
           items:
             $ref: '#/components/schemas/BasketDiscountDetail'
           readOnly: true
+        location_country_code:
+          type: string
+          readOnly: true
+        location_source:
+          allOf:
+          - $ref: '#/components/schemas/LocationSourceEnum'
+          readOnly: true
+        tax_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+        grand_total:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+        taxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaxLine'
+          readOnly: true
       required:
       - basket_items
       - discounted_price
       - discounts
+      - grand_total
       - id
+      - location_country_code
+      - location_source
+      - tax_amount
+      - taxes
       - total_price
     BlankEnum:
       enum:
@@ -4956,10 +5025,17 @@ components:
             * `profile-incomplete` - profile-incomplete
             * `payment-pending-processing` - payment-pending-processing
             * `payment-error` - payment-error
+            * `location-changed` - location-changed
         order_id:
           type: integer
           description: With a payment-pending-processing error, the ID of the order
             being paid for.
+        location_changed:
+          type: boolean
+          readOnly: true
+          default: false
+          description: Set if the tax changed at checkout (e.g. the user was found
+            somewhere else), so they need to review the cart.
         missing_fields:
           type: array
           items:
@@ -4971,6 +5047,7 @@ components:
             error, CS_701 with a profile-incomplete error.'
       required:
       - error
+      - location_changed
     CheckoutPayload:
       type: object
       description: Serializes the payload for the checkout data.
@@ -6146,6 +6223,7 @@ components:
       - profile-incomplete
       - payment-pending-processing
       - payment-error
+      - location-changed
       type: string
       description: |-
         * `enroll-blocked` - enroll-blocked
@@ -6159,6 +6237,7 @@ components:
         * `profile-incomplete` - profile-incomplete
         * `payment-pending-processing` - payment-pending-processing
         * `payment-error` - payment-error
+        * `location-changed` - location-changed
       x-enum-descriptions:
       - enroll-blocked
       - enroll-compliance-declined
@@ -6171,6 +6250,7 @@ components:
       - profile-incomplete
       - payment-pending-processing
       - payment-error
+      - location-changed
     ExpiredEnrollmentCode:
       type: object
       description: An unused enrollment code taken out of a contract.
@@ -6754,11 +6834,17 @@ components:
           allOf:
           - $ref: '#/components/schemas/LineProduct'
           readOnly: true
+        taxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaxRecord'
+          readOnly: true
       required:
       - id
       - item_description
       - product
       - quantity
+      - taxes
       - total_price
       - unit_price
     LineCourse:
@@ -6909,6 +6995,20 @@ components:
       - readable_id
       - title
       - type
+    LocationSourceEnum:
+      enum:
+      - profile
+      - geoip
+      - none
+      type: string
+      description: |-
+        * `profile` - Profile
+        * `geoip` - GeoIP
+        * `none` - None
+      x-enum-descriptions:
+      - Profile
+      - GeoIP
+      - None
     ManagerContractDetail:
       type: object
       description: Serializer for detailed contract view with statistics.
@@ -7449,11 +7549,35 @@ components:
           format: date-time
           nullable: true
           readOnly: true
+        location_country_code:
+          type: string
+          readOnly: true
+        location_source:
+          allOf:
+          - $ref: '#/components/schemas/LocationSourceEnum'
+          readOnly: true
+        subtotal:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+        tax_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+        taxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaxLine'
+          readOnly: true
       required:
       - created_on
       - discounts
       - id
       - lines
+      - location_country_code
+      - location_source
       - purchaser
       - refund_deadline
       - refund_eligible
@@ -7463,6 +7587,9 @@ components:
       - refunds
       - state
       - street_address
+      - subtotal
+      - tax_amount
+      - taxes
       - total_price_paid
       - transactions
     OrderHistory:
@@ -9512,6 +9639,59 @@ components:
       - variant_industry_label
       - variant_length
       - variant_length_label
+    TaxLine:
+      type: object
+      description: One tax charged, with its total.
+      properties:
+        tax_rate_name:
+          type: string
+          readOnly: true
+        rate:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,3}(?:\.\d{0,4})?$
+          readOnly: true
+        tax_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+      required:
+      - rate
+      - tax_amount
+      - tax_rate_name
+    TaxRecord:
+      type: object
+      description: A tax charged on one basket item or order line.
+      properties:
+        tax_rate_name:
+          type: string
+          readOnly: true
+        rate:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,3}(?:\.\d{0,4})?$
+          readOnly: true
+        tax_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,18}(?:\.\d{0,2})?$
+          readOnly: true
+        taxable_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,15}(?:\.\d{0,5})?$
+          readOnly: true
+        calculated_on:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - calculated_on
+      - rate
+      - tax_amount
+      - tax_rate_name
+      - taxable_amount
     TransactionLine:
       type: object
       description: Serializes a line item from a transaction.
@@ -9534,6 +9714,8 @@ components:
           format: date-time
         total_paid:
           type: string
+        tax_paid:
+          type: string
         discount:
           type: string
         price:
@@ -9551,6 +9733,7 @@ components:
       - quantity
       - readable_id
       - start_date
+      - tax_paid
       - total_paid
     User:
       type: object

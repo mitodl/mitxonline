@@ -3,6 +3,7 @@ import operator as op
 import random
 import uuid
 from datetime import datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
@@ -26,8 +27,9 @@ from reversion.models import Version
 
 from b2b.factories import ContractPageFactory
 from compliance.api import verify_user_with_exports
-from compliance.exceptions import ExportComplianceDataError
+from compliance.exceptions import ExportComplianceDataError, ExportComplianceError
 from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
+from courses.exceptions import CountryBlockedError
 from courses.factories import (
     CourseRunEnrollmentFactory,
     CourseRunFactory,
@@ -61,6 +63,7 @@ from ecommerce.factories import (
     PaidAmountOffDiscountFactory,
     ProductFactory,
     UnlimitedUseDiscountFactory,
+    locate_test_basket,
 )
 from ecommerce.fixtures import stripe_checkout_session
 from ecommerce.models import (
@@ -91,6 +94,7 @@ from main.constants import (
     USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
     USER_MSG_TYPE_ENROLL_DUPLICATED,
     USER_MSG_TYPE_ENROLL_FAILED,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_CANCELLED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
@@ -250,6 +254,7 @@ def create_basket(user, products):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(
         product=products[random.randrange(0, len(products))],  # noqa: S311
@@ -267,6 +272,7 @@ def create_basket_with_product(user, product):
     """
     basket = Basket(user=user)
     basket.save()
+    locate_test_basket(basket)
 
     basket_item = BasketItem(product=product, basket=basket, quantity=1)
     basket_item.save()
@@ -1009,6 +1015,190 @@ def test_checkout_product_with_verified_program_enrollment(
 
 
 @pytest.mark.dont_mock_enrollments
+@pytest.mark.skip_nplusone_check
+def test_checkout_product_restores_paid_run_set_to_audit(user, user_client):
+    """
+    If the learner already paid for the run but the enrollment was later set
+    to audit, /cart/add restores the verified enrollment instead of failing
+    checkout as a duplicate purchase and sending the learner to the cart.
+    """
+    program = ProgramFactory.create()
+    course_run = CourseRunFactory.create()
+    program.add_requirement(course_run.course)
+    with reversion.create_revision():
+        ProductFactory.create(purchasable_object=program)
+        ProductFactory.create(purchasable_object=course_run)
+    ProgramEnrollmentFactory.create(
+        program=program,
+        user=user,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
+        active=True,
+    )
+    _pay_for_program(user, program)
+    params = {"course_id": course_run.courseware_id}
+
+    user_client.get(reverse("checkout-product"), params)
+    CourseRunEnrollment.objects.filter(user=user, run=course_run).update(
+        enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+    )
+    order_count = Order.objects.filter(purchaser=user).count()
+
+    resp = user_client.get(reverse("checkout-product"), params)
+
+    assert resp.status_code == 302
+    assert resp.url == reverse("user-dashboard")
+    enrollment = CourseRunEnrollment.objects.get(user=user, run=course_run)
+    assert enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+    assert Order.objects.filter(purchaser=user).count() == order_count
+
+
+@pytest.mark.dont_mock_enrollments
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize("block", ["country", "export_compliance"])
+def test_checkout_product_paid_run_restore_blocked_uses_cart(
+    mocker, caplog, user, user_client, block
+):
+    """
+    If restoring a paid run's verified enrollment is refused by the country
+    block or the export compliance check, /cart/add falls back to the cart
+    rather than returning a 500. It logs no error, since the block is logged
+    where it's raised.
+    """
+    program = ProgramFactory.create()
+    course_run = CourseRunFactory.create()
+    program.add_requirement(course_run.course)
+    with reversion.create_revision():
+        ProductFactory.create(purchasable_object=program)
+        ProductFactory.create(purchasable_object=course_run)
+    ProgramEnrollmentFactory.create(
+        program=program,
+        user=user,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
+        active=True,
+    )
+    _pay_for_program(user, program)
+    params = {"course_id": course_run.courseware_id}
+
+    user_client.get(reverse("checkout-product"), params)
+    CourseRunEnrollment.objects.filter(user=user, run=course_run).update(
+        enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+    )
+    if block == "country":
+        mocker.patch("courses.models.Course.is_country_blocked", return_value=True)
+    else:
+        mocker.patch(
+            "courses.api._verify_exports_compliance_for_enrollment",
+            side_effect=ExportComplianceError(user, "REJECT", "DECLINED"),
+        )
+    caplog.clear()
+
+    resp = user_client.get(reverse("checkout-product"), params)
+
+    assert resp.status_code == 302
+    assert resp.url == reverse("cart")
+    enrollment = CourseRunEnrollment.objects.get(user=user, run=course_run)
+    assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.dont_mock_enrollments
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        lambda user, run: CountryBlockedError(user, run.course),
+        lambda user, _run: ExportComplianceError(user, "REJECT", "DECLINED"),
+    ],
+    ids=["country", "export_compliance"],
+)
+def test_checkout_paid_run_restore_blocked_keeps_duplicate_message(
+    mocker, caplog, user, user_client, make_error
+):
+    """
+    If restoring a paid run from the cart is blocked, checkout keeps the
+    duplicate-purchase message and logs no error, since the block is logged
+    where it's raised.
+    """
+    course_run = CourseRunFactory.create()
+    with reversion.create_revision():
+        product = ProductFactory.create(purchasable_object=course_run)
+    PaidCourseRun.objects.create(
+        user=user,
+        course_run=course_run,
+        order=OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED),
+    )
+    CourseRunEnrollment.objects.create(
+        user=user, run=course_run, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+    )
+    basket = BasketFactory.create(user=user)
+    BasketItem.objects.create(basket=basket, product=product)
+    mocker.patch(
+        "ecommerce.api.restore_paid_course_run_enrollment",
+        side_effect=make_error(user, course_run),
+    )
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    assert resp.status_code == 302
+    assert resp.url == reverse("cart")
+    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
+        {"type": USER_MSG_TYPE_ENROLL_DUPLICATED}
+    )
+    enrollment = CourseRunEnrollment.objects.get(user=user, run=course_run)
+    assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    assert BasketItem.objects.filter(basket=basket).exists()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.dont_mock_enrollments
+@pytest.mark.skip_nplusone_check
+@pytest.mark.parametrize(
+    ("change_status", "active", "restored"),
+    [(None, True, True), ("deferred", True, False), ("unenrolled", False, False)],
+)
+def test_checkout_restores_paid_run_set_to_audit(
+    user, user_client, change_status, active, restored
+):
+    """
+    Checking out a run the learner already paid for, whose enrollment was set
+    to audit, restores the verified enrollment and empties the basket, unless
+    the enrollment is deferred or inactive.
+    """
+    course_run = CourseRunFactory.create()
+    with reversion.create_revision():
+        product = ProductFactory.create(purchasable_object=course_run)
+    PaidCourseRun.objects.create(
+        user=user,
+        course_run=course_run,
+        order=OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED),
+    )
+    CourseRunEnrollment.all_objects.create(
+        user=user,
+        run=course_run,
+        enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE,
+        change_status=change_status,
+        active=active,
+    )
+    basket = BasketFactory.create(user=user)
+    BasketItem.objects.create(basket=basket, product=product)
+    order_count = Order.objects.filter(purchaser=user).count()
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    enrollment = CourseRunEnrollment.all_objects.get(user=user, run=course_run)
+    assert Order.objects.filter(purchaser=user).count() == order_count
+    if restored:
+        assert resp.status_code == 302
+        assert resp.url == reverse("user-dashboard")
+        assert enrollment.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+        assert not BasketItem.objects.filter(basket=basket).exists()
+    else:
+        assert reverse("cart") in resp.url
+        assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+        assert enrollment.change_status == change_status
+
+
+@pytest.mark.dont_mock_enrollments
 def test_checkout_product_with_unpaid_verified_program_enrollment_uses_cart(
     user, user_client
 ):
@@ -1204,6 +1394,8 @@ def test_checkout_product_cart(  # noqa: PLR0913
     if cart_empty:
         assert resp.data == expected_message
     else:
+        # The cart locates and taxes the basket, so compare with what it saved.
+        basket.refresh_from_db()
         assert_drf_json_equal(resp.json(), BasketWithProductSerializer(basket).data)
 
 
@@ -1319,6 +1511,7 @@ def test_add_to_cart_does_not_trigger_hubspot_for_duplicate_product(
 ):
     """When multiple cart items are enabled, duplicate adds should not emit a second tracking event."""
     settings.ENABLE_MULTIPLE_CART_ITEMS = True
+    settings.LOCATION_FORCE_COUNTRY = "IN"
     mock_sync = mocker.patch("ecommerce.views.legacy.sync_hubspot_cart_add")
 
     product = ProductFactory.create()
@@ -1333,6 +1526,10 @@ def test_add_to_cart_does_not_trigger_hubspot_for_duplicate_product(
     assert resp.status_code == status.HTTP_200_OK
     assert resp.json()["message"] == "Product already in cart"
     mock_sync.assert_not_called()
+    assert basket.basket_items.count() == 1
+    # The basket hooks still ran, so the location is current.
+    basket.refresh_from_db()
+    assert basket.location_country_code == "IN"
 
 
 def test_add_to_cart_anonymous_creates_basket():
@@ -1386,6 +1583,8 @@ def test_checkout_cart_anonymous(
     if cart_empty:
         assert resp.data == expected_message
     else:
+        # The cart locates and taxes the basket, so compare with what it saved.
+        basket.refresh_from_db()
         assert_drf_json_equal(resp.json(), BasketWithProductSerializer(basket).data)
 
 
@@ -1766,6 +1965,12 @@ def test_paid_and_unpaid_courserun_checkout(
     )
     order_flow = order.get_object_flow()
     order_flow.fulfill({"result": "Payment succeeded", "transaction_id": "12345"})
+    # Fulfillment's enrollment call is mocked here, so add the verified enrollment it makes
+    CourseRunEnrollmentFactory.create(
+        user=user,
+        run=product.purchasable_object,
+        enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+    )
 
     basket.delete()
 
@@ -1831,6 +2036,31 @@ def test_checkout_interstitial_compliance_declined(
     assert resp.url == reverse("cart")
     assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
         {"type": USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED, "code": "CS_700"}
+    )
+    assert not PendingOrder.objects.filter(purchaser=user).exists()
+
+
+@pytest.mark.skip_nplusone_check
+def test_checkout_interstitial_location_changed(
+    settings, user, user_client, products, taxed_locale
+):
+    """
+    A learner whose location changed since the cart was taxed, so that they're
+    taxed differently, goes back to the cart to see it, and no order is made.
+    """
+    basket = create_basket_with_product(user, products[0])
+    request = RequestFactory().get("/")
+    request.user = user
+    api.assess_basket_tax(request, basket)
+    assert basket.tax_rate_version_id is not None
+    settings.LOCATION_FORCE_COUNTRY = "US"
+
+    resp = user_client.get(reverse("checkout_interstitial_page"))
+
+    assert resp.status_code == 302
+    assert resp.url == reverse("cart")
+    assert resp.cookies[USER_MSG_COOKIE_NAME].value == encode_json_cookie_value(
+        {"type": USER_MSG_TYPE_LOCATION_CHANGED}
     )
     assert not PendingOrder.objects.filter(purchaser=user).exists()
 
@@ -2538,6 +2768,29 @@ def test_checkout_result_cancel_logged_out_logs_in(client):
     login_url = urlparse(resp.url)
     assert login_url.path == reverse("gateway-login")
     assert parse_qs(login_url.query)["next"] == [f"{cancel_url}?token=x"]
+
+
+def test_redeem_discount_retaxes_cart(user, user_drf_client, taxed_locale):
+    """Redeeming a coupon on the cart page re-taxes the cart on the discounted price."""
+
+    product = ProductFactory.create(price=Decimal("100.00"))
+    resp = user_drf_client.post(
+        reverse("checkout_api-add_to_cart"), data={"product_id": product.id}
+    )
+    assert resp.status_code == status.HTTP_200_OK
+    discount = UnlimitedUseDiscountFactory.create(
+        discount_type=DISCOUNT_TYPE_PERCENT_OFF, amount=Decimal(50)
+    )
+
+    resp = user_drf_client.post(
+        reverse("checkout_api-redeem_discount"), {"discount": discount.discount_code}
+    )
+    assert resp.json()["message"] == "Discount applied"
+
+    cart = user_drf_client.get(reverse("checkout_api-cart")).json()
+    assert Decimal(cart["discounted_price"]) == Decimal("50.00")
+    assert Decimal(cart["tax_amount"]) == Decimal("9.00")
+    assert Decimal(cart["grand_total"]) == Decimal("59.00")
 
 
 def test_checkout_interstitial_payment_in_progress(mocker, user, user_client):

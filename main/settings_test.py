@@ -10,6 +10,7 @@ import pytest
 import tomllib
 from django.core import mail
 from django.core.exceptions import ImproperlyConfigured
+from django.db.utils import load_backend
 from mitol.common import envs
 
 
@@ -172,6 +173,50 @@ def test_db_ssl_enable(monkeypatch, settings_sandbox):
     # Disable it
     settings_vars = settings_sandbox.patch({"MITX_ONLINE_DB_DISABLE_SSL": "False"})
     assert settings_vars["DATABASES"]["default"]["OPTIONS"] == {"sslmode": "require"}
+
+
+def test_database_url_parsing(settings_sandbox):
+    """DATABASE_URL is parsed into the default database's connection settings"""
+    settings_vars = settings_sandbox.patch(
+        {
+            # The query string is dropped: OPTIONS is replaced by the SSL setting
+            "DATABASE_URL": "postgres://mxo:p%40ss@db.example.com:5433/mitxonline?connect_timeout=5",  # pragma: allowlist secret
+            "MITX_ONLINE_DB_CONN_MAX_AGE": "60",
+        }
+    )
+    database = settings_vars["DATABASES"]["default"]
+    assert load_backend(database["ENGINE"]).DatabaseWrapper.vendor == "postgresql"
+    assert {
+        key: database[key]
+        for key in ("NAME", "USER", "PASSWORD", "HOST", "PORT", "CONN_MAX_AGE")
+    } == {
+        "NAME": "mitxonline",
+        "USER": "mxo",
+        "PASSWORD": "p@ss",  # pragma: allowlist secret
+        "HOST": "db.example.com",
+        "PORT": 5433,
+        "CONN_MAX_AGE": 60,
+    }
+    assert database["OPTIONS"] == {"sslmode": "require"}
+
+
+def test_database_url_default(monkeypatch, settings_sandbox):
+    """Without a DATABASE_URL the default database is db.sqlite3 in the project root"""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("MITX_ONLINE_DB_CONN_MAX_AGE", raising=False)
+    settings_vars = settings_sandbox.reload()
+    database = settings_vars["DATABASES"]["default"]
+    assert {
+        key: database[key]
+        for key in ("ENGINE", "NAME", "USER", "HOST", "PORT", "CONN_MAX_AGE")
+    } == {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": f"{settings_vars['BASE_DIR']}/db.sqlite3",
+        "USER": "",
+        "HOST": "",
+        "PORT": "",
+        "CONN_MAX_AGE": 0,
+    }
 
 
 @pytest.mark.skip("Not fully implemented")

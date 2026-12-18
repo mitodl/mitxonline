@@ -161,3 +161,17 @@ def test_user_blocking_if_not_requested(mocker):
     assert "retired_email" in user.email
     assert BlockList.objects.all().count() == 0
     mock_bulk_retire_edx_users.assert_called_with(user.edx_username)
+
+
+@pytest.mark.parametrize(
+    "email", ["ada.lovelace@example.com", "Ada.Lovelace@Example.com"]
+)
+def test_get_retired_email_is_stable(email):
+    """
+    A learner's retired email must not change across user-util releases: retiring
+    the same address twice has to produce the same value. The digest was computed
+    with user-util 0.1.5; if a bump changes it, decide before updating it.
+    """
+    assert COMMAND.get_retired_email(email) == retire_users.RETIRED_EMAIL_FMT.format(
+        "58a648ed186f574e9247ad8cfe43097a11e785cc"
+    )

@@ -39,7 +39,7 @@ from main.env import get_float
 from main.sentry import init_sentry
 from openapi.settings_spectacular import open_spectacular_settings
 
-VERSION = "2026.12.10.1"
+VERSION = "2026.12.15.1"
 
 log = logging.getLogger()
 
@@ -1123,6 +1123,10 @@ CELERY_BEAT_SCHEDULE = {
     "cull-stale-pending-orders": {
         "task": "ecommerce.tasks.perform_cull_stale_pending_orders",
         "schedule": crontab(minute=30, hour=4),
+    },
+    "check-discount-redemptions": {
+        "task": "ecommerce.tasks.perform_discount_redemption_checks",
+        "schedule": crontab(minute=0, hour=5),
     },
 }
 

@@ -19,7 +19,7 @@ from django.http import (
     HttpResponseForbidden,
     HttpResponseRedirect,
 )
-from django.shortcuts import render
+from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
@@ -46,7 +46,9 @@ from rest_framework.viewsets import (
 from rest_framework_extensions.mixins import NestedViewSetMixin
 
 from b2b.api import is_product_courserun, is_product_program
+from compliance.exceptions import ExportComplianceError
 from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
+from courses.exceptions import CountryBlockedError
 from courses.models import (
     Course,
     CourseRun,
@@ -100,7 +102,7 @@ from ecommerce.serializers import (
     UserDiscountSerializer,
 )
 from ecommerce.tasks import expire_cancelled_stripe_checkout
-from ecommerce.views.utils import AttachDiscountProductMixin
+from ecommerce.views.utils import AddBasketItemMixin, AttachDiscountProductMixin
 from flexiblepricing.api import determine_courseware_flexible_price_discount
 from flexiblepricing.models import FlexiblePriceTier
 from flexiblepricing.serializers import FlexiblePriceTierSerializer
@@ -114,6 +116,7 @@ from main.constants import (
     USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
     USER_MSG_TYPE_ENROLL_DUPLICATED,
     USER_MSG_TYPE_ENROLL_FAILED,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_CANCELLED,
     USER_MSG_TYPE_PAYMENT_DECLINED,
     USER_MSG_TYPE_PAYMENT_ERROR,
@@ -309,7 +312,11 @@ class BasketViewSet(
     ]
 )
 class BasketItemViewSet(
-    NestedViewSetMixin, ListCreateAPIView, mixins.DestroyModelMixin, GenericViewSet
+    NestedViewSetMixin,
+    AddBasketItemMixin,
+    ListCreateAPIView,
+    mixins.DestroyModelMixin,
+    GenericViewSet,
 ):
     """API view set for BasketItem"""
 
@@ -651,29 +658,36 @@ class CheckoutApiViewSet(ViewSet):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # If you try to redeem a second code, clear out the discounts that
-        # have been redeemed.
-        BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+        # Swap the discount under the basket lock: the delete and the save
+        # would otherwise lock the discount rows before the basket (see
+        # api.apply_discount_to_basket), and the swap is one change.
+        with transaction.atomic():
+            api.lock_basket(basket)
+            # If you try to redeem a second code, clear out the discounts that
+            # have been redeemed.
+            BasketDiscount.objects.filter(redeemed_basket=basket).delete()
 
-        product = BasketItem.objects.get(basket=basket).product
-        flexible_price_discount = determine_courseware_flexible_price_discount(
-            product, request.user
-        )
-        if flexible_price_discount:
-            flexible_price = DiscountType.get_discounted_price(
-                [flexible_price_discount], product
+            product = BasketItem.objects.get(basket=basket).product
+            flexible_price_discount = determine_courseware_flexible_price_discount(
+                product, request.user
             )
-            discounted_price = DiscountType.get_discounted_price([discount], product)
-            if flexible_price < discounted_price:
-                discount = flexible_price_discount
+            if flexible_price_discount:
+                flexible_price = DiscountType.get_discounted_price(
+                    [flexible_price_discount], product
+                )
+                discounted_price = DiscountType.get_discounted_price(
+                    [discount], product
+                )
+                if flexible_price < discounted_price:
+                    discount = flexible_price_discount
 
-        basket_discount = BasketDiscount(
-            redemption_date=now_in_utc(),
-            redeemed_by=request.user,
-            redeemed_discount=discount,
-            redeemed_basket=basket,
-        )
-        basket_discount.save()
+            basket_discount = BasketDiscount(
+                redemption_date=now_in_utc(),
+                redeemed_by=request.user,
+                redeemed_discount=discount,
+                redeemed_basket=basket,
+            )
+            basket_discount.save()
 
         return Response(
             {
@@ -722,10 +736,10 @@ class CheckoutApiViewSet(ViewSet):
                 )
             message = "Product already in cart"
             if allow_multiple_items:
-                # Check if product already exists in basket
-                if not basket.basket_items.filter(product=product).exists():
-                    # Add new item to basket
-                    BasketItem.objects.create(basket=basket, product=product)
+                # Run the add even if the product is already in the basket, so
+                # the basket hooks see it (it isn't added twice).
+                _, created = api.add_product_to_basket(self.request, basket, product)
+                if created:
                     message = "Product added to cart"
 
                     sync_hubspot_cart_add(
@@ -746,7 +760,7 @@ class CheckoutApiViewSet(ViewSet):
                     )
             else:
                 # Legacy behavior: add single item
-                BasketItem.objects.create(basket=basket, product=product)
+                api.add_product_to_basket(self.request, basket, product)
                 message = "Product added to cart"
 
                 sync_hubspot_cart_add(
@@ -803,6 +817,8 @@ class CheckoutApiViewSet(ViewSet):
 
         if request.user.is_authenticated:
             api.apply_user_discounts(basket)
+
+        api.assess_basket_tax(request, basket)
 
         return Response(BasketWithProductSerializer(basket).data)
 
@@ -1143,7 +1159,7 @@ class CheckoutProductView(RedirectView):
                 )
             )
             for product in Product.objects.filter(id__in=all_product_ids):
-                BasketItem.objects.create(basket=basket, product=product)
+                api.add_product_to_basket(self.request, basket, product)
 
         return super().get_redirect_url(*args, **kwargs)
 
@@ -1223,6 +1239,11 @@ class CheckoutProductView(RedirectView):
             api.create_verified_program_course_run_enrollment(
                 self.request, run, program_enrollment.program
             )
+        except (CountryBlockedError, ExportComplianceError):
+            # Restoring a run the learner already paid for enrolls directly, so
+            # a block surfaces as these rather than as a checkout result. The
+            # cause is logged where it's raised.
+            return None
         except (
             VerifiedProgramNoEnrollmentError,
             VerifiedProgramCourseNotInProgramError,
@@ -1291,6 +1312,46 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
             )
         return ga_purchase_payload
 
+    def _restore_paid_basket_runs(self, request):
+        """
+        If the basket holds just a course run the learner already paid for,
+        restore that verified enrollment and empty the basket.
+
+        Checkout refuses it as a duplicate purchase, but the learner reaches it
+        by upgrading an enrollment that was moved off verified (e.g. set to
+        audit), so give them back what the existing order paid for. An upgrade
+        puts a single run in the basket; anything else keeps the duplicate
+        message rather than restoring part of the basket.
+
+        Returns:
+        - bool: True if the enrollment was restored
+        """
+        with transaction.atomic():
+            basket = api.establish_basket_for_request(request, for_update=True)
+            items = list(basket.basket_items.select_related("product"))
+            if len(items) != 1:
+                return False
+            run = items[0].product.purchasable_object
+            if not isinstance(run, CourseRun):
+                return False
+            if CourseRunEnrollment.objects.filter(
+                user=request.user,
+                run=run,
+                enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+            ).exists():
+                # Already verified: nothing to restore, keep the duplicate message
+                return False
+            try:
+                restored = api.restore_paid_course_run_enrollment(request.user, run)
+            except (CountryBlockedError, ExportComplianceError):
+                # The cause is logged where it's raised.
+                return False
+            if restored is None:
+                return False
+            basket.basket_items.all().delete()
+            BasketDiscount.objects.filter(redeemed_basket=basket).delete()
+        return True
+
     def get(self, request):  # noqa: PLR0911, C901
         try:
             checkout_payload = api.generate_checkout_payload(request)
@@ -1332,6 +1393,8 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
         if "no_checkout" in checkout_payload:
             return _learn_dashboard_redirect(checkout_payload["order"])
         if "purchased_same_courserun" in checkout_payload:
+            if self._restore_paid_basket_runs(request):
+                return redirect(reverse("user-dashboard"))
             return redirect_with_user_message(
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_ENROLL_DUPLICATED},
@@ -1345,6 +1408,13 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
             return redirect_with_user_message(
                 reverse("cart"),
                 {"type": USER_MSG_TYPE_DISCOUNT_INVALID},
+            )
+        if "location_changed" in checkout_payload:
+            # The tax changed since the cart was shown (the user moved, or the
+            # rate changed); show them the new total before they pay it.
+            return redirect_with_user_message(
+                reverse("cart"),
+                {"type": USER_MSG_TYPE_LOCATION_CHANGED},
             )
         if "basket_empty" in checkout_payload:
             return redirect_with_user_message(
@@ -1421,6 +1491,8 @@ class OrderHistoryViewSet(ReadOnlyModelViewSet):
         return (
             Order.objects.filter(purchaser=self.request.user)
             .filter(state__in=[OrderStatus.FULFILLED, OrderStatus.REFUNDED])
+            # Read by LineSerializer's tax fields.
+            .prefetch_related("lines__taxes")
             .order_by("-created_on")
             .all()
         )

@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [2026.12.15.1] - 2026-12-15
+
+### Changes
+
+- **fix: process Stripe refunds for custom payment methods like PayPal** (#4327) by 88967643+Anas12091101@users.noreply.github.com
+- **Return Learn-cart Stripe checkouts through Learn's API host** (#4408) by christopher.chudzicki@gmail.com
+- **chore(deps): refresh lodash, cross-spawn and websocket-driver; re-enable Renovate npm updates** (#4415) by 1447295+shaidar@users.noreply.github.com
+- **Use a program-only "upgrade" mode for purchased program enrollments** (#4186) by jkachel@mit.edu
+- **Add typed /api/v1/records/ learner record API** (#4412) by ahiguera@mit.edu
+- **Downgrade course entitlements when refunding a program** (#4377) by annagav@users.noreply.github.com
+- **Report ids that match nothing in the verifiable credential backfill** (#4405) by ahiguera@mit.edu
+- **chore: Remove the legacy certificate page** (#4343) by 34372316+arslanashraf7@users.noreply.github.com
+- **Make v0 basket checkout a POST that works for Stripe** (#4400) by christopher.chudzicki@gmail.com
+- **Carry the test settings in pytest-env instead of CI's env** (#4404) by christopher.chudzicki@gmail.com
+- **Remove local email and password writes from the user API** (#4401) by rhysyngsun@users.noreply.github.com
+- **Read the edX migration tables only from StarRocks** (#4379) by tmacey@mit.edu
+- **chore: remove the broken, unused /api/v1/departments/ endpoint** (#4398) by asad.ali@arbisoft.com
+
 ## [2026.12.10.1] - 2026-12-10
 
 ### Changes

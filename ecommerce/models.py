@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Iterable  # noqa: TC003
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, List, Tuple  # noqa: UP035
@@ -18,6 +18,7 @@ from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.db.models import Count, Exists, OuterRef, Q, TextChoices
 from django.utils.functional import cached_property
+from django_countries.fields import CountryField
 from mitol.common.models import TimestampedModel
 from mitol.common.utils.datetime import now_in_utc
 from mitol.olposthog.features import is_enabled
@@ -54,13 +55,16 @@ from ecommerce.constants import (
     TRANSACTION_TYPES,
 )
 from ecommerce.tasks import send_ecommerce_order_receipt, send_order_refund_email
+from location.models import SoftDeleteTimestampedModel, UserLocationModel
 from main import features
+from main.models import ValidateOnSaveMixin
 from main.plugin_manager import get_plugin_manager
 from users.models import User
 
 if TYPE_CHECKING:
     from b2b.models import ContractPage
     from ecommerce.discount_sources import SourceResolution
+    from ecommerce.tax import CalculatedTax
 
 User = get_user_model()  # noqa: F811
 
@@ -130,13 +134,203 @@ class Product(TimestampedModel):
     def __str__(self):
         return f"#{self.id} {self.description} {self.price}"
 
+    def calculate_tax_for_locale(
+        self, country_code: str | None, *, price: Decimal | None = None
+    ) -> CalculatedTax:
+        """
+        Calculate the tax owed on this product for the given locale.
 
-class Basket(TimestampedModel):
-    """Represents a User's basket."""
+        Args:
+        - country_code (str|None): the ISO 3166-1 alpha-2 country code
+        - price (Decimal|None): the amount to tax; defaults to the product's
+          price. Pass the discounted price to tax that instead.
+
+        Returns:
+        - CalculatedTax: the rate applied (if any), the tax, and the total
+
+        Raises:
+        - TaxRateVersionError: if the rate has no saved version matching it
+        """
+        from ecommerce.tax import calculate_tax_for_locale  # noqa: PLC0415
+
+        return calculate_tax_for_locale(
+            self.price if price is None else price, country_code
+        )
+
+
+# ignore_duplicates: saving a rate with no changes writes no version, so
+# checkout only sees a new rate version when the rate really changed.
+@reversion.register(exclude=("created_on", "updated_on"), ignore_duplicates=True)
+class TaxRate(SoftDeleteTimestampedModel, ValidateOnSaveMixin):
+    """
+    The tax we charge for a locale.
+
+    The locale is a country for now. The subdivision fields are there so a rate
+    can be narrowed to a region later; nothing reads them yet.
+
+    The rate is versioned with django-reversion so an order can point at the
+    rate that was in force when it was placed, even after the rate changes.
+    """
+
+    country_code = CountryField()
+    subdivision_1_code = models.CharField(
+        help_text="ISO-3166-2 code for the first-level subdivision of the country, without the alpha-2 prefix. Not used yet.",
+        max_length=3,
+        blank=True,
+        default="",
+    )
+    subdivision_2_code = models.CharField(
+        help_text="ISO-3166-2 code for the second-level subdivision of the country, without the alpha-2 prefix. Not used yet.",
+        max_length=3,
+        blank=True,
+        default="",
+    )
+    tax_rate = models.DecimalField(
+        help_text="The tax rate, as a percentage (e.g. 18 for 18%).",
+        max_digits=7,
+        decimal_places=4,
+    )
+    tax_rate_name = models.CharField(
+        help_text="The name of the tax, shown to learners (e.g. VAT, GST).",
+        max_length=100,
+        default="VAT",
+    )
+
+    class Meta:
+        """Only allow one active rate per locale."""
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=(
+                    "country_code",
+                    "subdivision_1_code",
+                    "subdivision_2_code",
+                ),
+                condition=models.Q(is_active=True),
+                name="tax_rate_unique_active_locale",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.tax_rate}% {self.tax_rate_name} for {self.country_code}"
+
+    def save(self, *args, **kwargs):
+        """
+        Save the rate, always recording a version of it.
+
+        Tax records will point at the version of the rate they used, so every
+        change has to produce one - not just the ones made in the admin.
+
+        Bulk queryset .update() and .delete() skip save(), so they record no
+        version; change rates one at a time instead.
+        """
+
+        if reversion.is_active():
+            self._save_and_version(*args, **kwargs)
+            return
+
+        with reversion.create_revision():
+            self._save_and_version(*args, **kwargs)
+
+    def _save_and_version(self, *args, **kwargs):
+        """
+        Save the rate and record the row as saved in the current revision.
+
+        A partial save (update_fields, as delete() does) leaves the other fields
+        of this instance as they were loaded, and reversion would version those.
+        Refresh the instance from the row, so both it and the version match the
+        database.
+        """
+
+        self.clean()
+        super().save(*args, **kwargs)
+
+        if kwargs.get("update_fields") is not None:
+            self.refresh_from_db()
+            reversion.add_to_revision(self)
+
+    @property
+    def current_version(self) -> Version | None:
+        """
+        Return the newest version of this rate.
+
+        This matches the row as last saved, which is not necessarily this
+        instance if the rate changed after it was loaded.
+        """
+
+        return Version.objects.get_for_object(self).first()
+
+    @property
+    def locale(self) -> str:
+        """Return a formatted locality string for the rate."""
+
+        return (
+            (f"{self.subdivision_2_code}, " if self.subdivision_2_code else "")
+            + (f"{self.subdivision_1_code}, " if self.subdivision_1_code else "")
+            + str(self.country_code)
+        )
+
+    def clean(self):
+        """Ensure the tax rate isn't negative, and keep deleted_on in sync."""
+
+        # tax_rate is None if it failed field validation; that error is reported.
+        if self.tax_rate is not None and self.tax_rate < Decimal(0):
+            msg = f"Tax rate {self.tax_rate} must not be negative for {self.locale}"
+            raise ValidationError(msg)
+
+        super().clean()
+
+
+class TaxedItemMixin:
+    """
+    The tax total for a basket item or order line, from its tax records
+    (its "taxes" relation). Prefetch "taxes" when reading many of these.
+    """
+
+    @property
+    def tax_amount(self) -> Decimal:
+        """Return the total tax charged on this item or line."""
+
+        return sum((tax.tax_amount for tax in self.taxes.all()), Decimal("0.00"))
+
+
+class Basket(TimestampedModel, UserLocationModel):
+    """Represents a User's basket, and where we placed the user when they filled it."""
 
     anonymous_id = models.UUIDField(null=True, blank=True, unique=True, db_index=True)
     user = models.OneToOneField(
         User, on_delete=models.CASCADE, related_name="basket", null=True, blank=True
+    )
+    # What the user was last shown about their tax (see assess_basket_tax).
+    # Kept here, not just on the items' tax records, so it outlasts the items.
+    # Only tax_rate_version feeds the checkout comparison. tax_assessed_on and
+    # tax_location_flag_version are kept as an audit trail of what was assessed.
+    tax_assessed_on = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When we last assessed whether, and at what rate, to tax the user.",
+    )
+    tax_rate_version = models.ForeignKey(
+        "reversion.Version",
+        on_delete=models.PROTECT,
+        related_name="+",
+        null=True,
+        blank=True,
+        help_text="The version of the TaxRate last assessed; empty if not taxed.",
+    )
+    tax_location_flag_version = models.ForeignKey(
+        "reversion.Version",
+        on_delete=models.PROTECT,
+        related_name="+",
+        null=True,
+        blank=True,
+        help_text="The version of the LocationFlag whose rule decided the assessment.",
+    )
+
+    TAX_DECISION_FIELDS = (
+        "tax_assessed_on",
+        "tax_rate_version_id",
+        "tax_location_flag_version_id",
     )
 
     class Meta:
@@ -257,6 +451,16 @@ class Basket(TimestampedModel):
 
         return True
 
+    def get_tax_records(self) -> list[BasketItemTax]:
+        """
+        Return the tax records on all of the basket's items.
+
+        Loads them once per basket instance (two queries: items, then taxes).
+        """
+
+        models.prefetch_related_objects([self], "basket_items__taxes")
+        return [tax for item in self.basket_items.all() for tax in item.taxes.all()]
+
     def get_products(self):
         """
         Returns the products that have been added to the basket so far.
@@ -275,7 +479,7 @@ class Basket(TimestampedModel):
         ]
 
 
-class BasketItem(TimestampedModel):
+class BasketItem(TaxedItemMixin, TimestampedModel):
     """Represents one or more products in a user's basket."""
 
     product = models.ForeignKey(
@@ -288,6 +492,15 @@ class BasketItem(TimestampedModel):
     b2b_contract = models.ForeignKey(
         "b2b.ContractPage", on_delete=models.DO_NOTHING, related_name="+", null=True
     )
+
+    class Meta:
+        constraints = [
+            # add_product_to_basket finds an existing item by these; a second
+            # row for the same product would make that lookup fail.
+            models.UniqueConstraint(
+                fields=["basket", "product"], name="unique_basket_product"
+            ),
+        ]
 
     @cached_property
     def discounted_price(self):
@@ -577,6 +790,23 @@ class Discount(TimestampedModel):
         """Returns True if the discount has been redeemed"""
         return DiscountRedemption.objects.filter(redeemed_discount=self).exists()
 
+    def is_user_allowed(self, user: User | None) -> bool:
+        """
+        Whether ``user`` is on this discount's allow list.
+
+        A discount with no UserDiscount rows is open to everyone. Once it has
+        any, only the users named by them may redeem it, and an anonymous or
+        missing user may not.
+        """
+        allowed = self.user_discount_discount.all()
+        if not allowed.exists():
+            return True
+        return bool(
+            user is not None
+            and user.is_authenticated
+            and allowed.filter(user=user).exists()
+        )
+
     def is_redeemable_by(self, user: User, products: Iterable[Product] | None = None):
         """
         Whether ``user`` may redeem this discount. See eligibility_for.
@@ -600,7 +830,8 @@ class Discount(TimestampedModel):
         Enforces the redemption rules for a given discount: whether its type is
         learner-redeemable at all, whether it is inside its date window, whether
         this user is in the contract the code belongs to (if it is one), how
-        often it may be redeemed, and — for a program-child-purchase redemption
+        often it may be redeemed, whether this user is on the discount's allow
+        list (UserDiscount rows, if it has any), and — for a program-child-purchase redemption
         — whether this user still holds an unconsumed qualifying purchase for
         one of the products in hand.
 
@@ -639,6 +870,9 @@ class Discount(TimestampedModel):
             and user.is_authenticated
             and user.b2b_contracts.filter(pk=self.b2b_contract_id).exists()
         ):
+            return None
+
+        if not self.is_user_allowed(user):
             return None
 
         if (
@@ -714,10 +948,10 @@ class Discount(TimestampedModel):
         """
         Check if the discount is valid for the basket.
 
-        Performs the finaid gate and user-tied-discount checks, then delegates
-        product scope to check_validity_with_products and the redemption-limit,
-        date-window and program-child-purchase eligibility rules to
-        is_redeemable_by.
+        Performs the finaid gate, then delegates
+        product scope to check_validity_with_products and the allow list,
+        redemption-limit, date-window and program-child-purchase eligibility
+        rules to is_redeemable_by.
 
         Financial assistance discounts are excluded by default, because this
         check is used for discount codes that are submitted by the user, and
@@ -734,26 +968,11 @@ class Discount(TimestampedModel):
 
         """
 
-        def _discount_user_has_discount() -> bool:
-            """
-            Check if the discount is associated with the basket's user.
-
-            Returns:
-                bool: True if the discount is associated with the basket's user,
-                or not associated with any user.
-            """
-            return (
-                self.user_discount_discount.count() == 0
-                or self.user_discount_discount.filter(user=basket.user).count() > 0
-            )
-
         if not allow_finaid and self.payment_type == PAYMENT_TYPE_FINANCIAL_ASSISTANCE:
             return False
         products = basket.get_products()
-        return (
-            self.check_validity_with_products(products)
-            and _discount_user_has_discount()
-            and self.is_redeemable_by(basket.user, products)
+        return self.check_validity_with_products(products) and self.is_redeemable_by(
+            basket.user, products
         )
 
     def friendly_format(self):
@@ -850,7 +1069,15 @@ class DiscountProduct(TimestampedModel):
 
 
 class UserDiscount(TimestampedModel):
-    """pre-assignment for a discount to a user"""
+    """
+    Allow list entry: lets ``user`` redeem ``discount``.
+
+    A discount with no UserDiscount rows can be redeemed by anyone who is
+    otherwise eligible. Once it has any, only the users named by them can
+    redeem it. Attaching a row never applies the discount to the user's cart;
+    they still have to supply the code (or have an automatic or flexible
+    pricing discount apply on its own merits).
+    """
 
     discount = models.ForeignKey(
         Discount, on_delete=models.CASCADE, related_name="user_discount_discount"
@@ -1131,7 +1358,7 @@ class OrderFlow:
             transaction.on_commit(self.order.send_ecommerce_order_receipt)
 
 
-class Order(TimestampedModel):
+class Order(TimestampedModel, UserLocationModel):
     """An order containing information for a purchase."""
 
     state = models.CharField(max_length=150, choices=OrderStatus)
@@ -1151,6 +1378,16 @@ class Order(TimestampedModel):
         default=MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
         help_text="The payment gateway used for this order. Must match one of the supported payment gateways in ol-django.",
     )
+
+    def get_tax_records(self) -> list[LineTax]:
+        """
+        Return the tax records on all of the order's lines.
+
+        Loads them once per order instance (two queries: lines, then taxes).
+        """
+
+        models.prefetch_related_objects([self], "lines__taxes")
+        return [tax for line in self.lines.all() for tax in line.taxes.all()]
 
     def get_object_flow(self):
         """Instantiate the flow without default constructor"""
@@ -1411,12 +1648,14 @@ class PendingOrder(Order):
     """An order that is pending payment"""
 
     @transaction.atomic
-    def _create_with_data(
+    def _create_with_data(  # noqa: PLR0913
         self,
         products: List[Tuple[Product, ContractPage | None]],  # noqa: UP006
         user: User,
         discounts: List[Discount] | None = None,  # noqa: UP006
         gateway_type: str = settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY,
+        location_from: UserLocationModel | None = None,
+        taxes_by_product: dict[int, list[TaxRecord]] | None = None,
     ):
         """
         Creates a new PendingOrder with the supplied data.
@@ -1432,6 +1671,11 @@ class PendingOrder(Order):
             discounts (List[Discounts]):  A list of Discounts to apply to each
                 Line associated with the order.
             gateway_type (str): The PaymentGateway class for the order.
+            location_from (UserLocationModel|None): a record (usually the
+                basket) to copy the user's location from.
+            taxes_by_product (dict|None): tax records (usually the basket
+                items') keyed by product ID. Each line is taxed at the same
+                rate versions, on the line's own price.
 
         Returns:
             PendingOrder
@@ -1462,12 +1706,14 @@ class PendingOrder(Order):
             product_object_ids.append(product.object_id)
             product_content_types.append(product.content_type_id)
 
-        order = Order.objects.create(
+        order = Order(
             state=OrderStatus.PENDING,
             purchaser=user,
             total_price_paid=0,
             gateway_type=gateway_type,
         )
+        order.copy_location_from(location_from)
+        order.save()
 
         # Apply any discounts to the PendingOrder
         if discounts:
@@ -1500,7 +1746,9 @@ class PendingOrder(Order):
                 ),
                 b2b_contract=contract,
             )
-            total += line.discounted_price
+            total += line.discounted_price + Line.record_taxes(
+                line, (taxes_by_product or {}).get(product.id, [])
+            )
 
         order.total_price_paid = total
 
@@ -1529,8 +1777,18 @@ class PendingOrder(Order):
             basket_discount.redeemed_discount
             for basket_discount in basket.discounts.all()
         ]
+        taxes_by_product = {}
+        for item in basket.basket_items.prefetch_related("taxes"):
+            taxes_by_product[item.product_id] = list(item.taxes.all())
+
         order = cls._create_with_data(
-            cls, products, basket.user, discounts, gateway_type
+            cls,
+            products,
+            basket.user,
+            discounts,
+            gateway_type,
+            location_from=basket,
+            taxes_by_product=taxes_by_product,
         )
         return order  # noqa: RET504
 
@@ -1545,6 +1803,14 @@ class PendingOrder(Order):
     ):
         """
         Creates a new pending order from a product
+
+        This order is never taxed: it has no location and no tax records, so
+        its total is the product's discounted price alone. Use it only for
+        orders that are not charged through checkout: zero-value orders, orders
+        backfilled for historical enrollments, and the pending order that
+        tracks an audit enrollment in HubSpot. Anything that charges the user
+        goes through a basket (create_from_basket), where checkout assesses
+        the tax. Nothing taxes a PendingOrder after it is created.
 
         Args:
             product (Product):  the product to create an order for
@@ -1671,7 +1937,7 @@ def b2b_order_exists() -> Exists:
     )
 
 
-class Line(TimestampedModel):
+class Line(TaxedItemMixin, TimestampedModel):
     """A line in an Order."""
 
     valid_purchasable_objects = valid_purchasable_objects_list()
@@ -1719,6 +1985,32 @@ class Line(TimestampedModel):
                 name="unique_order_purchased_object",
             )
         ]
+
+    @staticmethod
+    def record_taxes(line: Line, tax_records: Iterable[TaxRecord]) -> Decimal:
+        """
+        Tax a line at the rate versions of the given tax records.
+
+        The tax is worked out again on the line's own price, so it matches
+        what the line charges.
+
+        Returns:
+        - Decimal: the total tax recorded
+        """
+        from ecommerce.tax import calculate_tax_from_version  # noqa: PLC0415
+
+        total = Decimal("0.00")
+        for record in tax_records:
+            calculated = replace(
+                calculate_tax_from_version(
+                    line.discounted_price, record.tax_rate_version
+                ),
+                location_flag_version=record.location_flag_version,
+            )
+            LineTax.objects.create(line=line, **LineTax.fields_from(calculated))
+            total += calculated.tax_amount
+
+        return total
 
     @property
     def item_description(self):
@@ -2040,3 +2332,101 @@ class RefundRequest(TimestampedModel):
 
     def __str__(self):
         return f"RefundRequest for Order {self.order_id} by {self.user.email}"
+
+
+class TaxRecord(TimestampedModel):
+    """
+    A tax charged on one item, as calculated.
+
+    The amounts are stored as calculated, for auditing, alongside a link to the
+    exact version of the TaxRate that was applied. An item can carry more than
+    one tax (e.g. national and local), so these hang off the item rather than
+    being fields on it.
+    """
+
+    tax_rate_version = models.ForeignKey(
+        "reversion.Version",
+        on_delete=models.PROTECT,
+        related_name="+",
+        help_text="The version of the TaxRate applied.",
+    )
+    location_flag_version = models.ForeignKey(
+        "reversion.Version",
+        on_delete=models.PROTECT,
+        related_name="+",
+        null=True,
+        blank=True,
+        help_text=(
+            "The version of the LocationFlag whose rule decided the user is "
+            "taxed, to show which rule was applied to them."
+        ),
+    )
+    tax_rate_name = models.CharField(
+        max_length=100, help_text="The name of the tax (e.g. VAT), as applied."
+    )
+    rate = models.DecimalField(
+        max_digits=7,
+        decimal_places=4,
+        help_text="The percentage applied.",
+    )
+    taxable_amount = models.DecimalField(
+        max_digits=20,
+        decimal_places=5,
+        help_text="The amount the tax was calculated on.",
+    )
+    tax_amount = models.DecimalField(
+        max_digits=20,
+        decimal_places=2,
+        help_text="The tax charged.",
+    )
+    calculated_on = models.DateTimeField(help_text="When the tax was calculated.")
+
+    class Meta:
+        abstract = True
+
+    @classmethod
+    def fields_from(cls, calculated: CalculatedTax) -> dict:
+        """Return the field values for a calculated tax."""
+
+        return {
+            "tax_rate_version": calculated.tax_rate_version,
+            "location_flag_version": calculated.location_flag_version,
+            "tax_rate_name": calculated.tax_rate_name,
+            "rate": calculated.rate,
+            "taxable_amount": calculated.taxable_amount,
+            "tax_amount": calculated.tax_amount,
+            "calculated_on": now_in_utc(),
+        }
+
+    def __str__(self):
+        return f"{self.tax_rate_name} {self.rate}%: {self.tax_amount}"
+
+
+class BasketItemTax(TaxRecord):
+    """A tax charged on a basket item."""
+
+    basket_item = models.ForeignKey(
+        BasketItem, on_delete=models.CASCADE, related_name="taxes"
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["basket_item", "tax_rate_version"],
+                name="unique_basketitemtax_item_version",
+            )
+        ]
+
+
+class LineTax(TaxRecord):
+    """A tax charged on an order line."""
+
+    line = models.ForeignKey(Line, on_delete=models.CASCADE, related_name="taxes")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["line", "tax_rate_version"],
+                name="unique_linetax_line_version",
+            )
+        ]

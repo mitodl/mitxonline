@@ -1,6 +1,6 @@
 [project]
 name = "mitxonline"
-version = "2026.12.10.1"
+version = "2026.12.15.1"
 description = "MITx Online"
 authors = [{ name = "MIT ODL" }]
 requires-python = "~=3.11.0"
@@ -13,8 +13,7 @@ dependencies = [
     "celery[redis]>=5.2.2,<6",
     "celery-redbeat>=2.0.0,<3",
     "click>=8.1,!=8.2.0",
-    "deepdiff>=8.0.0,<9",
-    "dj-database-url>=0.5.0,<0.6",
+    "dj-database-url>=3.1.2,<4",
     "django>=5.2,<5.3",
     "django-anymail[mailgun]>=11.1,<12",
     "django-cors-headers>=4.0.0,<5",
@@ -43,7 +42,7 @@ dependencies = [
     "mitol-django-mail==2026.10.30",
     "mitol-django-openedx==2026.4.29",
     "mitol-django-scim==2026.12.2",
-    "mitol-django-payment-gateway==2026.11.23",
+    "mitol-django-payment-gateway==2026.12.16",
     "mitol-django-observability>=2026.8.19",
     "opentelemetry-instrumentation-celery>=0.52b0",
     "opentelemetry-instrumentation-django>=0.52b0",
@@ -62,7 +61,7 @@ dependencies = [
     "urllib3>=2.0.0,<3",
     # Metadata-only stub; see shims/urllib3-future/pyproject.toml for why.
     "urllib3-future",
-    "user-util>=0.1.5,<0.2",
+    "user-util>=2.0.0,<3",
     "wagtail==7.3.4",
     "wagtail-metadata>=5.0.0,<6",
     "djangorestframework-api-key>=3.1.0,<4",
@@ -94,11 +93,11 @@ dev = [
     "anys>=0.3.1,<0.4",
     "bpython>=0.26,<0.27",
     "ddt>=1.6.0,<2",
+    "deepdiff>=9.1.0,<10",
     "django-debug-toolbar>=6.0.0,<7",
     "django-zeal>=2.2.4,<3",
     "factory-boy>=3.2.0,<4",
     "faker>=40.63.0,<=40.63.0",
-    "flaky>=3.7.0,<4",
     "freezegun>=1.2,<2",
     "ipdb>=0.13.13,<0.14",
     "pdbpp>=0.11.6,<0.12",
@@ -402,7 +401,7 @@ DATABASE_URL = { value = "postgres://postgres:postgres@localhost:5432/postgres",
 REDIS_URL = { value = "redis://localhost:6379/4", skip_if_set = true }
 
 [tool.bumpversion]
-current_version = "2026.12.10.1"
+current_version = "2026.12.15.1"
 commit = false
 tag = false
 parse = "(?P<release>(?:[1-9][0-9]{3})\\.(?:1[0-2]|[1-9])\\.(?:3[0-1]|[12][0-9]|[1-9]))\\.(?P<build>\\d+)"

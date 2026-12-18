@@ -158,7 +158,7 @@ export class LearnerRecordsPage extends React.Component<Props, State> {
     return learnerRecord && learnerRecord.user ? (
       <div className="learner-record-user-profile">
         <h2 className="learner-record-user-name">{learnerRecord.user.name}</h2>
-        {learnerRecord.user.username} | {learnerRecord.user.email}
+        {learnerRecord.user.email}
       </div>
     ) : null
   }

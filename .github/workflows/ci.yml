@@ -178,32 +178,6 @@ jobs:
       - name: Create test local state
         run: ./scripts/test/stub-data.sh
 
-      - name: Running Celery
-        run: |
-          celery -A main worker -B -l INFO &
-          sleep 10
-        env:
-          DEBUG: False
-          NODE_ENV: 'production'
-          CELERY_TASK_ALWAYS_EAGER: 'True'
-          CELERY_BROKER_URL: redis://localhost:6379/4
-          CELERY_RESULT_BACKEND: redis://localhost:6379/4
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres  # pragma: allowlist secret
-          MAILGUN_KEY: fake_mailgun_key
-          MAILGUN_SENDER_DOMAIN: other.fake.site
-          MITX_ONLINE_ADMIN_EMAIL: example@localhost
-          MITX_ONLINE_BASE_URL: http://localhost:8013
-          MITX_ONLINE_DB_DISABLE_SSL: 'True'
-          MITX_ONLINE_EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
-          MITX_ONLINE_NOTIFICATION_EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
-          MITX_ONLINE_SECURE_SSL_REDIRECT: 'False'
-          MITX_ONLINE_USE_S3: 'False'
-          OPENEDX_API_BASE_URL: http://localhost:18000
-          OPENEDX_API_CLIENT_ID: fake_client_id
-          OPENEDX_API_CLIENT_SECRET: fake_client_secret  # pragma: allowlist secret
-          SECRET_KEY: local_unsafe_key  # pragma: allowlist secret
-          MITOL_PAYMENT_GATEWAY_STRIPE_API_KEY: skc_test_123456  # pragma: allowlist secret
-
       - name: Tests
         # pytest-split's default algorithm cuts the suite into contiguous
         # chunks in file order, so neighboring slow files (the 100-course
@@ -284,7 +258,7 @@ jobs:
           --health-retries 5
         env:
           POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres  # pragma: allowlist secret
+          POSTGRES_PASSWORD: postgres  # pragma: allowlist secret  # ggignore
           POSTGRES_DB: postgres
         ports:
           - 5432:5432

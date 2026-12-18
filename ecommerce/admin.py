@@ -2,6 +2,7 @@
 
 import logging
 from functools import partial
+from typing import Any
 
 import reversion
 from django.contrib import admin, messages
@@ -10,7 +11,7 @@ from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMix
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Q
-from django.http import HttpResponseRedirect
+from django.http import HttpRequest, HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
 from django.utils.html import format_html
@@ -27,19 +28,21 @@ from reversion.admin import VersionAdmin
 from viewflow import fsm
 
 from ecommerce.api import refund_order
-from ecommerce.constants import REDEMPTION_TYPE_INTERNAL
+from ecommerce.constants import REDEMPTION_TYPE_INTERNAL, STRIPE_REFUND_PENDING_MESSAGE
 from ecommerce.discount_sources import fulfilled_redemptions_funded_by
 from ecommerce.forms import AdminRefundOrderForm, StripePaymentMethodTypeAdminForm
 from ecommerce.models import (
     Basket,
     BasketDiscount,
     BasketItem,
+    BasketItemTax,
     CanceledOrder,
     Discount,
     DiscountProduct,
     DiscountRedemption,
     FulfilledOrder,
     Line,
+    LineTax,
     Order,
     OrderFlow,
     OrderStatus,
@@ -48,6 +51,7 @@ from ecommerce.models import (
     RefundedOrder,
     RefundRequest,
     StripeEventLog,
+    TaxRate,
     Transaction,
     UserDiscount,
 )
@@ -232,14 +236,68 @@ class ProductAdmin(VersionAdmin):
             reversion.set_user(request.user)
 
 
+@admin.register(TaxRate)
+class TaxRateAdmin(VersionAdmin):
+    """Admin for TaxRate"""
+
+    model = TaxRate
+    list_display = (
+        "id",
+        "is_active",
+        "country_code",
+        "subdivision_1_code",
+        "subdivision_2_code",
+        "tax_rate",
+        "tax_rate_name",
+    )
+    list_filter = ("is_active", "country_code")
+    search_fields = ("country_code", "tax_rate_name")
+
+    def get_queryset(self, request):  # noqa: ARG002
+        """Use the all_objects manager, so we can see deleted rates."""
+
+        return self.model.all_objects.get_queryset()
+
+    def delete_queryset(self, request, queryset):
+        """
+        Delete each rate on its own, so each deletion is versioned.
+
+        A queryset delete is a bulk update, which records no versions.
+        """
+
+        # Already-deleted rates are skipped, so their deletion time is kept.
+        for tax_rate in queryset.filter(is_active=True):
+            with reversion.create_revision():
+                tax_rate.delete()
+                reversion.set_user(request.user)
+
+    def delete_model(self, request: HttpRequest, obj: Any) -> None:
+        """
+        Delete the model and record a revision for that op correctly.
+
+        Skip deletion if the object is already deleted. If the object is deleted,
+        then ensure the user is set on the revision.
+        """
+
+        prior_version = self.get_queryset(request).filter(pk=obj.id)
+        if not prior_version.exists() or not prior_version.get().is_active:
+            return
+
+        with reversion.create_revision():
+            obj.delete()
+            reversion.set_user(request.user)
+
+
 @admin.register(Basket)
 class BasketAdmin(VersionAdmin):
     """Admin for Basket"""
 
     model = Basket
     search_fields = ["user__email", "user__username"]
-    list_display = ["id", "user"]
+    list_display = ["id", "user", "location_country_code", "location_source"]
+    list_filter = ["location_source"]
     raw_id_fields = ("user",)
+    readonly_fields = Basket.LOCATION_FIELDS
 
 
 @admin.register(BasketItem)
@@ -390,11 +448,18 @@ class BaseOrderAdmin(TimestampedModelAdmin):
         "purchaser__username",
         "reference_number",
     ]
-    list_display = ["id", "state", "gateway_type", "get_purchaser", "total_price_paid"]
+    list_display = [
+        "id",
+        "state",
+        "gateway_type",
+        "get_purchaser",
+        "total_price_paid",
+        "location_country_code",
+    ]
     list_fields = ["state"]
-    list_filter = ["state"]
+    list_filter = ["state", "location_source"]
     inlines = [OrderLineInline, OrderDiscountInline, OrderTransactionInline]
-    readonly_fields = ["reference_number"]
+    readonly_fields = ["reference_number", *Order.LOCATION_FIELDS]
 
     def has_change_permission(self, request, obj=None):  # noqa: ARG002
         return False
@@ -437,6 +502,7 @@ class OrderAdmin(BaseOrderAdmin):
         "purchaser",
         "total_price_paid",
         "reference_number",
+        "location_country_code",
     ]
     model = Order
 
@@ -551,7 +617,7 @@ class AdminRefundOrderView(LoginRequiredMixin, PermissionRequiredMixin, Template
     template_name = "refund_order_confirm.html"
     permission_required = "is_superuser"
 
-    def post(self, request):
+    def post(self, request):  # noqa: PLR0911
         try:
             refund_form = AdminRefundOrderForm(request.POST)
             order = FulfilledOrder.objects.get(pk=request.POST["order"])
@@ -563,7 +629,8 @@ class AdminRefundOrderView(LoginRequiredMixin, PermissionRequiredMixin, Template
                 refund_reason = refund_form.cleaned_data.get("refund_reason")
                 refund_amount = refund_form.cleaned_data.get("refund_amount")
 
-                # Call the refund CyberSource API with provided reason and amount
+                # Refund through the order's payment gateway with the provided
+                # reason and amount
                 try:
                     refund_api_success, refund_message = refund_order(
                         order_id=order.id,
@@ -590,6 +657,20 @@ class AdminRefundOrderView(LoginRequiredMixin, PermissionRequiredMixin, Template
                     messages.error(
                         request,
                         f"Order {order.reference_number} refund failed. {refund_message}".strip(),
+                    )
+                    return HttpResponseRedirect(
+                        reverse(
+                            "admin:ecommerce_fulfilledorder_change", args=(order.id,)
+                        )
+                    )
+
+                if refund_message == STRIPE_REFUND_PENDING_MESSAGE:
+                    # Stripe hasn't finished the refund, so the order isn't
+                    # refunded yet. The webhook records it and unenrolls.
+                    messages.success(
+                        request,
+                        f"Order {order.reference_number} refund was submitted and is waiting on Stripe. "
+                        "The order will be updated when Stripe confirms the refund.",
                     )
                     return HttpResponseRedirect(
                         reverse(
@@ -711,6 +792,39 @@ class StripeEventTypeNamespaceFilter(admin.SimpleListFilter):
             queryset = queryset.filter(event_type__startswith=self.value())
 
         return queryset
+
+
+class TaxRecordAdmin(ReadOnlyModelAdmin):
+    """Read-only admin for tax records: they're written by the tax calculation."""
+
+    list_display = (
+        "id",
+        "tax_rate_name",
+        "rate",
+        "taxable_amount",
+        "tax_amount",
+        "calculated_on",
+    )
+    list_filter = ("tax_rate_name",)
+
+
+@admin.register(BasketItemTax)
+class BasketItemTaxAdmin(TaxRecordAdmin):
+    """Admin for BasketItemTax"""
+
+    model = BasketItemTax
+    list_display = ("basket_item", *TaxRecordAdmin.list_display)
+    raw_id_fields = ("basket_item", "tax_rate_version")
+
+
+@admin.register(LineTax)
+class LineTaxAdmin(TaxRecordAdmin):
+    """Admin for LineTax"""
+
+    model = LineTax
+    list_display = ("line", *TaxRecordAdmin.list_display)
+    search_fields = ("line__order__reference_number",)
+    raw_id_fields = ("line", "tax_rate_version")
 
 
 @admin.register(StripeEventLog)

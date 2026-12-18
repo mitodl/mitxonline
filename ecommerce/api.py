@@ -3,7 +3,7 @@
 import contextlib
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode, urljoin
@@ -11,10 +11,11 @@ from urllib.parse import urlencode, urljoin
 import stripe
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
+from django.contrib.postgres.aggregates import ArrayAgg
 from django.core import signing
 from django.core.exceptions import ObjectDoesNotExist, PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Q, QuerySet
+from django.db.models import Count, Exists, OuterRef, Q, QuerySet
 from django.urls import reverse
 from ipware import get_client_ip
 from mitol.common.utils.datetime import now_in_utc
@@ -30,6 +31,7 @@ from mitol.payment_gateway.constants import (
     MITOL_PAYMENT_GATEWAY_CYBERSOURCE,
     MITOL_PAYMENT_GATEWAY_STRIPE,
 )
+from mitol.payment_gateway.exceptions import InvalidStripeCheckoutSessionError
 
 from b2b.api import (
     get_active_contracts_from_basket_items,
@@ -41,16 +43,19 @@ from courses.api import (
     downgrade_program_enrollment_and_verified_runs,
 )
 from courses.constants import (
+    ENROLL_CHANGE_STATUS_DEFERRED,
     ENROLL_CHANGE_STATUS_REFUNDED,
     PROGRAM_ENROLLMENT_UPGRADE_MODE,
 )
-from courses.models import CourseRunEnrollment, Program
+from courses.models import CourseRunEnrollment, PaidCourseRun, PaidProgram, Program
 from courses.utils import is_uai_course_run, is_xpro_course_run
 from ecommerce.constants import (
     ADMIN_FULFILLED_PAYMENT_DATA,
     ALL_DISCOUNT_TYPES,
     ALL_PAYMENT_TYPES,
     ALL_REDEMPTION_TYPES,
+    BASKET_UPDATE_ADD_ITEM,
+    BASKET_UPDATE_CLAIM,
     CHECKOUT_CANCEL_ROUTE_MAP,
     CHECKOUT_CANCEL_SIGNING_SALT,
     CHECKOUT_RESULT_ROUTES_WITH_REFERENCE,
@@ -85,12 +90,14 @@ from ecommerce.constants import (
     STRIPE_PAYMENT_INTENT_STATUS_SUCCEEDED,
     STRIPE_PAYMENT_STATUS_UNPAID,
     STRIPE_PAYMENT_STATUSES_GOOD,
+    STRIPE_REFUND_PENDING_MESSAGE,
     STRIPE_REFUND_STATUS_SUCCEEDED,
     STRIPE_TRANSACTION_REASON_INITIAL_CHECKOUTSESSION,
     TRANSACTION_TYPE_PAYMENT,
     ZERO_PAYMENT_DATA,
     DiscountApplication,
 )
+from ecommerce.dataclasses import BasketUpdate
 from ecommerce.discount_sources import (
     double_spent_source_line_ids,
     fulfilled_paid_amount_off_redemptions,
@@ -107,6 +114,7 @@ from ecommerce.models import (
     Basket,
     BasketDiscount,
     BasketItem,
+    BasketItemTax,
     Discount,
     DiscountProduct,
     DiscountRedemption,
@@ -120,25 +128,32 @@ from ecommerce.models import (
     RefundRequestStatus,
     StripeEventLog,
     Transaction,
-    UserDiscount,
 )
 from ecommerce.tasks import (
     expire_cancelled_stripe_checkout,
     perform_downgrade_from_order,
 )
+from ecommerce.tax import (
+    TaxRateVersionError,
+    calculate_tax_from_version,
+    current_version_for_rate,
+    get_tax_determination_for_locations,
+)
 from flexiblepricing.api import determine_courseware_flexible_price_discount
 from hubspot_sync.task_helpers import sync_hubspot_cart_add, sync_hubspot_deal
+from location.constants import GEOLOCATION_TYPE_NONE
 from main import features
 from main.constants import (
     USER_MSG_TYPE_B2B_ERROR_MISSING_ENROLLMENT_CODE,
     USER_MSG_TYPE_B2B_INVALID_BASKET,
+    USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_ERROR,
     USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
 )
 from main.plugin_manager import get_plugin_manager
 from main.utils import parse_supplied_date
 from openedx.api import create_user
-from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE
+from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
 from openedx.tasks import create_user_from_id
 
 log = logging.getLogger(__name__)
@@ -417,7 +432,15 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
     if preflight_error:
         return preflight_error
 
-    order = PendingOrder.create_from_basket(basket, gateway_type=gateway_type)
+    # Work out the tax now, on the final prices (pre-flight can change the
+    # basket's discounts). Hold the basket lock from here until the order is
+    # created, so another request can't re-tax the basket while its tax is
+    # copied into the order. If the tax is not what the cart last showed, the
+    # user goes back to the cart to see it: the new tax is saved as what they
+    # were shown, so their next try goes through.
+    order, error_payload = _assess_and_create_order(request, basket, gateway_type)
+    if error_payload:
+        return error_payload
     total_price = 0
 
     ip = get_client_ip(request)[0]
@@ -429,8 +452,11 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
         items=[],
     )
 
-    for line_item in order.lines.all():
+    for line_item in order.lines.prefetch_related("taxes"):
         field_dict = line_item.product_version.field_dict
+        # The gateway takes the line's total tax. CyberSource sends it in its
+        # tax fields; Stripe adds it to the line's price, as inclusive tax.
+        line_tax = line_item.tax_amount
         gateway_order.items.append(
             GatewayCartItem(
                 code=field_dict["content_type_id"],
@@ -438,10 +464,10 @@ def generate_checkout_payload(  # noqa: C901, PLR0913
                 quantity=1,
                 sku=f"{field_dict['content_type_id']}-{field_dict['object_id']}",
                 unitprice=line_item.discounted_price,
-                taxable=0,
+                taxable=line_tax,
             )
         )
-        total_price += line_item.discounted_price
+        total_price += line_item.discounted_price + line_tax
 
     if total_price == 0:
         with transaction.atomic():
@@ -578,11 +604,10 @@ def check_basket_discounts_for_validity(basket):
 
 def apply_user_discounts(basket):
     """
-    Applies user discounts to the basket. (If there are more than one for some
-    reason, this will just do the first one. More logic needs to be added here
-    if/when discounts apply to specific things.)
+    Applies the user's financial assistance discount to the basket. (UserDiscount
+    rows are an allow list and are not applied automatically.)
 
-    Once those are sorted out, this applies the enrollment codes for any
+    Once that is sorted out, this applies the enrollment codes for any
     contracts the user is in that cover what's in the basket - see
     b2b.api.apply_contract_discounts_to_basket.
 
@@ -599,51 +624,55 @@ def apply_user_discounts(basket):
 
 
 def _apply_user_discounts_to_basket(basket, user):
-    """Apply the user's financial assistance or user-tied discount to the basket."""
-    discount = None
+    """
+    Apply the user's financial assistance discount to the basket.
 
-    BasketDiscount.objects.filter(
-        redeemed_basket=basket,
-        redeemed_discount__payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
-    ).delete()
-    if BasketDiscount.objects.filter(redeemed_basket=basket).count() > 0:
-        return
+    UserDiscount rows are an allow list, not an assignment, so they are not
+    applied here; they only limit who can redeem a discount.
+    """
+    with transaction.atomic():
+        # Lock the basket before touching its discounts (see apply_discount_to_basket).
+        lock_basket(basket)
+        discount = None
 
-    # For multiple items, check each item for flexible pricing discounts
-    basket_items = BasketItem.objects.filter(basket=basket)
-    if basket_items.count() == 0:
-        return
-
-    # Use the first item's product for flexible pricing determination
-    # This maintains backward compatibility while supporting multiple items
-    product = basket_items.first().product
-    flexible_price_discount = determine_courseware_flexible_price_discount(
-        product, user
-    )
-    if flexible_price_discount:
-        discount = flexible_price_discount
-    else:
-        user_discount = UserDiscount.objects.filter(user=user).first()
-        if user_discount:
-            discount = user_discount.discount
-
-    if discount:
-        basket_products = basket.get_products()
-        # check for product specificity in the discount
-        if not check_discount_for_products(
-            discount, basket, basket_products
-        ) or not discount.is_redeemable_by(user, basket_products):
+        BasketDiscount.objects.filter(
+            redeemed_basket=basket,
+            redeemed_discount__payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
+        ).delete()
+        if BasketDiscount.objects.filter(redeemed_basket=basket).count() > 0:
             return
 
-        bd = BasketDiscount(
-            redeemed_basket=basket,
-            redemption_date=now_in_utc(),
-            redeemed_by=user,
-            redeemed_discount=discount,
-        )
-        bd.save()
+        # For multiple items, check each item for flexible pricing discounts
+        basket_items = BasketItem.objects.filter(basket=basket)
+        if basket_items.count() == 0:
+            return
 
-    return
+        # Use the first item's product for flexible pricing determination
+        # This maintains backward compatibility while supporting multiple items
+        product = basket_items.first().product
+        flexible_price_discount = determine_courseware_flexible_price_discount(
+            product, user
+        )
+        if flexible_price_discount:
+            discount = flexible_price_discount
+
+        if discount:
+            basket_products = basket.get_products()
+            # check for product specificity in the discount
+            if not check_discount_for_products(
+                discount, basket, basket_products
+            ) or not discount.is_redeemable_by(user, basket_products):
+                return
+
+            bd = BasketDiscount(
+                redeemed_basket=basket,
+                redemption_date=now_in_utc(),
+                redeemed_by=user,
+                redeemed_discount=discount,
+            )
+            bd.save()
+
+        return
 
 
 def fulfill_completed_order(
@@ -659,8 +688,14 @@ def fulfill_completed_order(
     )
     sync_hubspot_deal(order)
 
-    if basket and basket.compare_to_order(order):
-        basket.delete()
+    if basket:
+        # Lock the basket before deleting it. The delete cascades to the items
+        # first, while an add locks the basket and then its item; taking the
+        # locks in opposite orders could deadlock with a concurrent add.
+        with transaction.atomic():
+            lock_basket(basket)
+            if basket.compare_to_order(order):
+                basket.delete()
 
 
 def get_order_from_cybersource_payment_response(request):
@@ -796,6 +831,411 @@ def establish_basket(request, *, no_delay=False):
     return basket
 
 
+def run_basket_pre_update_hooks(request, basket, update: BasketUpdate):
+    """Run the basket_pre_update hooks for a basket change."""
+
+    get_plugin_manager().hook.basket_pre_update(
+        request=request, basket=basket, update=update
+    )
+
+
+def run_basket_post_update_hooks(request, basket, update: BasketUpdate):
+    """Run the basket_post_update hooks for a basket change."""
+
+    get_plugin_manager().hook.basket_post_update(
+        request=request, basket=basket, update=update
+    )
+
+
+def _request_user_locations(request, basket: Basket):
+    """
+    Look up where the request's user is, once per request.
+
+    The location can't change within a request, so a request that adds several
+    products, or adds one and then works out the tax, looks the user up once;
+    each locate_basket then saves that result under the lock it holds. Keyed
+    by user too, since claiming a basket gives it one (and so a profile to
+    look at).
+
+    Returns:
+    - list|None: the user's locations, or None if the lookup failed (a GeoIP
+      table with duplicate rows, say)
+    """
+
+    # location.api imports users.models, which pulls in ecommerce models.
+    from location.api import determine_user_location  # noqa: PLC0415
+
+    cache = request.__dict__.setdefault("_user_locations", {})
+    key = request.user.pk
+    if key not in cache:
+        try:
+            # A savepoint, so a database error in the lookup doesn't leave the
+            # caller's transaction aborted.
+            with transaction.atomic():
+                cache[key] = determine_user_location(request)
+        except Exception:  # noqa: BLE001
+            log.warning(
+                "Couldn't determine the location for basket %s",
+                basket.id,
+                exc_info=True,
+            )
+            cache[key] = None
+    return cache[key]
+
+
+def locate_basket(request, basket: Basket) -> None:
+    """
+    Determine where the user is and record it on their basket.
+
+    A failed lookup (a GeoIP table with duplicate rows, say) doesn't stop the
+    caller. A basket that was never located records no location, so the user
+    isn't taxed: tax is only charged where we can tell the user is. A basket
+    that was located keeps the location it has.
+
+    Args:
+    - request (HttpRequest): the current request
+    - basket (Basket): the basket to locate
+    """
+
+    locations = _request_user_locations(request, basket)
+    if locations is None:
+        if basket.location_determined_on is not None:
+            # Keep where the user was last found, rather than flip to
+            # "nowhere" (and to a different tax) because of a failed lookup.
+            return
+        locations = []
+
+    basket.set_location(locations)
+    basket.save(update_fields=[*basket.LOCATION_FIELDS, "updated_on"])
+
+    log.log(
+        logging.INFO
+        if basket.location_source == GEOLOCATION_TYPE_NONE
+        else logging.DEBUG,
+        "Basket %s located in %s (%s)",
+        basket.id,
+        basket.location_country_code or "unknown",
+        basket.location_source,
+    )
+
+
+def basket_location_key(basket: Basket) -> tuple:
+    """
+    Where the basket's location says the user is, for telling if it changed.
+
+    Leaves out when the location was determined and the IP it came from, which
+    change without the user moving.
+    """
+
+    return (
+        basket.location_country_code,
+        basket.location_source,
+        tuple(
+            sorted(
+                (location.country_code or "", location.lookup_type)
+                for location in basket.user_locations
+            )
+        ),
+    )
+
+
+def basket_charges_user(basket: Basket) -> bool:
+    """Whether checking the basket out would charge the user anything."""
+
+    items = list(basket.basket_items.select_related("product"))
+    for item in items:
+        # The item's discounted price reads its basket; reuse this one.
+        item.basket = basket
+    return any(item.discounted_price > 0 for item in items)
+
+
+def _assess_and_create_order(request, basket: Basket, gateway_type):
+    """
+    Assess the basket's tax and create the pending order, under the basket lock.
+
+    Returns:
+    - tuple[PendingOrder|None, dict|None]: the order, or None and the checkout
+      error payload when checkout can't go ahead
+    """
+
+    try:
+        with transaction.atomic():
+            shown_tax = assess_basket_tax(request, basket)
+            if tax_error := _checkout_tax_error(basket, shown_tax):
+                return None, tax_error
+
+            return (
+                PendingOrder.create_from_basket(basket, gateway_type=gateway_type),
+                None,
+            )
+    except TaxRateVersionError:
+        # A rate we can't tax on must stop the sale, with the same "try again
+        # later" answer as any other checkout we can't offer.
+        log.exception(
+            "Checkout refused for basket %s: couldn't assess its tax", basket.id
+        )
+        return None, {
+            "checkout_unavailable": True,
+            "error": USER_MSG_TYPE_PAYMENT_ERROR,
+        }
+
+
+def _checkout_tax_error(basket: Basket, expected_tax_version_id: int | None):
+    """
+    The checkout error for a basket taxed differently than the user was shown.
+
+    The user was shown the tax at expected_tax_version_id (None for no tax). A
+    move that leaves that as it was, such as one between two countries that
+    aren't taxed, needs no second look at the cart. A different tax needs one
+    even if it comes to the same amount, so the user sees which tax they're
+    charged. A basket that costs nothing has no tax to get wrong.
+
+    Returns:
+    - dict|None: the error payload, or None if checkout can go on
+    """
+
+    if basket.tax_rate_version_id == expected_tax_version_id or not basket_charges_user(
+        basket
+    ):
+        return None
+
+    log.info(
+        "Basket %s tax changed at checkout from version %s to %s "
+        "(location now %s); back to the cart",
+        basket.id,
+        expected_tax_version_id,
+        basket.tax_rate_version_id,
+        basket_location_key(basket),
+    )
+    return {
+        "location_changed": True,
+        "error": USER_MSG_TYPE_LOCATION_CHANGED,
+    }
+
+
+def add_product_to_basket(
+    request,
+    basket: Basket,
+    product: Product,
+    *,
+    quantity: int | None = None,
+    b2b_contract=None,
+) -> tuple[BasketItem, bool]:
+    """
+    Add a product to a basket, running the basket update hooks around it.
+
+    This is the one way to put an item in a basket, so the hooks see every
+    addition. If the product is already in the basket, it isn't added again:
+    its quantity is set if one is given, and its contract if one is given.
+
+    Some callers apply automatic discounts afterwards; the hooks run first, so
+    those discounts can rely on what the hooks recorded (such as the location).
+
+    Args:
+    - request (HttpRequest): the current request
+    - basket (Basket): the basket to add to
+    - product (Product): the product to add
+    - quantity (int|None): how many; None means 1 for a new item, and leaves
+      an existing item's quantity alone
+    - b2b_contract (ContractPage|None): the contract the item is bought under
+
+    Returns:
+    - tuple[BasketItem, bool]: the item, and whether it was newly created
+    """
+
+    defaults = {}
+    if quantity is not None:
+        defaults["quantity"] = quantity
+    if b2b_contract is not None:
+        defaults["b2b_contract"] = b2b_contract
+
+    # Concurrent adds to the same basket take turns, hooks and all.
+    with transaction.atomic():
+        # Another request may have moved the basket since it was loaded. Reload
+        # the saved location, so that if the lookup fails the location hook
+        # keeps the saved one rather than this instance's stale copy.
+        lock_basket(basket, refresh_location=True)
+
+        run_basket_pre_update_hooks(
+            request,
+            basket,
+            BasketUpdate(operation=BASKET_UPDATE_ADD_ITEM, product=product),
+        )
+
+        item, created = BasketItem.objects.update_or_create(
+            basket=basket,
+            product=product,
+            defaults=defaults,
+            create_defaults={"quantity": 1, **defaults},
+        )
+
+        run_basket_post_update_hooks(
+            request,
+            basket,
+            BasketUpdate(
+                operation=BASKET_UPDATE_ADD_ITEM, product=product, basket_item=item
+            ),
+        )
+
+    return item, created
+
+
+def lock_basket(basket: Basket, *, refresh_location: bool = False):
+    """
+    Lock the basket's row until the end of the current transaction.
+
+    Serializes changes to what's derived from the basket (such as its tax), so
+    concurrent requests for the same basket take turns. Must be called inside
+    a transaction; taking the lock again in the same transaction is a no-op.
+
+    Kwargs:
+    - refresh_location (bool): also reload the basket's location fields from
+      the locked row, in case another request saved a new location while this
+      one waited for the lock
+    """
+
+    if not refresh_location:
+        Basket.objects.select_for_update().filter(pk=basket.pk).values_list(
+            "pk", flat=True
+        ).first()
+        return
+
+    location = (
+        Basket.objects.select_for_update()
+        .filter(pk=basket.pk)
+        .values(*basket.LOCATION_FIELDS, *basket.TAX_DECISION_FIELDS)
+        .first()
+    )
+    for field, value in (location or {}).items():
+        setattr(basket, field, value)
+
+
+def assess_basket_tax(request, basket: Basket) -> int | None:
+    """
+    Work out the tax on each item in the basket, replacing what was there.
+
+    Whether the user is taxed comes from where the user is now (the basket is
+    located again, once per request) and the "tax" LocationFlags. Each item is
+    taxed on its discounted price, at the rates and rules in force now.
+
+    This runs where the basket is read as a whole, rather than when it
+    changes: the cart endpoints and checkout. A basket can live a long time,
+    and its tax can change while it does, so the tax is worked out when the
+    user is about to see or pay it.
+
+    What was assessed is kept with the basket as what the user was last shown:
+    the tax records point at the versions of the TaxRate and LocationFlag that
+    were applied (the flag shows which rule was applied to the user), and
+    Basket.tax_assessed_on says that an assessment was made, even if it was
+    "not taxed". Checkout compares its own assessment with the one before it,
+    and sends the user back to the cart if the tax changed.
+
+    Args:
+    - request (HttpRequest): the current request
+    - basket (Basket): the basket to tax
+
+    Returns:
+    - int|None: the ID of the TaxRate version the basket was taxed at before
+      this (None if it wasn't taxed). This is what the database held, which
+      is the cart the user last loaded unless another tab changed the basket
+      since; the comparison can't tell the difference.
+    """
+
+    with transaction.atomic():
+        # Two requests replacing the same basket's tax at once could each
+        # delete and then insert, leaving both sets; checkout would copy both
+        # into the order. Every tax writer takes the basket lock first.
+        # The location and the shown tax may have been saved by another
+        # request while this one waited for the lock.
+        lock_basket(basket, refresh_location=True)
+        shown_tax = basket.tax_rate_version_id
+
+        locate_basket(request, basket)
+
+        tax_rate = None
+        rate_version = flag_version = None
+        determination = get_tax_determination_for_locations(basket.user_locations)
+        if determination is not None:
+            tax_rate = determination.tax_rate
+            # The rate is read under the lock, so a change made while this
+            # request waited for it is the one used. A rate with no version,
+            # or changed without a revision, raises TaxRateVersionError, as
+            # calculate_tax does.
+            try:
+                rate_version = current_version_for_rate(tax_rate)
+            except TaxRateVersionError:
+                # A basket that costs nothing has no tax to get wrong, so a
+                # rate we can't tax on mustn't block it (free B2B and
+                # verified-program enrollments); it's left untaxed.
+                if basket_charges_user(basket):
+                    raise
+                log.warning(
+                    "Basket %s costs nothing; skipping its unassessable tax rate",
+                    basket.id,
+                )
+                tax_rate = None
+            else:
+                flag_version = determination.location_flag_version
+
+        basket.tax_assessed_on = now_in_utc()
+        basket.tax_rate_version = rate_version
+        basket.tax_location_flag_version = flag_version
+        basket.save(
+            update_fields=[
+                "tax_assessed_on",
+                "tax_rate_version",
+                "tax_location_flag_version",
+            ]
+        )
+
+        BasketItemTax.objects.filter(basket_item__basket=basket).delete()
+
+        if rate_version is not None:
+            for item in basket.basket_items.select_related("product"):
+                # The item's discounted price reads its basket; reuse this one.
+                item.basket = basket
+                calculated = replace(
+                    calculate_tax_from_version(
+                        item.discounted_price, rate_version, tax_rate=tax_rate
+                    ),
+                    location_flag_version=flag_version,
+                )
+                BasketItemTax.objects.create(
+                    basket_item=item, **BasketItemTax.fields_from(calculated)
+                )
+
+    return shown_tax
+
+
+def assess_basket_tax_for_display(request, basket: Basket) -> None:
+    """
+    Assess the basket's tax where the user is only looking at the cart.
+
+    A rate that can't be taxed on (no version, or changed without a revision)
+    must stop checkout, but it shouldn't break every cart read in that
+    country. Here the failure is logged and the cart shows what was last
+    assessed; checkout calls assess_basket_tax itself and still refuses.
+    """
+
+    try:
+        assess_basket_tax(request, basket)
+    except TaxRateVersionError:
+        log.exception(
+            "Couldn't assess the tax on basket %s; showing the last assessment",
+            basket.id,
+        )
+        # The rollback undid what was saved, but not what locate_basket set on
+        # this instance; reload so the cart's location matches its tax.
+        basket.refresh_from_db(
+            fields=[
+                *basket.LOCATION_FIELDS,
+                "tax_assessed_on",
+                "tax_rate_version",
+                "tax_location_flag_version",
+            ]
+        )
+
+
 ANONYMOUS_BASKET_SESSION_KEY = "anonymous_basket_id"
 
 
@@ -858,6 +1298,11 @@ def claim_anonymous_basket(request):
     if anonymous_id is None:
         return None
 
+    # The hooks run inside the claim's transaction, so a pre-update hook that
+    # refuses the claim leaves both baskets (and the session) as they were.
+    # Now that there's a user, the hooks may learn more (their profile).
+    update = BasketUpdate(operation=BASKET_UPDATE_CLAIM)
+
     with transaction.atomic():
         try:
             anon_basket = Basket.objects.select_for_update().get(
@@ -866,13 +1311,18 @@ def claim_anonymous_basket(request):
         except Basket.DoesNotExist:
             return None
 
+        run_basket_pre_update_hooks(request, anon_basket, update)
+
         Basket.objects.filter(user=request.user).exclude(pk=anon_basket.pk).delete()
 
         anon_basket.user = request.user
         anon_basket.anonymous_id = None
         anon_basket.save(update_fields=["user", "anonymous_id"])
 
+        run_basket_post_update_hooks(request, anon_basket, update)
+
     del request.session[ANONYMOUS_BASKET_SESSION_KEY]
+
     apply_user_discounts(anon_basket)
 
     return anon_basket
@@ -1029,17 +1479,24 @@ def _check_stale_stripe_orders(orders):  # noqa: C901
 
 def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs):  # noqa: RUF013
     """
-    A function that performs refund for a given order id
+    Refund a fulfilled order through the payment gateway the order was paid with
+    (``order.gateway_type``, falling back to ECOMMERCE_DEFAULT_PAYMENT_GATEWAY).
 
     Args:
-       order_id (int): Id or reference_number of the order which is being refunded
+       order_id (int): Id of the order which is being refunded
        reference_number (str): Reference number of the order
-       kwargs (dict): Dictionary of the other attributes that are passed e.g. refund amount, refund reason, unenroll
-       If no refund_amount is provided it will use refund amount from Transaction obj
-       unenroll will never be performed if the refund fails
+       kwargs (dict): Other attributes: refund_amount, refund_reason, unenroll.
+         CyberSource: if no refund_amount is provided, the amount from the
+         Transaction obj is used.
+         Stripe: only a full refund of order.total_price_paid is supported, so
+         refund_amount must be omitted or equal to it.
+         unenroll will never be performed if the refund fails. For a Stripe
+         refund that is still pending, it happens later, when Stripe's webhook
+         records the refund.
 
     Returns:
-        bool : A boolean identifying if an order refund was successful
+        tuple: (success, message). For a Stripe refund that Stripe hasn't
+        finished yet, success is True and message is STRIPE_REFUND_PENDING_MESSAGE.
     """
     refund_amount = kwargs.get("refund_amount")
     refund_reason = kwargs.get("refund_reason", "")
@@ -1058,7 +1515,12 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
         log.error(message)
         return False, message
 
-    order_recent_transaction = order.transactions.first()
+    gateway_type = order.gateway_type or settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
+
+    if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
+        order_recent_transaction = _get_stripe_payment_transaction(order)
+    else:
+        order_recent_transaction = order.transactions.first()
 
     if not order_recent_transaction:
         message = f"There is no associated transaction against order_id {order.id}"
@@ -1073,6 +1535,36 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
         log.error(message)
         return False, message
 
+    if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
+        return _refund_via_stripe(
+            order,
+            order_recent_transaction,
+            refund_amount=refund_amount,
+            refund_reason=refund_reason,
+            unenroll=unenroll,
+        )
+
+    return _refund_via_cybersource(
+        order,
+        order_recent_transaction,
+        gateway_type=gateway_type,
+        refund_amount=refund_amount,
+        refund_reason=refund_reason,
+        unenroll=unenroll,
+    )
+
+
+def _refund_via_cybersource(  # noqa: PLR0913
+    order,
+    order_recent_transaction,
+    *,
+    gateway_type,
+    refund_amount,
+    refund_reason,
+    unenroll,
+):
+    """Refund an order through the gateway it was paid with (CyberSource data)."""
+    message = ""
     transaction_dict = order_recent_transaction.data
 
     # Ensure the payment gateway can find the transaction ID — it may be stored
@@ -1096,11 +1588,11 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
         transaction_dict["req_amount"] = refund_amount
 
     refund_gateway_request = PaymentGateway.create_refund_request(
-        settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY, transaction_dict
+        gateway_type, transaction_dict
     )
 
     response = PaymentGateway.start_refund(
-        settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY,
+        gateway_type,
         refund_gateway_request,
     )
 
@@ -1123,6 +1615,97 @@ def refund_order(*, order_id: int = None, reference_number: str = None, **kwargs
     )
 
     return True, message
+
+
+def _refund_via_stripe(  # noqa: PLR0911
+    order,
+    order_recent_transaction,
+    *,
+    refund_amount,
+    refund_reason,
+    unenroll,
+):
+    """
+    Refund the whole of a Stripe order through its PaymentIntent.
+
+    Stripe may not finish the refund right away. If it hasn't, nothing is
+    recorded here and (True, message) is returned; the refund.updated webhook
+    (process_stripe_refund_updated) records it once it succeeds.
+
+    Only full refunds are supported. The refund reason sent to Stripe is always
+    the default (requested_by_customer); refund_reason is our own free-text
+    reason and is only stored on the refund transaction.
+    """
+    transaction_dict = order_recent_transaction.data
+    payment_intent_id = _stripe_payment_ids(transaction_dict).get("payment_intent")
+
+    if not payment_intent_id:
+        message = (
+            f"Order {order.reference_number} has no Stripe PaymentIntent, so this "
+            "type of payment can't be refunded through the payment gateway yet."
+        )
+        log.error(message)
+        return False, message
+
+    if refund_amount is not None and Decimal(str(refund_amount)) != Decimal(
+        order.total_price_paid
+    ):
+        message = (
+            f"Order {order.reference_number} was paid through Stripe, so only a "
+            f"full refund of {order.total_price_paid} is supported (requested "
+            f"{refund_amount})."
+        )
+        log.error(message)
+        return False, message
+
+    try:
+        refund_gateway_request = PaymentGateway.create_refund_request(
+            MITOL_PAYMENT_GATEWAY_STRIPE, transaction_dict
+        )
+        response = PaymentGateway.start_refund(
+            MITOL_PAYMENT_GATEWAY_STRIPE, refund_gateway_request
+        )
+    except (stripe.StripeError, InvalidStripeCheckoutSessionError, ValueError) as exc:
+        message = f"Stripe refund for order {order.reference_number} failed: {exc}"
+        log.exception(message)
+        return False, message
+
+    if response.state == ProcessorResponse.STATE_PENDING:
+        log.info(
+            "Stripe refund %s for order %s is %s; waiting for Stripe's webhook",
+            response.transaction_id,
+            order.reference_number,
+            response.response_code,
+        )
+        return True, STRIPE_REFUND_PENDING_MESSAGE
+
+    if response.state != ProcessorResponse.STATE_ACCEPTED:
+        message = f"Stripe refund for order {order.reference_number} was not successful: {response.message}"
+        log.error(message)
+        return False, message
+
+    # The refund has happened in Stripe, so it's a success from here on. The
+    # webhook may have recorded it already, so check under the order lock.
+    with transaction.atomic():
+        locked_order = Order.objects.select_for_update().get(pk=order.pk)
+
+        if locked_order.state == OrderStatus.REFUNDED:
+            log.info(
+                "Order %s was already recorded as refunded; not recording Stripe refund %s again",
+                order.reference_number,
+                response.transaction_id,
+            )
+            return True, ""
+
+        record_order_refund(
+            locked_order,
+            api_response_data=response.response_data,
+            amount=order.total_price_paid,
+            reason=refund_reason,
+            unenroll=unenroll,
+        )
+
+    return True, ""
 
 
 def auto_refund_request(refund_request_id: int) -> tuple[bool, str]:
@@ -1152,8 +1735,9 @@ def auto_refund_request(refund_request_id: int) -> tuple[bool, str]:
         if (
             refund_request.status != RefundRequestStatus.PENDING
             or not order.is_auto_refund_eligible
-            # Stripe, admin-fulfilled, PayPal and $0 orders can't be refunded
-            # through the gateway, so they go to support without an attempt.
+            # Admin-fulfilled, PayPal, custom-payment-method Stripe and $0
+            # orders can't be refunded through the gateway, so they go to
+            # support without an attempt.
             or order.total_price_paid <= 0
             or not _has_gateway_refundable_payment(order)
             # Claiming a request only protects that request. Another request
@@ -1175,6 +1759,9 @@ def auto_refund_request(refund_request_id: int) -> tuple[bool, str]:
         )
         if not refunded:
             raise Exception(message)  # noqa: TRY002, TRY301
+        # A Stripe refund that's still pending at Stripe also returns success.
+        # The request stays approved: the refund was approved and submitted, and
+        # the webhook finishes recording it.
     except Exception as exc:
         log.exception(
             "Automatic refund failed for refund request %s; leaving it pending",
@@ -1241,23 +1828,110 @@ def _zero_value_order_refund_message(order: Order) -> str:
     return f"{message}, which has no payment gateway transaction to refund - Finance needs to refund it manually."
 
 
+def _stripe_payment_ids(data: dict | None) -> dict:
+    """
+    Read the payment details out of Stripe payment transaction data.
+
+    The data is either the checkout.session.completed Event (the session is in
+    data.object) or a bare checkout.session. The PaymentIntent may be an ID or
+    an expanded object.
+
+    Returns:
+    - dict: payment_intent (str|None), payment_status, amount_total and
+      currency from the session; empty if the data isn't a checkout session
+    """
+    if not isinstance(data, dict):
+        return {}
+
+    session = data
+    if data.get("object") == "event":
+        session = (data.get("data") or {}).get("object")
+
+    if (
+        not isinstance(session, dict)
+        or session.get("object") != STRIPE_OBJECT_CHECKOUT_SESSION
+    ):
+        return {}
+
+    payment_intent = session.get("payment_intent")
+    if isinstance(payment_intent, dict):
+        payment_intent = payment_intent.get("id")
+
+    return {
+        "payment_intent": payment_intent or None,
+        "payment_status": session.get("payment_status"),
+        "amount_total": session.get("amount_total"),
+        "currency": session.get("currency"),
+    }
+
+
 def _has_gateway_refundable_payment(order: Order) -> bool:
     """
     Whether refund_order can refund the order's payment through the gateway.
 
-    Orders fulfilled administratively (ADMIN_FULFILLED_PAYMENT_DATA) and
-    PayPal payments have no CyberSource transaction refund_order can use.
+    What qualifies depends on the gateway the order was paid with.
     """
+    gateway_type = order.gateway_type or settings.ECOMMERCE_DEFAULT_PAYMENT_GATEWAY
+
+    if gateway_type == MITOL_PAYMENT_GATEWAY_STRIPE:
+        payment = _get_stripe_payment_transaction(order)
+        return _has_stripe_refundable_payment(payment.data if payment else {})
+
     payment = order.transactions.filter(
         transaction_type=TRANSACTION_TYPE_PAYMENT
     ).first()
-    data = payment.data if payment else {}
+    return _has_cybersource_refundable_payment(payment.data if payment else {})
+
+
+def _get_stripe_payment_transaction(order: Order) -> Transaction | None:
+    """
+    Find the transaction that holds a Stripe order's completed payment.
+
+    Checkout also logs the initial (unpaid) CheckoutSession as a payment
+    transaction, so the oldest payment transaction isn't necessarily the paid
+    one. This returns the newest one that is a refundable payment, or else the
+    newest payment transaction.
+    """
+    payments = list(
+        order.transactions.filter(transaction_type=TRANSACTION_TYPE_PAYMENT).order_by(
+            "-pk"
+        )
+    )
+    for payment in payments:
+        if _has_stripe_refundable_payment(payment.data):
+            return payment
+    return payments[0] if payments else None
+
+
+def _has_cybersource_refundable_payment(data: dict) -> bool:
+    """
+    Orders fulfilled administratively (ADMIN_FULFILLED_PAYMENT_DATA) and
+    PayPal payments have no CyberSource transaction refund_order can use.
+    """
     return (
         not data.get("is_administrative")
         and "paypal_token" not in data
         and "req_amount" in data
         and "req_currency" in data
     )
+
+
+def _has_stripe_refundable_payment(data: dict) -> bool:
+    """
+    A Stripe payment is refundable when it's a checkout session with a
+    PaymentIntent and a nonzero total. Payments without a PaymentIntent (custom
+    payment methods) aren't supported yet.
+
+    The session's stored payment_status isn't checked: orders are only
+    fulfilled once Stripe reports the payment, and the stored snapshot can
+    still say unpaid for a delayed payment method that settled before the
+    webhook arrived.
+    """
+    if data.get("is_administrative"):
+        return False
+
+    ids = _stripe_payment_ids(data)
+    return bool(ids.get("payment_intent") and (ids.get("amount_total") or 0) > 0)
 
 
 def record_order_refund(
@@ -1656,71 +2330,64 @@ def check_for_duplicate_discount_redemptions():
 
     For discounts that are one-time or one-time-per-user redemptions, there's a
     possibility that the code can be redeemed more than once. This will check
-    for that and emit some log messages if so. (This can happen if the code is
-    entered into two orders and those orders are completed simultaneously.)
+    for that and log an error naming the discount and the orders to review.
+    (This can happen if the code is entered into two orders and those orders are
+    completed simultaneously.) Only redemptions on fulfilled orders count.
+
+    The log names the discount and learner by ID rather than code and username:
+    a one-time-per-user code stays redeemable by other learners.
 
     Returns:
-    - List of seen discount IDs
+    - List of the IDs of the discounts redeemed more than once
     """
-
-    redemptions = (
-        DiscountRedemption.objects.filter(
-            Q(redeemed_discount__redemption_type=REDEMPTION_TYPE_ONE_TIME)
-            | Q(redeemed_discount__redemption_type=REDEMPTION_TYPE_ONE_TIME_PER_USER)
+    fulfilled = DiscountRedemption.objects.filter(
+        redeemed_order__state=OrderStatus.FULFILLED
+    )
+    one_time = (
+        fulfilled.filter(redeemed_discount__redemption_type=REDEMPTION_TYPE_ONE_TIME)
+        .values("redeemed_discount")
+        .annotate(
+            redemptions=Count("id"),
+            orders=ArrayAgg("redeemed_order__reference_number", distinct=True),
         )
-        .filter(redeemed_order__state=OrderStatus.FULFILLED)
-        .prefetch_related("redeemed_discount")
-        .all()
+        .filter(redemptions__gt=1)
+        .order_by("redeemed_discount")
+    )
+    per_user = (
+        fulfilled.filter(
+            redeemed_discount__redemption_type=REDEMPTION_TYPE_ONE_TIME_PER_USER
+        )
+        .values("redeemed_discount", "redeemed_by")
+        .annotate(
+            redemptions=Count("id"),
+            orders=ArrayAgg("redeemed_order__reference_number", distinct=True),
+        )
+        .filter(redemptions__gt=1)
+        .order_by("redeemed_discount", "redeemed_by")
     )
 
-    seen = []
+    flagged = []
+    for duplicate in one_time:
+        log.error(
+            "Discount %s is a one-time discount redeemed more than once, on "
+            "fulfilled orders %s; review manually.",
+            duplicate["redeemed_discount"],
+            ", ".join(sorted(duplicate["orders"])),
+        )
+        flagged.append(duplicate["redeemed_discount"])
 
-    for redemption in redemptions:
-        if redemption.redeemed_discount.id in seen:
-            continue
+    for duplicate in per_user:
+        log.error(
+            "Discount %s is a one-time-per-user discount that user %s redeemed "
+            "more than once, on fulfilled orders %s; review manually.",
+            duplicate["redeemed_discount"],
+            duplicate["redeemed_by"],
+            ", ".join(sorted(duplicate["orders"])),
+        )
+        if duplicate["redeemed_discount"] not in flagged:
+            flagged.append(duplicate["redeemed_discount"])
 
-        if (
-            redemption.redeemed_discount.redemption_type == REDEMPTION_TYPE_ONE_TIME
-            and redemption.redeemed_discount.order_redemptions.filter(
-                redeemed_order__state=OrderStatus.FULFILLED
-            ).count()
-            > 1
-        ):
-            message = f"Discount code {redemption.redeemed_discount.discount_code} is a one-time discount that's been redeemed more than once"
-            log.error(message)
-            seen.append(redemption.redeemed_discount.id)
-
-        if (
-            redemption.redeemed_discount.redemption_type
-            == REDEMPTION_TYPE_ONE_TIME_PER_USER
-            and redemption.redeemed_discount.order_redemptions.filter(
-                redeemed_order__state=OrderStatus.FULFILLED
-            ).count()
-            > 1
-        ):
-            seen_user = []
-
-            for (
-                user_redemption
-            ) in redemption.redeemed_discount.order_redemptions.filter(
-                redeemed_order__state=OrderStatus.FULFILLED
-            ).all():
-                if user_redemption.redeemed_by.id in seen_user:
-                    continue
-
-                if (
-                    redemption.redeemed_discount.order_redemptions.filter(
-                        redeemed_by=user_redemption.redeemed_by
-                    ).count()
-                    > 1
-                ):
-                    message = f"Discount code {redemption.redeemed_discount.discount_code} is a one-time per-user discount that's been redeemed more than once by {user_redemption.redeemed_by}"
-                    log.error(message)
-                    seen_user.append(user_redemption.redeemed_by.id)
-
-            seen.append(redemption.redeemed_discount.id)
-
-    return seen
+    return flagged
 
 
 def check_for_double_spent_sources():
@@ -1882,12 +2549,12 @@ def _active_discounts() -> QuerySet[Discount]:
     )
 
 
-def _discounts_offered_to(user, flexible_price_discounts) -> QuerySet[Discount]:
+def _discounts_offered(flexible_price_discounts) -> QuerySet[Discount]:
     """
-    Every active discount on offer to ``user``: the automatic ones, the ones
-    tied to this learner, and ``flexible_price_discounts``, the
-    financial-assistance tier discounts already determined for the products in
-    question.
+    Every active discount that may apply to a learner on its own: the automatic
+    ones and ``flexible_price_discounts``, the financial-assistance tier
+    discounts already determined for the products in question. A UserDiscount
+    row doesn't put a discount on this list; it only limits who may redeem one.
 
     A tier discount carries no product links, so naming its id is what offers
     it for the product it was determined for and no other.
@@ -1899,7 +2566,6 @@ def _discounts_offered_to(user, flexible_price_discounts) -> QuerySet[Discount]:
     """
     return _active_discounts().filter(
         Q(automatic=True)
-        | Q(user_discount_discount__user=user)
         | Q(pk__in=[discount.id for discount in flexible_price_discounts])
     )
 
@@ -1969,7 +2635,7 @@ def quote_user_price(product, user) -> UserPriceQuote:
 
     finaid = determine_courseware_flexible_price_discount(product, user)
     candidates = (
-        _discounts_offered_to(user, [finaid] if finaid else [])
+        _discounts_offered([finaid] if finaid else [])
         .filter(
             # A discount carrying DiscountProduct rows applies only to the
             # products named by them; one carrying none applies to everything.
@@ -1979,9 +2645,9 @@ def quote_user_price(product, user) -> UserPriceQuote:
         )
         .filter(
             # A discount carrying UserDiscount rows is offered only to the
-            # users named by them. The two filters join the rows separately, so
-            # this one excludes a discount tied to another learner even where
-            # _discounts_offered_to admitted it for being automatic.
+            # users named by them. This excludes an automatic discount whose
+            # allow list leaves this learner out; eligibility_for enforces the
+            # same rule, this just keeps such discounts out of the loop.
             Q(user_discount_discount__isnull=True)
             | Q(user_discount_discount__user=user)
         )
@@ -2033,7 +2699,7 @@ def get_auto_apply_discounts_for_basket(basket_id: int) -> QuerySet[Discount]:
             )
         )
     ]
-    return _discounts_offered_to(basket.user, flexible_price_discounts)
+    return _discounts_offered(flexible_price_discounts)
 
 
 def apply_discount_to_basket(
@@ -2044,8 +2710,9 @@ def apply_discount_to_basket(
 
     Discount application is subject to rules:
     - The discount itself must be valid on its face (inside its
-      activation/expiration window, applies to products, tied to no user or to
-      this one, within its redemption limits, and -- for a
+      activation/expiration window, applies to products, open to this user
+      under its UserDiscount allow list (if it has one), within its
+      redemption limits, and -- for a
       program-child-purchase discount -- the learner still holds an unconsumed
       qualifying prior purchase among the basket's products)
     - The discount is not a discount marked as financial assistance
@@ -2062,8 +2729,8 @@ def apply_discount_to_basket(
     before adding, unless ENABLE_MULTIPLE_CART_ITEMS is on, which it is not by
     default -- the cheapest applicable discount wins whatever order the
     candidates arrive in, except that a tied contract's code stays (bullet 4):
-    otherwise no class of discount outranks another, so a user-tied discount, a
-    financial assistance tier discount, an automatic discount and a typed-in
+    otherwise no class of discount outranks another, so a financial assistance
+    tier discount, an automatic discount and a typed-in
     code all compete on price alone, and a candidate that ties the applied price
     replaces it, which is why the basket view applies the code the learner typed
     in last. Those views tie an item to a contract only after every other
@@ -2085,48 +2752,55 @@ def apply_discount_to_basket(
         NOT_VALID if it failed bullet 1 or 2, NOT_BETTER if it failed bullet 3,
         CONTRACT_CODE_KEPT if it failed bullet 4.
     """
-    if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
-        return DiscountApplication.NOT_VALID
 
-    if (
-        basket.discounts.filter(
-            redeemed_discount__b2b_contract__in=basket.basket_items.values(
-                "b2b_contract"
+    with transaction.atomic():
+        # Lock the basket before reading or writing its discounts. Tax
+        # assessment and fulfillment take it before touching the discounts, so
+        # taking it after the discount row could deadlock with them.
+        lock_basket(basket)
+
+        if not discount.is_valid_for_basket(basket, allow_finaid=allow_finaid):
+            return DiscountApplication.NOT_VALID
+
+        if (
+            basket.discounts.filter(
+                redeemed_discount__b2b_contract__in=basket.basket_items.values(
+                    "b2b_contract"
+                )
             )
+            .exclude(redeemed_discount__b2b_contract=discount.b2b_contract_id)
+            .exists()
+        ):
+            return DiscountApplication.CONTRACT_CODE_KEPT
+
+        defaults = {
+            "redeemed_discount": discount,
+            "redemption_date": now_in_utc(),
+        }
+
+        if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
+            found_better = False
+
+            for item in basket.basket_items.all():
+                test_price = discount.discount_product(item.product, basket.user)
+                # test_price is a unit price; discounted_price is the line total.
+                if (
+                    test_price is not None
+                    and item.discounted_price >= test_price * item.quantity
+                ):
+                    found_better = True
+                    break
+
+            if not found_better:
+                return DiscountApplication.NOT_BETTER
+
+        BasketDiscount.objects.update_or_create(
+            redeemed_by=basket.user,
+            redeemed_basket=basket,
+            defaults=defaults,
+            create_defaults=defaults,
         )
-        .exclude(redeemed_discount__b2b_contract=discount.b2b_contract_id)
-        .exists()
-    ):
-        return DiscountApplication.CONTRACT_CODE_KEPT
-
-    defaults = {
-        "redeemed_discount": discount,
-        "redemption_date": now_in_utc(),
-    }
-
-    if basket.discounts.count() > 0 and basket.basket_items.count() > 0:
-        found_better = False
-
-        for item in basket.basket_items.all():
-            test_price = discount.discount_product(item.product, basket.user)
-            # test_price is a unit price; discounted_price is the line total.
-            if (
-                test_price is not None
-                and item.discounted_price >= test_price * item.quantity
-            ):
-                found_better = True
-                break
-
-        if not found_better:
-            return DiscountApplication.NOT_BETTER
-
-    BasketDiscount.objects.update_or_create(
-        redeemed_by=basket.user,
-        redeemed_basket=basket,
-        defaults=defaults,
-        create_defaults=defaults,
-    )
-    return DiscountApplication.APPLIED
+        return DiscountApplication.APPLIED
 
 
 def create_verified_program_discount(program):
@@ -2290,6 +2964,104 @@ def create_verified_program_course_run_order(user, courserun, program):
     return courserun.enrollments.filter(user=user).get()
 
 
+def _is_course_run_paid_for(user, courserun, *, program_entitled):
+    """
+    Whether the learner holds a fulfilled order for the run that still counts.
+
+    An order counts unless it was made free by a program's internal discount
+    (a program entitlement). That one counts only if program_entitled is set or
+    the learner still holds a fulfilled program purchase that includes the
+    run's course, since refunding a program leaves those orders fulfilled.
+    """
+    paid_runs = PaidCourseRun.fulfilled_for(user, courserun)
+    if paid_runs.exclude(
+        order__discounts__redeemed_discount__redemption_type=REDEMPTION_TYPE_INTERNAL
+    ).exists():
+        return True
+    if not paid_runs.exists():
+        return False
+    if program_entitled:
+        return True
+    return any(
+        paid_program.program.courses_qset_recursive.filter(
+            id=courserun.course_id
+        ).exists()
+        for paid_program in PaidProgram.objects.filter(
+            user=user, order__state=OrderStatus.FULFILLED
+        ).select_related("program")
+    )
+
+
+def restore_paid_course_run_enrollment(user, courserun, *, program_entitled=False):
+    """
+    Restore the verified enrollment a learner already paid for.
+
+    A learner can hold a fulfilled order for a run while their enrollment in it
+    is no longer verified (e.g. it was set to audit). Checkout refuses a second
+    order for the run as a duplicate, so an upgrade would fail; this re-enrolls
+    them as verified against the existing order instead.
+
+    Nothing is restored when:
+    - the run can't be upgraded (e.g. its upgrade deadline has passed)
+    - the existing enrollment is inactive or deferred: a deferral keeps the
+      payment for a later run, and an inactive enrollment should go through
+      the normal enrollment checks
+    - the only order for the run came free with a program the learner no
+      longer holds: refunding a program leaves those orders fulfilled, so they
+      don't prove the run is still paid for
+
+    Args:
+    - user: The learner.
+    - courserun: The course run.
+    Kwargs:
+    - program_entitled: the caller has checked that the learner holds a
+      verified enrollment in a program that includes the run, so an order that
+      came free with a program counts as paid
+    Returns:
+    - CourseRunEnrollment, or None if there's nothing to restore
+    Raises:
+    - CountryBlockedError or ExportComplianceError if the enrollment is blocked
+    """
+    if (
+        not _is_course_run_paid_for(user, courserun, program_entitled=program_entitled)
+        or not courserun.is_upgradable
+    ):
+        return None
+
+    existing = CourseRunEnrollment.all_objects.filter(user=user, run=courserun).first()
+    if existing is not None and (
+        not existing.active or existing.change_status == ENROLL_CHANGE_STATUS_DEFERRED
+    ):
+        return None
+    if (
+        existing is not None
+        and existing.enrollment_mode == EDX_ENROLLMENT_VERIFIED_MODE
+    ):
+        # Nothing to restore; don't re-run the enrollment (edX call, email).
+        return existing
+
+    log.info(
+        "User %s already paid for %s; restoring the verified enrollment",
+        user.id,
+        courserun.courseware_id,
+    )
+    enrollments, _ = create_run_enrollments(
+        user,
+        [courserun],
+        mode=EDX_ENROLLMENT_VERIFIED_MODE,
+        keep_failed_enrollments=True,
+    )
+    if not enrollments:
+        return None
+    restored = enrollments[0]
+    if not restored.edx_enrolled and restored.edx_enrollment_retry_count:
+        # The edX call failed. The enrollment may have used up its repair
+        # retries while it was on audit, so give the verified sync a fresh start.
+        restored.edx_enrollment_retry_count = 0
+        restored.save(update_fields=["edx_enrollment_retry_count"])
+    return restored
+
+
 def create_verified_program_course_run_enrollment(request, courserun, program):
     """
     Create a verified course run enrollment in a course that is associated with
@@ -2330,20 +3102,32 @@ def create_verified_program_course_run_enrollment(request, courserun, program):
         request.user, courserun, program
     )
 
+    restored = restore_paid_course_run_enrollment(
+        request.user, courserun, program_entitled=True
+    )
+    if restored is not None:
+        return restored
+
     basket = establish_basket(request)
 
-    if basket.basket_items.count() > 0:
-        # Stuff in the basket - clear it out first.
-        basket.basket_items.all().delete()
-        basket.discounts.all().delete()
+    # Clearing the basket and adding the product is one change: if a hook
+    # refuses the product, the basket keeps what it had. Do it under the
+    # basket's lock, so a concurrent change to the basket can't land in between.
+    with transaction.atomic():
+        lock_basket(basket)
 
-    BasketItem.objects.create(basket=basket, product=product, quantity=1)
-    BasketDiscount.objects.create(
-        redemption_date=now_in_utc(),
-        redeemed_by=request.user,
-        redeemed_discount=discount,
-        redeemed_basket=basket,
-    )
+        if basket.basket_items.count() > 0:
+            # Stuff in the basket - clear it out first.
+            basket.basket_items.all().delete()
+            basket.discounts.all().delete()
+
+        add_product_to_basket(request, basket, product)
+        BasketDiscount.objects.create(
+            redemption_date=now_in_utc(),
+            redeemed_by=request.user,
+            redeemed_discount=discount,
+            redeemed_basket=basket,
+        )
 
     # Sync with HubSpot for CourseRun and Program products
     sync_hubspot_cart_add(

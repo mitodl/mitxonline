@@ -11,6 +11,7 @@ import {
   USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED,
   USER_MSG_TYPE_ENROLL_FAILED,
   USER_MSG_TYPE_ENROLLED,
+  USER_MSG_TYPE_LOCATION_CHANGED,
   USER_MSG_TYPE_PAYMENT_ERROR,
   USER_MSG_TYPE_PAYMENT_PENDING_PROCESSING,
   USER_MSG_TYPE_PROFILE_INCOMPLETE
@@ -101,6 +102,18 @@ describe("notifications API", () => {
         }),
         {
           text: 'We need a few more details about you before you can place your order. Please click "Place your order" again to provide them.',
+          type: "danger"
+        }
+      )
+    })
+
+    it("returns the correct message properties given a 'location changed' message cookie value", () => {
+      assert.deepEqual(
+        notificationsApi.parseStoredUserMessage({
+          type: USER_MSG_TYPE_LOCATION_CHANGED
+        }),
+        {
+          text: "The tax on your order has changed, for example because your location has changed. Please review your order before you continue.",
           type: "danger"
         }
       )
