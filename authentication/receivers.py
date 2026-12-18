@@ -1,16 +1,13 @@
-"""
-The APISIX Remote User Backend, with organization support.
-
-This should go in the ol-django app. It's here to make it easier to write.
-"""
+"""Receivers for the API gateway's signals"""
 
 import base64
 import binascii
 import json
 import logging
 
-from mitol.apigateway.api import decode_x_header
+from django.dispatch import receiver
 from mitol.apigateway.backends import ApisixRemoteUserBackend
+from mitol.apigateway.signals import user_synced
 
 from b2b.api import reconcile_user_orgs
 
@@ -84,34 +81,28 @@ def get_session_auth_time(request) -> int | None:
         return None
 
 
-class ApisixRemoteUserOrgBackend(ApisixRemoteUserBackend):
+@receiver(user_synced, sender=ApisixRemoteUserBackend)
+def reconcile_orgs_from_userinfo(
+    sender,  # noqa: ARG001
+    *,
+    request,
+    user,
+    decoded_headers,
+    **kwargs,  # noqa: ARG001
+):
     """
-    Updates the APISIX remote user backend to work with organizations.
+    Match the user's organizations to the ones in the gateway's userinfo.
 
-    We should get the organizations that the user belongs to in the APISIX
-    payload, so we should reconcile them (occasionally, maybe) when the user gets
-    here. SCIM should also take care of this but we won't necessarily have that
-    for local deployments.
+    SCIM should also take care of this, but local deployments won't necessarily
+    have it. This runs on every authenticated request, so reconcile_user_orgs
+    checks its cache before doing any work.
+
+    If this raises, the error is logged, the user stays logged in, and their
+    next request tries again.
     """
-
-    def configure_user(self, request, user, *args, created=True):
-        """Configure the user, then reconcile the orgs."""
-
-        user = super().configure_user(request, user, *args, created=created)
-
-        apisix_header = decode_x_header(request)
-
-        org_uuids = []
-
-        if apisix_header and "organization" in apisix_header:
-            org_uuids = [
-                apisix_header["organization"][org]["id"]
-                for org in apisix_header["organization"]
-            ]
-
-        # Task should check to see if it needs to run or not
-        reconcile_user_orgs(
-            user, org_uuids, session_auth_time=get_session_auth_time(request)
-        )
-
-        return user
+    organizations = decoded_headers.get("organization") or {}
+    reconcile_user_orgs(
+        user,
+        [org["id"] for org in organizations.values()],
+        session_auth_time=get_session_auth_time(request),
+    )

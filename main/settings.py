@@ -15,13 +15,12 @@ import dj_database_url
 from celery.schedules import crontab
 from django.conf import global_settings
 from django.core.exceptions import ImproperlyConfigured
-from mitol.apigateway.settings import *  # noqa: F403  # noqa: F403
+from mitol.apigateway.settings import *  # noqa: F403
 from mitol.common.envs import (
     get_bool,
     get_delimited_list,
     get_features,
     get_int,
-    get_list_literal,
     get_string,
     import_settings_modules,
 )
@@ -119,11 +118,6 @@ DEBUG = get_bool(
 )
 
 ALLOWED_HOSTS = ["*"]
-ALLOWED_REDIRECT_HOSTS = get_list_literal(
-    name="ALLOWED_REDIRECT_HOSTS",
-    default=[],
-    description="List of hosts allowed to redirect to after login",
-)
 
 CSRF_COOKIE_DOMAIN = get_string(
     name="CSRF_COOKIE_DOMAIN",
@@ -174,6 +168,9 @@ SESSION_COOKIE_NAME = get_string(
     default="mitxonline_sessionid",
     description="Name of the session cookie.",
 )
+
+# TLS ends at the gateway, which sets this header on every request.
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
 SECURE_SSL_REDIRECT = get_bool(
     name="MITX_ONLINE_SECURE_SSL_REDIRECT",
@@ -376,11 +373,6 @@ B2B_USER_LATEST_SESSION_CACHE_TIMEOUT = get_int(
     description="Seconds to keep the auth time of a user's most recent APISIX session, used to skip org reconciliation for older sessions",
 )
 
-MITXONLINE_NEW_USER_LOGIN_URL = get_string(
-    name="MITXONLINE_NEW_USER_LOGIN_URL",
-    default="http://mitxonline.odl.local:8013/create-profile",
-    description="URL to redirect new users to after login",
-)
 LOGIN_REDIRECT_URL = "/"
 LOGIN_URL = "gateway-login"
 LOGOUT_REDIRECT_URL = get_string(
@@ -460,18 +452,10 @@ ROBOTS_CACHE_TIMEOUT = get_int(
 )
 
 AUTHENTICATION_BACKENDS = (
-    "authentication.backends.apisix_remote_user_org.ApisixRemoteUserOrgBackend",
+    "mitol.apigateway.backends.ApisixRemoteUserBackend",
     "oauth2_provider.backends.OAuth2Backend",
+    # Also what authentication.api.create_user_session stores sessions under.
     "django.contrib.auth.backends.ModelBackend",
-)
-
-# Disable the OIDC button on the signin screen.
-# Doesn't actually disable OIDC login - you can still go to /login/ol-oidc/
-# (assuming OIDC is set up).
-EXPOSE_OIDC_LOGIN = get_bool(
-    name="EXPOSE_OIDC_LOGIN",
-    default=False,
-    description="Expose the OIDC login functionality.",
 )
 
 # These are used for logout.
@@ -1567,7 +1551,7 @@ SPECTACULAR_SETTINGS = open_spectacular_settings
 # but not use it and use Django's built-in users instead.
 MITOL_APIGATEWAY_DISABLE_MIDDLEWARE = get_bool(
     name="MITOL_APIGATEWAY_DISABLE_MIDDLEWARE",
-    default=True,
+    default=False,
     description="Disable middleware",
 )
 
@@ -1599,8 +1583,17 @@ MITOL_APIGATEWAY_USERINFO_MODEL_MAP = {
 
 # URL configuation
 
-# Set to the URL that APISIX uses for logout.
-MITOL_APIGATEWAY_LOGOUT_URL = "/logout/oidc"
+# The URL that APISIX uses for logout. Absolute, because the app is also served
+# under a prefix on MIT Learn's host, where /logout/oidc is Learn's.
+MITOL_APIGATEWAY_LOGOUT_URL = urljoin(SITE_BASE_URL, "/logout/oidc")
+
+MITOL_APIGATEWAY_DEFAULT_POST_LOGIN_DEST = "/dashboard"
+
+MITOL_APIGATEWAY_NEW_USER_LOGIN_URL = get_string(
+    name="MITXONLINE_NEW_USER_LOGIN_URL",
+    default="http://mitxonline.odl.local:8013/create-profile",
+    description="URL to redirect new users to after login",
+)
 
 # Set to the default URL the user should be sent to when logging out.
 # If there's no redirect URL specified otherwise, the user gets sent here.
@@ -1610,7 +1603,7 @@ MITOL_APIGATEWAY_DEFAULT_POST_LOGOUT_DEST = get_string(
     description="The URL to redirect to after logging out",
 )
 
-# Set to the list of hosts the app is allowed to redirect to.
+# Hosts, besides the request's own, that login and logout may redirect to.
 MITOL_APIGATEWAY_ALLOWED_REDIRECT_HOSTS = get_delimited_list(
     name="MITOL_APIGATEWAY_ALLOWED_REDIRECT_HOSTS",
     default=["localhost", "mitxonline.odl.local"],
