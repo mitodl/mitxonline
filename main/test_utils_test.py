@@ -36,6 +36,34 @@ def test_assert_drf_json_equall():
     assert_drf_json_equal([2], [2])
 
 
+@pytest.mark.parametrize("ignore_order", [True, False])
+@pytest.mark.parametrize(
+    ("obj1", "obj2"),
+    [
+        ({"a": 1}, {"a": 2}),
+        ({"a": 1}, {"a": 1, "b": 2}),
+        ({"a": [{"b": 1}, {"b": 2}]}, {"a": [{"b": 1}, {"b": 3}]}),
+        (2, "2"),
+        # deepdiff 8 reported these as equal unless ignore_order was set
+        ([True], [1]),
+        ([1.0], [1]),
+    ],
+)
+def test_assert_drf_json_equal_fails_on_difference(obj1, obj2, ignore_order):
+    """assert_drf_json_equal must fail the test when the values differ"""
+    with pytest.raises(pytest.fail.Exception, match="Values differ"):
+        assert_drf_json_equal(obj1, obj2, ignore_order=ignore_order)
+
+
+def test_assert_drf_json_equal_ignore_order():
+    """List order only matters when ignore_order is False"""
+    nested = {"a": [{"b": 1}, {"b": 2}]}
+    reordered = {"a": [{"b": 2}, {"b": 1}]}
+    assert_drf_json_equal(nested, reordered, ignore_order=True)
+    with pytest.raises(pytest.fail.Exception, match="Values differ"):
+        assert_drf_json_equal(nested, reordered)
+
+
 @pytest.mark.parametrize(
     "content,expected_content,expected_json",  # noqa: PT006
     [
