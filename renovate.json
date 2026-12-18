@@ -24,6 +24,18 @@
       "matchDatasources": ["docker"],
       "matchPackageNames": ["postgres"],
       "allowedVersions": "/^15\\.\\d+$/"
+    },
+    {
+      "description": "Stay on the Keycloak series ol-infrastructure deploys. Move this together with KEYCLOAK_VERSION in ol-infrastructure.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["quay.io/keycloak/keycloak"],
+      "allowedVersions": "/^26\\.8\\.\\d+$/"
+    },
+    {
+      "description": "Stay on the APISIX series ol-infrastructure deploys. Move this together with APISIX_CHART_VERSION in ol-infrastructure.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["apache/apisix"],
+      "allowedVersions": "/^3\\.21\\.\\d+-ubuntu$/"
     }
   ]
 }
