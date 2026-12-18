@@ -118,6 +118,8 @@ dev = [
     "pytest-split>=0.9,<1",
     "datamodel-code-generator[http]>=0.72.4",
 ]
+# scripts/test/smoke_bundles.py, against the production image.
+browser-smoke = ["playwright>=1.55,<2"]
 docs = [
     "insipid-sphinx-theme>=0.4.4,<0.5",
     "myst-parser>=5.0.0,<6",
