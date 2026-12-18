@@ -2,6 +2,7 @@ import json
 import ssl
 from collections import Counter
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pymysql
 from django.conf import settings
@@ -30,8 +31,9 @@ from courses.models import (
 )
 from ecommerce.api import fulfill_completed_order
 from ecommerce.constants import (
-    PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
-    REDEMPTION_TYPE_UNLIMITED,
+    DISCOUNT_TYPE_FIXED_PRICE,
+    PAYMENT_TYPE_LEGACY,
+    REDEMPTION_TYPE_INTERNAL,
     ZERO_PAYMENT_DATA,
 )
 from ecommerce.models import Discount, Order, OrderStatus, PendingOrder, Product
@@ -1404,36 +1406,45 @@ class Command(BaseCommand):
             )
 
     @staticmethod
-    def _migration_discount(options):
-        discount_code = options.get("discount_code")
-        discount = (
-            discount_code
-            and Discount.objects.filter(discount_code=discount_code)
-            .exclude(payment_type=PAYMENT_TYPE_FINANCIAL_ASSISTANCE)
-            .first()
+    def _paid_amount_discount(platform, amount):
+        code = f"{platform}-paid-{amount}"
+        # Internal, so no learner can redeem the code
+        discount, _ = Discount.objects.get_or_create(
+            discount_code=code,
+            defaults={
+                "amount": amount,
+                "discount_type": DISCOUNT_TYPE_FIXED_PRICE,
+                "redemption_type": REDEMPTION_TYPE_INTERNAL,
+                "payment_type": PAYMENT_TYPE_LEGACY,
+            },
         )
-        if not discount:
-            msg = f"--platform {options['platform']} needs an existing --discount-code"
-            raise CommandError(msg)
-        # The order path applies a code without the redemption checks, so a
-        # limited code would be used up by the migrated orders.
-        problems = [
-            problem
-            for problem, applies in [
-                (
-                    f"redemption type is {discount.redemption_type}, not unlimited",
-                    discount.redemption_type != REDEMPTION_TYPE_UNLIMITED,
-                ),
-                ("it has max redemptions", bool(discount.max_redemptions)),
-                ("it belongs to a B2B contract", discount.b2b_contract_id is not None),
-                ("it is not valid now", not discount.valid_now()),
-            ]
-            if applies
-        ]
-        if problems:
-            msg = f"Discount code {discount_code} cannot be used: {', '.join(problems)}"
-            raise CommandError(msg)
+        if (
+            discount.discount_type != DISCOUNT_TYPE_FIXED_PRICE
+            or discount.amount != amount
+        ):
+            msg = f"discount code {code} exists and is not a fixed price of {amount}"
+            raise ValueError(msg)
         return discount
+
+    def _create_paid_order(self, user, product, amount_paid, platform):
+        if amount_paid is None:
+            msg = f"the row has no {platform} order"
+            raise ValueError(msg)
+        amount = Decimal(amount_paid).quantize(Decimal("0.01"))
+        discount = (
+            None
+            if amount == product.price
+            else self._paid_amount_discount(platform, amount)
+        )
+        order = PendingOrder.create_from_product(product, user, discount=discount)
+        # A fixed price above the product price does not apply
+        if order.total_price_paid != amount:
+            msg = (
+                f"the order total is {order.total_price_paid}, "
+                f"not the {amount} paid on {platform}"
+            )
+            raise ValueError(msg)
+        return order
 
     def _migrate_enrollments(self, conn, options):  # noqa: C901, PLR0915
         """
@@ -1454,13 +1465,11 @@ class Command(BaseCommand):
             "WHERE user_mitxonline_id IS NOT NULL AND courserun_id IS NOT NULL "
             "AND courseruncertificate_created_on IS NULL"
         )
-        code_discount = None
         if source_filter:
             query += (
                 f" AND {source_filter} AND migration_status = 'new'"
                 " AND courserunenrollment_is_active = true"
             )
-            code_discount = self._migration_discount(options)
         courserun_filter, params = self._courserun_filter(options)
         if courserun_filter:
             query += f" AND {courserun_filter}"
@@ -1630,12 +1639,6 @@ class Command(BaseCommand):
                             object_id=row["courserun_id"],
                         ).first()
                     )
-                    discount = (
-                        code_discount
-                        if source_filter
-                        else discounts.get(row.get("discount_id"))
-                    )
-
                     if not all([user, product]):
                         missing = [
                             name
@@ -1650,12 +1653,20 @@ class Command(BaseCommand):
                         continue
 
                     with transaction.atomic():
-                        order = PendingOrder.create_from_product(
-                            product, user, discount=discount
+                        order = (
+                            self._create_paid_order(
+                                user,
+                                product,
+                                row.get("order_total_price_paid"),
+                                options["platform"],
+                            )
+                            if source_filter
+                            else PendingOrder.create_from_product(
+                                product,
+                                user,
+                                discount=discounts.get(row.get("discount_id")),
+                            )
                         )
-                        if code_discount and order.total_price_paid:
-                            msg = f"the order total is {order.total_price_paid}, not 0"
-                            raise ValueError(msg)  # noqa: TRY301
                         fulfill_completed_order(
                             order,
                             payment_data=ZERO_PAYMENT_DATA,
@@ -1696,12 +1707,11 @@ class Command(BaseCommand):
         """
         batch_size = options.get("batch_size", 1000)
         dry_run = bool(options.get("dry_run"))
-        discount = self._migration_discount(options)
 
         # An upgraded enrollment gives access to the program's verified runs, so a
         # program run that has ended, or has no end date, gets no order. The dates are ISO 8601 strings.
         query = (
-            "SELECT user_mitxonline_id, program_id "  # noqa: S608
+            "SELECT user_mitxonline_id, program_id, order_total_price_paid "  # noqa: S608
             f"FROM {_warehouse_table(PROGRAM_ENROLLMENTS_TABLE)} "
             f"WHERE source = '{options['platform']}' "
             "AND user_mitxonline_id IS NOT NULL AND program_id IS NOT NULL "
@@ -1716,8 +1726,8 @@ class Command(BaseCommand):
         totals = Counter()
 
         while results := cur.fetchmany(batch_size):
-            user_ids = {user_id for user_id, _ in results}
-            program_ids = {program_id for _, program_id in results}
+            user_ids = {row[0] for row in results}
+            program_ids = {row[1] for row in results}
             users = User.objects.in_bulk(user_ids)
             products = {
                 product.object_id: product
@@ -1734,7 +1744,7 @@ class Command(BaseCommand):
                 ).values_list("purchaser_id", "lines__purchased_object_id")
             )
 
-            for user_id, program_id in results:
+            for user_id, program_id, amount_paid in results:
                 if (user_id, program_id) in ordered:
                     totals["skipped"] += 1
                     continue
@@ -1742,7 +1752,8 @@ class Command(BaseCommand):
                     self._create_program_order(
                         users.get(user_id),
                         products.get(program_id),
-                        discount,
+                        amount_paid,
+                        options["platform"],
                         dry_run=dry_run,
                     )
                 except Exception as e:  # noqa: BLE001
@@ -1772,18 +1783,16 @@ class Command(BaseCommand):
             msg = f"{totals['failed']} orders failed"
             raise CommandError(msg)
 
-    @staticmethod
-    def _create_program_order(user, product, discount, *, dry_run=False):
+    def _create_program_order(
+        self, user, product, amount_paid, platform, *, dry_run=False
+    ):
         if not user or not product:
             msg = f"missing {'user' if not user else 'active product'}"
             raise ValueError(msg)
         if dry_run:
             return
         with transaction.atomic():
-            order = PendingOrder.create_from_product(product, user, discount=discount)
-            if order.total_price_paid:
-                msg = f"the order total is {order.total_price_paid}, not 0"
-                raise ValueError(msg)
+            order = self._create_paid_order(user, product, amount_paid, platform)
             # already_enrolled only stops the receipt email
             fulfill_completed_order(
                 order, payment_data=ZERO_PAYMENT_DATA, already_enrolled=True
@@ -1836,15 +1845,6 @@ class Command(BaseCommand):
             "--courserun-readable-ids",
             type=str,
             help="Comma-separated list of course run readable IDs to migrate",
-        )
-        parser.add_argument(
-            "--discount-code",
-            type=str,
-            help=(
-                "Required for future_course_enrollments and future_program_enrollments "
-                "of a platform other than edxorg: "
-                "the discount code that covers the price already paid there"
-            ),
         )
         parser.add_argument(
             "--platform",
