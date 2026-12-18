@@ -7,15 +7,22 @@ fulfilled order, for learners who hold a fulfilled purchase of a program that
 includes the run's course, and gives each one the same fulfilled $0 order that
 redeems the program's internal discount that a new upgrade now gets.
 
+Only the order is created. The learner's existing enrollment is left as it is:
+no edX call, no enrollment email, and no country-block or export-compliance
+check, since the learner was already enrolled and verified.
+
 Enrollments tied to a B2B contract are skipped. Runs with no active product
-can't be ordered and are reported as failures. Without --commit this only
-reports what it would do.
+can't be ordered and are reported as failures, and the command exits non-zero
+if any order failed. Each enrollment is locked and rechecked before its order is
+made, so overlapping runs don't create duplicate orders. Without --commit this
+only reports what it would do.
 """
 
 import logging
 from collections import Counter
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
 from django.db.models import Exists, OuterRef
 
 from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
@@ -32,6 +39,41 @@ from openedx.constants import EDX_ENROLLMENT_VERIFIED_MODE
 log = logging.getLogger(__name__)
 
 
+def _create_order_if_still_unordered(enrollment, program):
+    """
+    Create the order for an enrollment, unless it no longer needs one.
+
+    The scan that found the enrollment is only candidate discovery. This locks
+    the enrollment row and rechecks, in the transaction that creates the order,
+    so an overlapping run that got there first makes this one skip.
+
+    Returns:
+        bool: True if an order was created, False if it was skipped
+    """
+    with transaction.atomic():
+        still_eligible = (
+            CourseRunEnrollment.objects.select_for_update()
+            .filter(
+                pk=enrollment.pk,
+                enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+                active=True,
+                b2b_contract__isnull=True,
+            )
+            .exists()
+        )
+        if (
+            not still_eligible
+            or PaidCourseRun.fulfilled_for(
+                enrollment.user_id, enrollment.run_id
+            ).exists()
+        ):
+            return False
+        create_verified_program_course_run_order(
+            enrollment.user, enrollment.run, program, order_only=True
+        )
+    return True
+
+
 def get_unordered_program_run_enrollments():
     """
     Return (enrollment, program) pairs for verified run enrollments that came
@@ -40,10 +82,8 @@ def get_unordered_program_run_enrollments():
     Returns:
         list of (CourseRunEnrollment, Program)
     """
-    fulfilled_run_order = PaidCourseRun.objects.filter(
-        user_id=OuterRef("user_id"),
-        course_run_id=OuterRef("run_id"),
-        order__state=OrderStatus.FULFILLED,
+    fulfilled_run_order = PaidCourseRun.fulfilled_for(
+        OuterRef("user_id"), OuterRef("run_id")
     )
 
     enrollments = (
@@ -111,23 +151,29 @@ class Command(BaseCommand):
                 self.stdout.write(f"Would create order: {label}")
                 continue
             try:
-                create_verified_program_course_run_order(
-                    enrollment.user, enrollment.run, program
-                )
+                created = _create_order_if_still_unordered(enrollment, program)
             except Exception:
                 log.exception("Could not create order: %s", label)
                 self.stderr.write(f"Failed: {label}")
                 results["failed"] += 1
             else:
-                self.stdout.write(f"Created order: {label}")
-                results["created"] += 1
+                if created:
+                    self.stdout.write(f"Created order: {label}")
+                    results["created"] += 1
+                else:
+                    self.stdout.write(f"Skipped, no longer needs an order: {label}")
+                    results["skipped"] += 1
 
         if commit:
-            self.stdout.write(
-                self.style.SUCCESS(
-                    f"Created {results['created']} orders, {results['failed']} failed."
-                )
+            summary = (
+                f"Created {results['created']} orders, "
+                f"{results['skipped']} skipped, {results['failed']} failed."
             )
+            if results["failed"]:
+                self.stdout.write(summary)
+                msg = f"{results['failed']} orders could not be created."
+                raise CommandError(msg)
+            self.stdout.write(self.style.SUCCESS(summary))
         else:
             self.stdout.write(
                 self.style.SUCCESS(

@@ -650,16 +650,22 @@ def _apply_user_discounts_to_basket(basket, user):
     return
 
 
-def fulfill_completed_order(
+def fulfill_completed_order(  # noqa: PLR0913
     order,
     payment_data,
     basket=None,
     already_enrolled=False,  # noqa: FBT002
     skip_receipt=False,  # noqa: FBT002
+    skip_fulfillment=False,  # noqa: FBT002
 ):
     order_flow = order.get_object_flow()
+    # Only passed when set, so the usual call to fulfill() is unchanged
+    extra = {"skip_fulfillment": True} if skip_fulfillment else {}
     order_flow.fulfill(
-        payment_data, already_enrolled=already_enrolled, skip_receipt=skip_receipt
+        payment_data,
+        already_enrolled=already_enrolled,
+        skip_receipt=skip_receipt,
+        **extra,
     )
     sync_hubspot_deal(order)
 
@@ -2454,7 +2460,9 @@ def _get_verified_program_course_run_product_and_discount(user, courserun, progr
     return product, discount
 
 
-def create_verified_program_course_run_order(user, courserun, program):
+def create_verified_program_course_run_order(
+    user, courserun, program, *, order_only=False
+):
     """
     Create a verified course run enrollment, backed by a zero-value order, for
     a learner with an upgraded enrollment in the program.
@@ -2468,10 +2476,18 @@ def create_verified_program_course_run_order(user, courserun, program):
     Fulfilling the order runs the usual line hooks, which create the verified
     enrollment and the PaidCourseRun.
 
+    With order_only, the line hooks are skipped and the learner's existing
+    enrollment is left untouched: no edX call, no enrollment email, and none of
+    the country-block or export-compliance checks. The order is fulfilled and
+    the PaidCourseRun recorded directly. This is for giving an enrollment that
+    is already verified the order it should have had.
+
     Args:
     - user: The learner.
     - courserun: The course run to purchase.
     - program: The program to use.
+    - order_only: Only create the order and PaidCourseRun; the learner must
+      already have an enrollment in the run.
     Returns:
     - CourseRunEnrollment
     Raises:
@@ -2500,13 +2516,21 @@ def create_verified_program_course_run_order(user, courserun, program):
             raise VerifiedProgramInvalidOrderError(msg)
 
         fulfill_completed_order(
-            order, payment_data=ZERO_PAYMENT_DATA, skip_receipt=True
+            order,
+            payment_data=ZERO_PAYMENT_DATA,
+            skip_receipt=True,
+            skip_fulfillment=order_only,
         )
 
         order.refresh_from_db()
         if order.state != OrderStatus.FULFILLED:
             msg = f"Order {order.reference_number} for {user} was not fulfilled"
             raise VerifiedProgramInvalidOrderError(msg)
+
+        if order_only:
+            PaidCourseRun.objects.get_or_create(
+                user=user, course_run=courserun, order=order
+            )
 
     return courserun.enrollments.filter(user=user).get()
 

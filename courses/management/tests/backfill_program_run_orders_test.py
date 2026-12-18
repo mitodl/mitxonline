@@ -3,7 +3,7 @@
 from io import StringIO
 
 import pytest
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 
 from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.factories import (
@@ -84,12 +84,12 @@ def test_backfill_program_run_orders(mocker):
     assert "1 enrollments need orders" in _run(commit=False)
     mock_create.assert_not_called()
 
-    assert "Created 1 orders, 0 failed" in _run(commit=True)
-    mock_create.assert_called_once_with(target.user, run, program)
+    assert "Created 1 orders, 0 skipped, 0 failed" in _run(commit=True)
+    mock_create.assert_called_once_with(target.user, run, program, order_only=True)
 
 
 def test_backfill_program_run_orders_reports_failures(mocker):
-    """A run that can't be ordered is counted as a failure, not fatal."""
+    """A run that can't be ordered is reported, doesn't stop the rest, and fails the command."""
     mocker.patch(
         f"{MODULE}.create_verified_program_course_run_order",
         side_effect=ValueError("no product"),
@@ -102,4 +102,37 @@ def test_backfill_program_run_orders_reports_failures(mocker):
         user=user, run=run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
     )
 
-    assert "Created 0 orders, 1 failed" in _run(commit=True)
+    out = StringIO()
+    with pytest.raises(CommandError, match="1 orders could not be created"):
+        call_command("backfill_program_run_orders", commit=True, stdout=out)
+    assert "Created 0 orders, 0 skipped, 1 failed" in out.getvalue()
+
+
+@pytest.mark.parametrize("change", ["fulfilled_order", "deactivated"])
+def test_backfill_program_run_orders_rechecks_before_creating(mocker, change):
+    """An enrollment that stops needing an order after the scan is skipped."""
+    mock_create = mocker.patch(f"{MODULE}.create_verified_program_course_run_order")
+    program = ProgramFactory.create()
+    run = CourseRunFactory.create()
+    program.add_requirement(run.course)
+    user = _purchased_program_learner(program)
+    enrollment = CourseRunEnrollmentFactory.create(
+        user=user, run=run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+    )
+    # Stand in for an overlapping run that changes things after the scan
+    mocker.patch(
+        f"{MODULE}.get_unordered_program_run_enrollments",
+        return_value=[(enrollment, program)],
+    )
+    if change == "fulfilled_order":
+        PaidCourseRun.objects.create(
+            user=user,
+            course_run=run,
+            order=OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED),
+        )
+    else:
+        enrollment.active = False
+        enrollment.save()
+
+    assert "Created 0 orders, 1 skipped, 0 failed" in _run(commit=True)
+    mock_create.assert_not_called()
