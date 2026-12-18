@@ -11,7 +11,6 @@ dependencies = [
     "bleach>=6.0.0,<7",
     "boto3>=1.16.63,<2",
     "celery[redis]>=5.2.2,<6",
-    "celery-redbeat>=2.0.0,<3",
     "click>=8.1,!=8.2.0",
     "deepdiff>=8.0.0,<9",
     "dj-database-url>=0.5.0,<0.6",
