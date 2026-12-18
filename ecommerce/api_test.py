@@ -40,6 +40,8 @@ from zeal import zeal_context
 from b2b.constants import CONTRACT_MEMBERSHIP_CODE
 from b2b.factories import ContractPageFactory
 from compliance.exceptions import ExportComplianceDataError
+from compliance.factories import ExportComplianceLogFactory
+from compliance.models import ExportComplianceDecision, ExportComplianceLog
 from courses.constants import (
     ENROLL_CHANGE_STATUS_REFUNDED,
     PROGRAM_ENROLLMENT_UPGRADE_MODE,
@@ -209,6 +211,7 @@ from location.constants import (
 )
 from location.dataclasses import UserCalculatedLocation
 from location.factories import LocationFlagFactory
+from main import features
 from main.constants import (
     USER_MSG_TYPE_LOCATION_CHANGED,
     USER_MSG_TYPE_PAYMENT_ERROR,
@@ -1109,6 +1112,43 @@ def test_downgrade_learner_from_order_downgrades_active_enrollment(mocker, user)
     assert kwargs["runs"] == [enrollment.run]
     assert kwargs["mode"] == EDX_ENROLLMENT_AUDIT_MODE
     assert kwargs["change_status"] == ENROLL_CHANGE_STATUS_REFUNDED
+
+
+@pytest.mark.parametrize(
+    "compliance_decision",
+    [ExportComplianceDecision.DECLINED, ExportComplianceDecision.INVALID_REQUEST],
+)
+def test_downgrade_learner_from_order_skips_export_compliance(
+    settings, mocker, user, compliance_decision
+):
+    """
+    A refund (e.g. from the refunds Google Sheet) downgrades the learner to
+    audit whatever is on file for export compliance, without running a check
+    or recording a result, so their next self-service enrollment is screened.
+    """
+    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
+    order = OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED)
+    with reversion.create_revision():
+        product = ProductFactory.create()
+    version = Version.objects.get_for_object(product).first()
+    enrollment = CourseRunEnrollmentFactory.create(
+        user=user, active=True, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+    )
+    LineFactory.create(
+        order=order, purchased_object=enrollment.run, product_version=version
+    )
+    ExportComplianceLogFactory.create(user=user, decision=compliance_decision)
+    patched_verify = mocker.patch("courses.api.verify_user_with_exports")
+    mocker.patch("courses.api.enroll_in_edx_course_runs")
+
+    downgrade_learner_from_order(order_id=order.id)
+
+    patched_verify.assert_not_called()
+    enrollment.refresh_from_db()
+    assert enrollment.active is True
+    assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    assert enrollment.change_status == ENROLL_CHANGE_STATUS_REFUNDED
+    assert ExportComplianceLog.objects.filter(user=user).count() == 1
 
 
 def test_downgrade_learner_from_order_unenrolls_when_no_audit_track(mocker, user):

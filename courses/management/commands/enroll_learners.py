@@ -21,26 +21,32 @@ By default, the command runs in dry-run mode (preview only). Use --commit to app
 5. Keep local enrollment records even if edX enrollment fails:
 ./manage.py enroll_learners --csv=learners.csv --run=course-v1:MITxT+14.310Fx+2T2026 --commit -k
 
-6. Skip the export compliance check for these enrollments:
-./manage.py enroll_learners --csv=learners.csv --run=course-v1:MITxT+14.310Fx+2T2026 --commit --skip-compliance-check
-
-7. Enroll without sending the enrollment confirmation email:
+6. Enroll without sending the enrollment confirmation email:
 ./manage.py enroll_learners --csv=learners.csv --run=course-v1:MITxT+14.310Fx+2T2026 --commit --skip-enrollment-emails
 
 Note: creating an enrollment via this command runs the normal enrollment business
 logic (courses.api.create_run_enrollments), so it will also enroll the learner in
 edX and, unless --skip-enrollment-emails is given, send them the standard
-enrollment confirmation email. This command only ever creates free "audit"
+enrollment confirmation email. Like every operator-run management command, it
+skips the live export compliance check; the learner is screened at their next
+self-service enrollment. A learner with an unresolved DECLINED result is still
+refused (their row fails, the rest carry on, and the dry run lists them) until
+they're manually approved in the ExportComplianceLog admin. This command only ever creates free "audit"
 enrollments (it never creates an Order/Product, so a paid "verified"
 enrollment isn't possible here) -- use the site's normal purchase flow, or
 `create_verified_enrollment`, for paid enrollments.
 """
 
+import argparse
 import csv
 
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 
+from courses.api import (
+    get_blocking_export_compliance_decline,
+    skip_export_compliance_check,
+)
 from courses.management.utils import bulk_enroll_learners
 from courses.models import CourseRun
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE
@@ -85,12 +91,13 @@ class Command(BaseCommand):
             dest="keep_failed_enrollments",
             help="Keep local enrollment records even if edX enrollment fails",
         )
+        # The export compliance check is always skipped now; the flag is still
+        # accepted so existing runbooks and scripts keep working.
         parser.add_argument(
             "--skip-compliance-check",
             action="store_true",
             dest="skip_compliance_check",
-            help="Skip the export compliance check for these enrollments. "
-            "Each bypassed enrollment attempt is logged.",
+            help=argparse.SUPPRESS,
         )
         parser.add_argument(
             "--skip-enrollment-emails",
@@ -182,6 +189,7 @@ class Command(BaseCommand):
         """Preview which enrollments would be created without making changes."""
         succeeded = 0
         skipped = 0
+        blocked = 0
         run_cache = {}
 
         for user_identifier, cw_id in entries:
@@ -204,6 +212,17 @@ class Command(BaseCommand):
                 skipped += 1
                 continue
 
+            decline = get_blocking_export_compliance_decline(user)
+            if decline is not None:
+                self.stderr.write(
+                    self.style.ERROR(
+                        f"BLOCKED: {user.email} has an unresolved export compliance "
+                        f"decline (ExportComplianceLog id={decline.id})"
+                    )
+                )
+                blocked += 1
+                continue
+
             self.stdout.write(
                 f"  Would enroll: {user.email} in {cw_id} (mode={EDX_ENROLLMENT_AUDIT_MODE})"
             )
@@ -212,7 +231,8 @@ class Command(BaseCommand):
         self.stdout.write("")
         self.stdout.write(
             self.style.SUCCESS(
-                f"Summary: {succeeded} would be enrolled, {skipped} skipped"
+                f"Summary: {succeeded} would be enrolled, {blocked} blocked, "
+                f"{skipped} skipped"
             )
         )
         if succeeded > 0:
@@ -241,13 +261,13 @@ class Command(BaseCommand):
 
         return entries
 
+    @skip_export_compliance_check(block_unresolved_decline=True)
     def handle(self, *args, **options):  # noqa: ARG002
         """Handle command execution"""
         csv_path = options.get("csv")
         users_str = options.get("users")
         courseware_id = options.get("run")
         keep_failed = options.get("keep_failed_enrollments")
-        skip_compliance_check = options.get("skip_compliance_check")
         skip_enrollment_emails = options.get("skip_enrollment_emails")
         commit = options.get("commit")
 
@@ -263,18 +283,10 @@ class Command(BaseCommand):
             self._dry_run(entries)
             return
 
-        if skip_compliance_check:
-            self.stderr.write(
-                self.style.WARNING(
-                    "Export compliance checks will be SKIPPED for these enrollments."
-                )
-            )
-
         summary = bulk_enroll_learners(
             entries,
             mode=EDX_ENROLLMENT_AUDIT_MODE,
             keep_failed_enrollments=keep_failed,
-            skip_compliance_check=skip_compliance_check,
             skip_enrollment_emails=skip_enrollment_emails,
         )
 

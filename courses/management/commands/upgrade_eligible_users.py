@@ -14,7 +14,8 @@ import csv
 from django.conf import settings
 from django.core.management import BaseCommand
 
-from courses.api import create_run_enrollments
+from compliance.exceptions import ExportComplianceError
+from courses.api import create_run_enrollments, skip_export_compliance_check
 from courses.exceptions import CountryBlockedError
 from courses.models import CourseRun, CourseRunEnrollment
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
@@ -35,6 +36,7 @@ class Command(BaseCommand):
             help="Input file. See documentation for file format.",
         )
 
+    @skip_export_compliance_check(block_unresolved_decline=True)
     def handle(self, *args, **kwargs):  # pylint: disable=unused-argument  # noqa: ARG002
         upgrade_count = 0
         users_no_enrollment = []
@@ -111,6 +113,14 @@ class Command(BaseCommand):
             self.stdout.write(
                 self.style.ERROR(
                     f"Enrollment for user {user} is blocked due to country restrictions."
+                )
+            )
+            return None
+        except ExportComplianceError:
+            self.stdout.write(
+                self.style.ERROR(
+                    f"Enrollment for user {user} is blocked by an unresolved "
+                    "export compliance decline."
                 )
             )
             return None

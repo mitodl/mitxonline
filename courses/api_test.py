@@ -52,7 +52,9 @@ from courses.api import (
     VERIFIABLE_CREDENTIAL_STATUS_ENABLED,
     VERIFIABLE_CREDENTIAL_STATUS_NO_CRITERIA,
     ProgramCertificateSkipReason,
+    _export_compliance_check_skipped,
     _has_earned_program_cert,
+    _unresolved_decline_blocks_skipped_check,
     check_course_modes,
     check_enrollment_eligibility,
     create_local_enrollment,
@@ -82,6 +84,7 @@ from courses.api import (
     reconcile_verified_program_enrollments,
     rerun_course_run,
     revoke_program_certificates_if_requirements_unmet,
+    skip_export_compliance_check,
     summarize_verifiable_credential_certificate_statuses,
     sync_course_mode,
     sync_course_runs,
@@ -1451,6 +1454,42 @@ class TestDowngradeProgramEnrollmentAndVerifiedRuns:
             EDX_ENROLLMENT_AUDIT_MODE
         )
 
+    def test_run_downgrade_skips_export_compliance_check(
+        self, settings, mocker, program_setup
+    ):
+        """
+        A declined export check doesn't block downgrading the program's
+        verified course-run enrollments either.
+        """
+        settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
+        run_enrollment = CourseRunEnrollmentFactory.create(
+            user=program_setup.user,
+            run=program_setup.run,
+            enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE,
+            active=True,
+        )
+        self._paid_course_run(
+            program_setup.user,
+            program_setup.run,
+            total_price_paid=Decimal("0.00"),
+            discount_code=f"{program_setup.program.readable_id}-{uuid4()}",
+        )
+        ExportComplianceLogFactory.create(
+            user=program_setup.user, decision=ExportComplianceDecision.DECLINED
+        )
+        mocker.patch("courses.api.enroll_in_edx_course_runs")
+        mocker.patch("courses.api.mail_api.send_course_run_enrollment_email")
+        patched_verify = mocker.patch("courses.api.verify_user_with_exports")
+
+        _, downgraded_runs = downgrade_program_enrollment_and_verified_runs(
+            program_setup.user, program_setup.program
+        )
+
+        patched_verify.assert_not_called()
+        assert downgraded_runs == [run_enrollment]
+        run_enrollment.refresh_from_db()
+        assert run_enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+
     def test_downgrades_zero_value_verified_run_enrollment(
         self, mocker, django_capture_on_commit_callbacks, program_setup
     ):
@@ -2105,6 +2144,92 @@ def test_create_run_enrollments_skips_exports_check_when_requested(
     )
 
 
+def test_skip_export_compliance_check_context(settings, mocker, caplog, user):
+    """
+    Inside skip_export_compliance_check(), run and program enrollments skip the
+    check and log it. Afterwards, the check runs again.
+    """
+    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
+    run, other_run = CourseRunFactory.create_batch(2)
+    program = ProgramFactory.create()
+    patched_verify = mocker.patch(
+        "courses.api.verify_user_with_exports",
+        return_value=ExportComplianceResult(
+            decision="REJECT", reason_code=102, request_id="req-123", raw={}
+        ),
+    )
+    mocker.patch("courses.api.enroll_in_edx_course_runs")
+    mocker.patch("courses.tasks.subscribe_edx_course_emails.delay")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="courses.api"),
+        skip_export_compliance_check(),
+    ):
+        run_enrollments, _ = create_run_enrollments(
+            user, [run], mode=EDX_ENROLLMENT_AUDIT_MODE
+        )
+        program_enrollments = create_program_enrollments(user, [program])
+
+    patched_verify.assert_not_called()
+    assert len(run_enrollments) == 1
+    assert len(program_enrollments) == 1
+    assert (
+        f"Skipping export compliance check for user={user.id} courseware_object={run}"
+        in caplog.messages
+    )
+
+    with pytest.raises(ExportComplianceError):
+        create_run_enrollments(user, [other_run], mode=EDX_ENROLLMENT_AUDIT_MODE)
+    patched_verify.assert_called_once()
+
+
+def test_skip_export_compliance_check_resets_after_error():
+    """The skip ends with the block, even when the block raises."""
+    with pytest.raises(RuntimeError), skip_export_compliance_check():
+        raise RuntimeError
+
+    assert _export_compliance_check_skipped.get() is False
+    assert _unresolved_decline_blocks_skipped_check.get() is False
+
+
+@pytest.mark.parametrize("block_unresolved_decline", [True, False])
+def test_skip_export_compliance_check_unresolved_decline(
+    settings, mocker, user, block_unresolved_decline
+):
+    """
+    With block_unresolved_decline, an unresolved DECLINED still blocks run and
+    program enrollments, from the stored log and without calling CyberSource.
+    """
+    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
+    decline = ExportComplianceLogFactory.create(
+        user=user, decision=ExportComplianceDecision.DECLINED, reason_code="DECL"
+    )
+    run = CourseRunFactory.create()
+    program = ProgramFactory.create()
+    patched_verify = mocker.patch("courses.api.verify_user_with_exports")
+    mocker.patch("courses.api.enroll_in_edx_course_runs")
+    mocker.patch("courses.tasks.subscribe_edx_course_emails.delay")
+
+    with skip_export_compliance_check(
+        block_unresolved_decline=block_unresolved_decline
+    ):
+        if block_unresolved_decline:
+            with pytest.raises(ExportComplianceError) as exc_info:
+                create_run_enrollments(user, [run], mode=EDX_ENROLLMENT_AUDIT_MODE)
+            assert exc_info.value.decision == decline.decision
+            assert exc_info.value.reason_code == "DECL"
+            with pytest.raises(ExportComplianceError):
+                create_program_enrollments(user, [program])
+        else:
+            create_run_enrollments(user, [run], mode=EDX_ENROLLMENT_AUDIT_MODE)
+            create_program_enrollments(user, [program])
+
+    patched_verify.assert_not_called()
+    assert CourseRunEnrollment.objects.filter(user=user, run=run).exists() is (
+        not block_unresolved_decline
+    )
+
+
 def test_create_run_enrollments_skip_enrollment_emails(
     mocker, user, django_capture_on_commit_callbacks
 ):
@@ -2687,6 +2812,67 @@ def test_defer_enrollment_without_target_ignores_prior_decline(
     assert deferred_enrollment.change_status == (
         ENROLL_CHANGE_STATUS_DEFERRED if active else None
     )
+
+
+def _screenable_user(user):
+    """Give the user a complete legal address, so a live export check can run."""
+    user.legal_address.country = "US"
+    user.legal_address.street_address_1 = "77 Massachusetts Ave"
+    user.legal_address.city = "Cambridge"
+    user.legal_address.state = "US-MA"
+    user.legal_address.postal_code = "02139"
+    user.legal_address.save()
+    return user
+
+
+def _mock_cybersource_decline(mocker):
+    """Run the real export check against a CyberSource client that declines."""
+    mocker.patch("courses.api.verify_user_with_exports", wraps=verify_user_with_exports)
+    client = mocker.Mock()
+    client.validate_export_compliance.return_value = SimpleNamespace(
+        status=ExportComplianceDecision.DECLINED,
+        id="live-request-id",
+        export_compliance_information=SimpleNamespace(info_codes=[]),
+        error_information=None,
+        message=None,
+    )
+    mocker.patch("compliance.api.get_cybersource_client", return_value=client)
+    return client
+
+
+@pytest.mark.parametrize("self_service_target", ["deferred_to_run", "other_run"])
+def test_learner_skipped_by_deferral_is_screened_at_next_enrollment(
+    settings, mocker, export_compliance_keypair, course, self_service_target
+):
+    """
+    A deferral (e.g. from the deferrals Google Sheet) skips the export check
+    and records no result, so the learner's next self-service enrollment, in
+    the deferred-to run or any other, runs a live check and can be blocked.
+    """
+    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
+    from_run, to_run, other_run = CourseRunFactory.create_batch(3, course=course)
+    existing_enrollment = CourseRunEnrollmentFactory.create(
+        run=from_run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+    )
+    user = _screenable_user(existing_enrollment.user)
+    client = _mock_cybersource_decline(mocker)
+    mocker.patch("courses.api.enroll_in_edx_course_runs")
+    mocker.patch("courses.api.mail_api.send_course_run_enrollment_email")
+    mocker.patch("courses.tasks.subscribe_edx_course_emails.delay")
+
+    defer_enrollment(user, from_run.courseware_id, to_run.courseware_id, force=True)
+
+    client.validate_export_compliance.assert_not_called()
+    assert not user.export_compliance_logs.exists()
+
+    target = to_run if self_service_target == "deferred_to_run" else other_run
+    with pytest.raises(ExportComplianceError):
+        create_run_enrollments(user, [target], mode=EDX_ENROLLMENT_AUDIT_MODE)
+
+    client.validate_export_compliance.assert_called_once()
+    log = user.export_compliance_logs.get()
+    assert log.decision == ExportComplianceDecision.DECLINED
+    assert log.courseware_object == target
 
 
 def test_defer_enrollment_validation(mocker, user):

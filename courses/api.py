@@ -8,6 +8,8 @@ import logging
 import re
 import time
 from collections import Counter, defaultdict, namedtuple
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -44,6 +46,7 @@ from rest_framework.status import (
 
 from cms.api import create_default_courseware_page
 from compliance.api import (
+    get_unresolved_export_compliance_decline,
     verify_user_with_exports,
 )
 from compliance.exceptions import (
@@ -132,6 +135,41 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+# Set by skip_export_compliance_check() for the enrollments made inside it.
+_export_compliance_check_skipped = ContextVar(
+    "export_compliance_check_skipped", default=False
+)
+_unresolved_decline_blocks_skipped_check = ContextVar(
+    "unresolved_decline_blocks_skipped_check", default=False
+)
+
+
+@contextmanager
+def skip_export_compliance_check(*, block_unresolved_decline=False):
+    """
+    Skip the export compliance check for every enrollment made inside the
+    block, including the ones made deep inside order fulfillment.
+
+    For operator-run management commands only; use it as a decorator on
+    handle(). Like skip_compliance_check=True, it records no
+    ExportComplianceLog, so the learner's next self-service enrollment is
+    screened as usual.
+
+    Args:
+        block_unresolved_decline (bool): Still raise ExportComplianceError for
+            a learner with an unresolved DECLINED result (see
+            get_unresolved_export_compliance_decline), without calling
+            CyberSource. For commands that grant access.
+    """
+    skipped_token = _export_compliance_check_skipped.set(True)
+    block_token = _unresolved_decline_blocks_skipped_check.set(block_unresolved_decline)
+    try:
+        yield
+    finally:
+        _unresolved_decline_blocks_skipped_check.reset(block_token)
+        _export_compliance_check_skipped.reset(skipped_token)
+
 
 UserEnrollments = namedtuple(  # noqa: PYI024
     "UserEnrollments",
@@ -255,8 +293,11 @@ def create_run_enrollments(  # noqa: C901, PLR0913
             If None, defaults to the value of the IGNORE_EDX_FAILURES feature flag.
         mode (str): The course mode
         skip_compliance_check (bool): If True, bypass the export compliance
-            check. Operator-run management commands and support-initiated
-            flows such as defer_enrollment only.
+            check. Operator-run management commands, support-initiated flows
+            such as the Google Sheets deferrals (defer_enrollment) and refunds
+            (refund downgrades), and other downgrades only. Skipping records
+            no ExportComplianceLog, so nothing is cached for the user and run:
+            the learner's next self-service enrollment is screened as usual.
         skip_country_block_check (bool): If True, bypass the country block check.
             Refund downgrade callers and support-initiated deferrals only —
             never bypass for new enrollments.
@@ -286,9 +327,9 @@ def create_run_enrollments(  # noqa: C901, PLR0913
     if len(runs) == 0:
         return (successful_enrollments, edx_request_success)
 
-    # Pre-existing: only runs[0] is screened, so runs[1:] go unscreened for the
-    # two multi-run callers (upgrade_audit_run_enrollments_for_program_purchase,
-    # ecommerce.api.downgrade_learner_from_order).
+    # Pre-existing: only runs[0] is screened, so runs[1:] go unscreened for
+    # upgrade_audit_run_enrollments_for_program_purchase, the multi-run caller
+    # that doesn't skip the check.
     if skip_compliance_check:
         log.warning(
             "Skipping export compliance check for user=%s run=%s",
@@ -605,8 +646,58 @@ def upgrade_audit_run_enrollments_for_program_purchase(user, program):
     return upgraded_enrollments
 
 
+def get_blocking_export_compliance_decline(user):
+    """
+    Return the user's unresolved DECLINED ExportComplianceLog, if the export
+    compliance check is on for them, or None.
+
+    This is what still blocks an enrollment made inside
+    skip_export_compliance_check(block_unresolved_decline=True). It reads
+    stored logs only and never calls CyberSource, so a command's dry run can
+    use it to preview who would be blocked.
+    """
+    if not is_enabled(
+        features.EXPORT_COMPLIANCE_CHECK_ENABLED,
+        default=False,
+        opt_unique_id=user.global_id,
+    ):
+        return None
+    return get_unresolved_export_compliance_decline(user)
+
+
 def _verify_exports_compliance_for_enrollment(user, courseware_object) -> None:
     """Verify users with CyberSource before creating enrollments."""
+    if _export_compliance_check_skipped.get():
+        decline = (
+            get_blocking_export_compliance_decline(user)
+            if _unresolved_decline_blocks_skipped_check.get()
+            else None
+        )
+        if decline is not None:
+            log.warning(
+                "Blocking enrollment for user=%s courseware_object=%s: "
+                "unresolved export compliance decline (log id=%s)",
+                user.id,
+                courseware_object,
+                decline.id,
+            )
+            raise ExportComplianceError(
+                user,
+                decline.decision,
+                decline.reason_code,
+                msg=(
+                    f"User {user.id} has an unresolved export compliance decline "
+                    f"(ExportComplianceLog id={decline.id}); resolve it with a "
+                    "manual approval before enrolling them"
+                ),
+            )
+        log.warning(
+            "Skipping export compliance check for user=%s courseware_object=%s",
+            user.id,
+            courseware_object,
+        )
+        return
+
     if not is_enabled(
         features.EXPORT_COMPLIANCE_CHECK_ENABLED,
         default=False,
@@ -1062,12 +1153,15 @@ def _release_program_run_enrollments(user, program, run_enrollments, order_ids):
         if not audit_runs:
             return []
 
+        # A downgrade only takes access away, so export compliance doesn't
+        # apply (as for the ProgramEnrollment downgrade).
         downgraded_run_enrollments, _ = create_run_enrollments(
             user,
             audit_runs,
             mode=EDX_ENROLLMENT_AUDIT_MODE,
             change_status=ENROLL_CHANGE_STATUS_REFUNDED,
             keep_failed_enrollments=True,
+            skip_compliance_check=True,
             skip_country_block_check=True,
         )
     return downgraded_run_enrollments
