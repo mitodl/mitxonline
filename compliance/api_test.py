@@ -453,7 +453,9 @@ def _set_us_legal_address(user):
     user.legal_address.street_address_1 = "77 Massachusetts Ave"
     user.legal_address.city = "Cambridge"
     user.legal_address.state = "US-MA"
-    user.legal_address.postal_code = "02139"
+    # ZIP+4, so the Sentry test's substring check can't match digits in a
+    # timestamp (e.g. 16:04:16.102139Z)
+    user.legal_address.postal_code = "02139-4307"
     user.legal_address.save()
 
 
@@ -508,7 +510,7 @@ def test_failed_check_does_not_send_learner_data_to_sentry(mocker, export_settin
         user.username,
         "Lovelace",
         "77 Massachusetts Ave",
-        "02139",
+        "02139-4307",
     ]:
         assert value not in event_json
 
