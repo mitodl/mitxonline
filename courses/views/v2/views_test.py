@@ -919,6 +919,21 @@ def test_filter_by_org_id_with_contracted_user(
 
 
 @pytest.mark.django_db
+def test_course_filter_multiple_ids(user_drf_client):
+    """A comma-separated id filter returns each of the courses it names"""
+    first, second, _other = CourseFactory.create_batch(3)
+
+    response = user_drf_client.get(
+        reverse("v2:courses_api-list"), {"id": f"{first.id},{second.id}"}
+    )
+
+    assert {result["id"] for result in response.data["results"]} == {
+        first.id,
+        second.id,
+    }
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("param", ["org_id", "contract_id"])
 def test_filter_by_org_or_contract_includes_nested_programs(param):
     """
