@@ -646,24 +646,51 @@ def upgrade_audit_run_enrollments_for_program_purchase(user, program):
     return upgraded_enrollments
 
 
+def get_blocking_export_compliance_decline(user):
+    """
+    Return the user's unresolved DECLINED ExportComplianceLog, if the export
+    compliance check is on for them, or None.
+
+    This is what still blocks an enrollment made inside
+    skip_export_compliance_check(block_unresolved_decline=True). It reads
+    stored logs only and never calls CyberSource, so a command's dry run can
+    use it to preview who would be blocked.
+    """
+    if not is_enabled(
+        features.EXPORT_COMPLIANCE_CHECK_ENABLED,
+        default=False,
+        opt_unique_id=user.global_id,
+    ):
+        return None
+    return get_unresolved_export_compliance_decline(user)
+
+
 def _verify_exports_compliance_for_enrollment(user, courseware_object) -> None:
     """Verify users with CyberSource before creating enrollments."""
     if _export_compliance_check_skipped.get():
-        if _unresolved_decline_blocks_skipped_check.get() and is_enabled(
-            features.EXPORT_COMPLIANCE_CHECK_ENABLED,
-            default=False,
-            opt_unique_id=user.global_id,
-        ):
-            decline = get_unresolved_export_compliance_decline(user)
-            if decline is not None:
-                log.warning(
-                    "Blocking enrollment for user=%s courseware_object=%s: "
-                    "unresolved export compliance decline (log id=%s)",
-                    user.id,
-                    courseware_object,
-                    decline.id,
-                )
-                raise ExportComplianceError(user, decline.decision, decline.reason_code)
+        decline = (
+            get_blocking_export_compliance_decline(user)
+            if _unresolved_decline_blocks_skipped_check.get()
+            else None
+        )
+        if decline is not None:
+            log.warning(
+                "Blocking enrollment for user=%s courseware_object=%s: "
+                "unresolved export compliance decline (log id=%s)",
+                user.id,
+                courseware_object,
+                decline.id,
+            )
+            raise ExportComplianceError(
+                user,
+                decline.decision,
+                decline.reason_code,
+                msg=(
+                    f"User {user.id} has an unresolved export compliance decline "
+                    f"(ExportComplianceLog id={decline.id}); resolve it with a "
+                    "manual approval before enrolling them"
+                ),
+            )
         log.warning(
             "Skipping export compliance check for user=%s courseware_object=%s",
             user.id,

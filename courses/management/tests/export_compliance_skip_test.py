@@ -4,7 +4,8 @@ Operator-run management commands skip the export compliance check.
 Each test runs a command for a learner CyberSource would decline and checks
 that the command still enrolls them, without running the check. The commands
 that grant access (create_enrollment, create_verified_enrollment,
-upgrade_eligible_users) still refuse a learner with an unresolved DECLINED.
+upgrade_eligible_users, enroll_learners) still refuse a learner with an
+unresolved DECLINED.
 """
 
 from datetime import timedelta
@@ -273,17 +274,49 @@ def test_access_command_allows_resolved_decline(
     assert CourseRunEnrollment.objects.filter(user=user, run=run).exists()
 
 
-def test_enroll_learners_ignores_unresolved_decline(declining_check, user):
-    """enroll_learners doesn't block on an unresolved DECLINED; it skips the check entirely."""
-    _decline(user)
+def test_enroll_learners_blocks_unresolved_decline(declining_check):
+    """
+    enroll_learners fails the row for a learner with an unresolved DECLINED,
+    without calling CyberSource, and still enrolls the rest.
+    """
+    declined, other = UserFactory.create_batch(2)
+    _decline(declined)
     run = CourseRunFactory.create()
+    stdout, stderr = StringIO(), StringIO()
 
     call_command(
         "enroll_learners",
-        f"--users={user.email}",
+        f"--users={declined.email},{other.email}",
         f"--run={run.courseware_id}",
         "--commit",
-        stdout=StringIO(),
+        stdout=stdout,
+        stderr=stderr,
     )
 
-    assert CourseRunEnrollment.objects.filter(user=user, run=run).exists()
+    declining_check.assert_not_called()
+    assert not CourseRunEnrollment.objects.filter(user=declined, run=run).exists()
+    assert CourseRunEnrollment.objects.filter(user=other, run=run).exists()
+    assert "unresolved export compliance decline" in stderr.getvalue()
+    assert "1 succeeded, 1 failed, 0 skipped" in stdout.getvalue()
+
+
+def test_enroll_learners_dry_run_lists_blocked_learners(declining_check):
+    """The dry run shows which learners an unresolved DECLINED would block."""
+    declined, other = UserFactory.create_batch(2)
+    _decline(declined)
+    run = CourseRunFactory.create()
+    stdout, stderr = StringIO(), StringIO()
+
+    call_command(
+        "enroll_learners",
+        f"--users={declined.email},{other.email}",
+        f"--run={run.courseware_id}",
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    declining_check.assert_not_called()
+    assert f"BLOCKED: {declined.email}" in stderr.getvalue()
+    assert f"Would enroll: {other.email}" in stdout.getvalue()
+    assert "1 would be enrolled, 1 blocked, 0 skipped" in stdout.getvalue()
+    assert not CourseRunEnrollment.objects.filter(run=run).exists()
