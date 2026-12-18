@@ -2752,6 +2752,21 @@ def generate_openedx_course_url(course_key: str) -> str:
     return parsed_base._replace(path=new_path).geturl()
 
 
+def get_country_code(country: str) -> str:
+    """
+    Get the ISO code for a country name or code, ignoring case.
+
+    Raises ValueError if the country isn't recognized.
+    """
+
+    country = country.strip()
+    code = countries.by_name(country) or country.upper()
+    if code not in countries.countries:
+        msg = f"Unknown country: {country!r}"
+        raise ValueError(msg)
+    return code
+
+
 def import_courserun_from_edx(  # noqa: C901, PLR0913
     course_key: str,
     *,
@@ -2805,7 +2820,7 @@ def import_courserun_from_edx(  # noqa: C901, PLR0913
     - use_specific_course (str|None): Readable ID of a specific course to use as the base course.
     - departments (list[Department | str] | None): Departments to add to the new course. Only required if creating a new course.
     - create_depts (bool): Create departments.
-    - block_countries (list[str] | None): Country codes to add to the block list for the course.
+    - block_countries (list[str] | None): Country names or codes to add to the block list for the course. Raises ValueError, before anything is created, if one isn't recognized.
     - price (Decimal | None): Price for the course product, if any. If no price is set, a product won't be created.
     - create_cms_page (bool): Create a CMS page for the course. Only applies if a course is being created.
     - publish_cms_page (bool): Publish the new CMS page. Only takes effect if creating a CMS page.
@@ -2822,6 +2837,10 @@ def import_courserun_from_edx(  # noqa: C901, PLR0913
 
     if CourseRun.all_objects.filter(courseware_id=course_key).exists():
         return False
+
+    blocked_country_codes = [
+        get_country_code(country) for country in block_countries or []
+    ]
 
     processed_course_key = CourseKey.from_string(course_key)
 
@@ -2863,23 +2882,31 @@ def import_courserun_from_edx(  # noqa: C901, PLR0913
                     if dept:
                         root_course.departments.add(dept.id)
 
-    new_run = CourseRun.all_objects.create(
-        course=root_course,
-        run_tag=processed_run_key.run,
-        courseware_id=edx_course_run.course_id,
-        start_date=edx_course_run.start,
-        end_date=edx_course_run.end,
-        enrollment_start=edx_course_run.enrollment_start,
-        enrollment_end=edx_course_run.enrollment_end,
-        title=edx_course_run.name,
-        live=live,
-        is_self_paced=edx_course_run.is_self_paced(),
-        is_source_run=is_source_run,
-        language=language,
-        is_primary_language=is_primary_language,
-        variant_industry=variant_industry,
-        variant_length=variant_length,
-    )
+    # Commit the blocks with the run. If a later step fails, the run is left in
+    # place and importing it again skips it, so its blocks would never be added.
+    with transaction.atomic():
+        for country_code in blocked_country_codes:
+            BlockedCountry.objects.get_or_create(
+                course=root_course, country=country_code
+            )
+
+        new_run = CourseRun.all_objects.create(
+            course=root_course,
+            run_tag=processed_run_key.run,
+            courseware_id=edx_course_run.course_id,
+            start_date=edx_course_run.start,
+            end_date=edx_course_run.end,
+            enrollment_start=edx_course_run.enrollment_start,
+            enrollment_end=edx_course_run.enrollment_end,
+            title=edx_course_run.name,
+            live=live,
+            is_self_paced=edx_course_run.is_self_paced(),
+            is_source_run=is_source_run,
+            language=language,
+            is_primary_language=is_primary_language,
+            variant_industry=variant_industry,
+            variant_length=variant_length,
+        )
 
     pull_course_modes(new_run)
 
@@ -2907,20 +2934,6 @@ def import_courserun_from_edx(  # noqa: C901, PLR0913
             )
 
             course_product.save()
-
-    if block_countries:
-        for block_country in block_countries:
-            country_code = countries.by_name(block_country)
-            if not country_code:
-                country_name = countries.countries.get(block_country, None)
-                country_code = block_country if country_name else None
-            else:
-                country_name = block_country
-
-            if country_code:
-                BlockedCountry.objects.get_or_create(
-                    course=new_run.course, country=country_code
-                )
 
     return (new_run, course_page, course_product)
 

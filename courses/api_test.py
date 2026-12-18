@@ -119,6 +119,7 @@ from courses.factories import (
 
 # pylint: disable=redefined-outer-name
 from courses.models import (
+    CourseRun,
     CourseRunCertificate,
     CourseRunEnrollment,
     CourseRunEnrollmentAudit,
@@ -5709,6 +5710,65 @@ def test_import_courserun_from_edx_calls_pull_course_modes(settings, mocker):
     )
 
     mocked_pull_course_modes.assert_called_once_with(courserun)
+
+
+def test_import_courserun_from_edx_unknown_blocked_country(mocker):
+    """An unrecognized country should stop the import before anything is created."""
+    edx_client = mocker.patch("courses.api.get_edx_api_course_detail_client")
+
+    with pytest.raises(ValueError, match="Atlantis"):
+        import_courserun_from_edx(
+            course_key="course-v1:MITxT+123.45+2T2022",
+            block_countries=["IR", "Atlantis"],
+        )
+
+    edx_client.assert_not_called()
+
+
+def test_import_courserun_from_edx_blocks_countries_before_run(mocker):
+    """A failure after the run is created shouldn't leave it without its blocks."""
+    course_run_key = "course-v1:MITxT+123.45+2T2022"
+    edx_run = mocker.patch(
+        "courses.api.get_edx_api_course_detail_client"
+    ).return_value.get_detail.return_value
+    edx_run.course_id = course_run_key
+    edx_run.name = "Test Course"
+    edx_run.start = edx_run.end = None
+    edx_run.enrollment_start = edx_run.enrollment_end = None
+    edx_run.is_self_paced.return_value = False
+    mocker.patch("courses.api.pull_course_modes", side_effect=ValidationError("failed"))
+
+    with pytest.raises(ValidationError):
+        import_courserun_from_edx(course_key=course_run_key, block_countries=["IR"])
+
+    courserun = CourseRun.all_objects.get(courseware_id=course_run_key)
+    assert [b.country.code for b in courserun.course.blocked_countries.all()] == ["IR"]
+
+
+def test_import_courserun_from_edx_rejected_run_adds_no_blocks(mocker):
+    """A run that can't be created shouldn't block countries on an existing course."""
+    existing_run = CourseRunFactory.create(
+        run_tag="2T2022", language="en", variant_industry="", variant_length=""
+    )
+    course_run_key = "course-v1:MITxT+123.45+2T2022"
+    edx_run = mocker.patch(
+        "courses.api.get_edx_api_course_detail_client"
+    ).return_value.get_detail.return_value
+    edx_run.course_id = course_run_key
+    edx_run.name = "Test Course"
+    edx_run.start = edx_run.end = None
+    edx_run.enrollment_start = edx_run.enrollment_end = None
+    edx_run.is_self_paced.return_value = False
+
+    with pytest.raises(ValidationError, match="already exists"):
+        import_courserun_from_edx(
+            course_key=course_run_key,
+            use_specific_course=existing_run.course.readable_id,
+            block_countries=["IR"],
+        )
+
+    assert not CourseRun.all_objects.filter(courseware_id=course_run_key).exists()
+    assert not existing_run.course.blocked_countries.exists()
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,7 @@ from io import StringIO
 from unittest.mock import Mock
 
 import pytest
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 
 from courses.factories import (
     CourseFactory,
@@ -228,3 +228,63 @@ class TestImportCourserunCommand:
 
         assert courserun.variant_length == "S"
         assert courserun.variant_industry == "E"
+
+    def test_block_countries(self, mocker, mock_edx_api_client, mock_edx_course_detail):
+        """Test that countries are blocked by name or code, in any case"""
+
+        mocker.patch(
+            "courses.management.commands.import_courserun.get_edx_api_course_detail_client",
+            return_value=mock_edx_api_client,
+        )
+        mocker.patch(
+            "courses.api.get_edx_api_course_detail_client",
+            return_value=mock_edx_api_client,
+        )
+        mocker.patch("courses.api.get_edx_course_modes", return_value=[])
+
+        call_command(
+            "import_courserun",
+            f"--courserun={mock_edx_course_detail.course_id}",
+            "--block_countries=IR, cuba,sy",
+            stdout=StringIO(),
+        )
+
+        course = CourseRun.objects.get(
+            courseware_id=mock_edx_course_detail.course_id
+        ).course
+        assert {blocked.country.code for blocked in course.blocked_countries.all()} == {
+            "IR",
+            "CU",
+            "SY",
+        }
+
+    @pytest.mark.parametrize(
+        "block_countries",
+        [
+            ["--block_countries=IR,Cuba,Atlantis"],
+            ["--block_countries="],
+            ["--block_countries"],
+        ],
+    )
+    def test_block_countries_invalid(
+        self, mocker, mock_edx_api_client, mock_edx_course_detail, block_countries
+    ):
+        """Test that nothing is imported when a country isn't recognized or given"""
+
+        mocker.patch(
+            "courses.management.commands.import_courserun.get_edx_api_course_detail_client",
+            return_value=mock_edx_api_client,
+        )
+        import_mock = mocker.patch(
+            "courses.management.commands.import_courserun.import_courserun_from_edx"
+        )
+
+        with pytest.raises(CommandError):
+            call_command(
+                "import_courserun",
+                f"--courserun={mock_edx_course_detail.course_id}",
+                *block_countries,
+                stdout=StringIO(),
+            )
+
+        import_mock.assert_not_called()
