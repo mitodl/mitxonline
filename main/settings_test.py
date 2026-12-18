@@ -180,7 +180,7 @@ def test_database_url_parsing(settings_sandbox):
     settings_vars = settings_sandbox.patch(
         {
             # The query string is dropped: OPTIONS is replaced by the SSL setting
-            "DATABASE_URL": "postgres://mxo:pw@db.example.com:5433/mitxonline?connect_timeout=5",  # pragma: allowlist secret
+            "DATABASE_URL": "postgres://mxo:p%40ss@db.example.com:5433/mitxonline?connect_timeout=5",  # pragma: allowlist secret
             "MITX_ONLINE_DB_CONN_MAX_AGE": "60",
         }
     )
@@ -192,7 +192,7 @@ def test_database_url_parsing(settings_sandbox):
     } == {
         "NAME": "mitxonline",
         "USER": "mxo",
-        "PASSWORD": "pw",  # pragma: allowlist secret
+        "PASSWORD": "p@ss",  # pragma: allowlist secret
         "HOST": "db.example.com",
         "PORT": 5433,
         "CONN_MAX_AGE": 60,

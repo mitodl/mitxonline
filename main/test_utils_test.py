@@ -44,6 +44,9 @@ def test_assert_drf_json_equall():
         ({"a": 1}, {"a": 1, "b": 2}),
         ({"a": [{"b": 1}, {"b": 2}]}, {"a": [{"b": 1}, {"b": 3}]}),
         (2, "2"),
+        # deepdiff 8 reported these as equal unless ignore_order was set
+        ([True], [1]),
+        ([1.0], [1]),
     ],
 )
 def test_assert_drf_json_equal_fails_on_difference(obj1, obj2, ignore_order):
