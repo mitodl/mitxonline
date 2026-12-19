@@ -9229,7 +9229,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"eslint-config-mitodl@npm:^2.1.0":
+"eslint-config-mitodl@npm:2.1.0":
   version: 2.1.0
   resolution: "eslint-config-mitodl@npm:2.1.0"
   dependencies:
@@ -13908,7 +13908,7 @@ __metadata:
     enzyme-adapter-react-16: "npm:1.15.8"
     eslint: "npm:^8.x"
     eslint-config-google: "npm:0.14.0"
-    eslint-config-mitodl: "npm:^2.1.0"
+    eslint-config-mitodl: "npm:2.1.0"
     eslint-plugin-flow-vars: "npm:0.5.0"
     eslint-plugin-flowtype: "npm:^8.0.3"
     eslint-plugin-mocha: "npm:^10.4.3"

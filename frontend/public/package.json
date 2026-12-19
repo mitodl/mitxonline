@@ -91,7 +91,7 @@
     "enzyme-adapter-react-16": "1.15.8",
     "eslint": "^8.x",
     "eslint-config-google": "0.14.0",
-    "eslint-config-mitodl": "^2.1.0",
+    "eslint-config-mitodl": "2.1.0",
     "eslint-plugin-flow-vars": "0.5.0",
     "eslint-plugin-flowtype": "^8.0.3",
     "eslint-plugin-mocha": "^10.4.3",
