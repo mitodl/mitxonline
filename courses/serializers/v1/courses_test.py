@@ -1,4 +1,3 @@
-import bleach
 import faker
 import pytest
 from django.contrib.auth.models import AnonymousUser
@@ -6,6 +5,7 @@ from django.db.models import Prefetch
 
 from cms.factories import CoursePageFactory, FlexiblePricingFormFactory
 from cms.serializers import CoursePageSerializer
+from cms.utils import strip_html
 from courses.factories import (
     CourseFactory,
     CourseRunEnrollmentFactory,
@@ -119,7 +119,7 @@ def test_serialize_course_with_page_fields(
             "financial_assistance_form_url": expected_financial_assistance_url,
             "instructors": [],
             "current_price": None,
-            "description": bleach.clean(course_page.description, tags={}, strip=True),
+            "description": strip_html(course_page.description),
             "live": True,
             "effort": course_page.effort,
             "length": course_page.length,
