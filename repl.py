@@ -27,5 +27,5 @@ if __name__ == "__main__":
     for app in settings.INSTALLED_APPS:
         try:  # noqa: SIM105
             exec(f"from {app}.models import *")  # pylint: disable=exec-used  # noqa: S102
-        except ModuleNotFoundError:  # noqa: PERF203
+        except ModuleNotFoundError:
             pass

@@ -186,7 +186,7 @@ urllib3-future = { path = "shims/urllib3-future" }
 module-root = ""
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 88
 extend-exclude = ["b2b/keycloak_admin_dataclasses.py"]
 

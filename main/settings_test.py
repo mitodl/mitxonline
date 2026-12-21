@@ -4,10 +4,10 @@ Validate that our settings functions work
 
 import re
 import sys
+import tomllib
 from types import SimpleNamespace
 
 import pytest
-import tomllib
 from django.core import mail
 from django.core.exceptions import ImproperlyConfigured
 from django.db.utils import load_backend

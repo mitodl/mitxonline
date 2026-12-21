@@ -299,7 +299,7 @@ def send_messages(messages, raise_errors=False):  # noqa: FBT002
     for msg in messages:
         try:
             msg.send()
-        except:  # pylint: disable=bare-except  # noqa: PERF203, E722
+        except:  # pylint: disable=bare-except  # noqa: E722
             errored_emails.add(msg)
     if errored_emails:
         for email_msg in errored_emails:
@@ -333,7 +333,7 @@ def validate_email_addresses(email_addresses):
     for email in email_addresses:
         try:
             validate_email(email)
-        except ValidationError:  # noqa: PERF203
+        except ValidationError:
             invalid_emails.add(email)
     if invalid_emails:
         raise MultiEmailValidationError(invalid_emails)

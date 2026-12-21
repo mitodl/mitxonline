@@ -1,7 +1,7 @@
 """Factory for Users"""
 
 import random
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from factory import Faker, RelatedFactory, SelfAttribute, SubFactory, Trait
 from factory.django import DjangoModelFactory
@@ -36,7 +36,7 @@ class UserFactory(DjangoModelFactory):
         "openedx.factories.OpenEdxApiAuthFactory",
         "user",
     )
-    last_login = FuzzyDateTime(datetime(2008, 1, 1, tzinfo=timezone.utc))
+    last_login = FuzzyDateTime(datetime(2008, 1, 1, tzinfo=UTC))
 
     class Meta:
         model = User

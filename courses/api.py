@@ -372,7 +372,7 @@ def create_run_enrollments(  # noqa: C901, PLR0913
                     enrollment.reactivate_and_save()
                     if not skip_enrollment_emails:
                         transaction.on_commit(send_enrollment_emails)
-        except:  # pylint: disable=bare-except  # noqa: PERF203, E722
+        except:  # pylint: disable=bare-except  # noqa: E722
             mail_api.send_enrollment_failure_message(user, run, details=format_exc())
             log.exception(
                 "Failed to create/update enrollment record (user: %s, run: %s)",
@@ -578,7 +578,7 @@ def upgrade_audit_run_enrollments_for_program_purchase(user, program):
             upgraded_enrollments.append(
                 create_verified_program_course_run_order(user, run, program)
             )
-        except (  # noqa: PERF203
+        except (
             VerifiedProgramCourseNotInProgramError,
             VerifiedProgramInvalidOrderError,
             VerifiedProgramNoEnrollmentError,
@@ -1506,7 +1506,7 @@ def _get_course_list_batch(api_client, course_keys):
                     username=settings.OPENEDX_SERVICE_WORKER_USERNAME,
                 )
             )
-        except HTTPError as e:  # noqa: PERF203
+        except HTTPError as e:
             response = e.response
             if (
                 response is None
@@ -1701,7 +1701,7 @@ def sync_course_mode(runs: list[CourseRun]) -> list[int]:
     for run in runs:
         try:
             course_modes, _ = pull_course_modes(run)
-        except HTTPError as e:  # noqa: PERF203
+        except HTTPError as e:
             failure_count += 1
             if e.response.status_code == HTTP_404_NOT_FOUND:
                 log.error(  # noqa: TRY400

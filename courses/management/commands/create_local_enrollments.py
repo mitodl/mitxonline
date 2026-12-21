@@ -71,7 +71,7 @@ class Command(BaseCommand):
                             enrollment.save_and_log(None)
                             created_count[courseware_id] += 1
 
-                except:  # noqa: PERF203, E722
+                except:  # noqa: E722
                     self.stderr.write(
                         self.style.ERROR(
                             f"Could not get or create course enrollment for user {edx_enrollment.user} course ID {courseware_id}"

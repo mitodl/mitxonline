@@ -2495,7 +2495,7 @@ def reconcile_keycloak_orgs():
                         page.org_key,
                         [user.id for user in failed_members],
                     )
-        except (ValidationError, IntegrityError):  # noqa: PERF203
+        except (ValidationError, IntegrityError):
             # IntegrityError because OrganizationOnboarding.organization is a
             # OneToOneField: a concurrent provisioning saga or a second
             # reconcile run can insert the row between this one's check and its

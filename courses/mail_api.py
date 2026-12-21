@@ -97,7 +97,7 @@ def send_partner_school_sharing_message(learner_record):
             for recipient in recipients:
                 try:
                     sender.build_and_send_message(recipient, context)
-                except Exception:  # pylint: disable=broad-except  # noqa: PERF203
+                except Exception:  # pylint: disable=broad-except
                     log.exception(
                         "Error sending partner school sharing email to %s for share %s",
                         recipient,

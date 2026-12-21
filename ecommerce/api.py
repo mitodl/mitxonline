@@ -2294,7 +2294,7 @@ def check_and_process_pending_orders_for_resolution(
             fulfilled_count += 1
 
             log.info("Fulfilled order %s.", order.reference_number)
-        except Exception:  # noqa: PERF203
+        except Exception:
             log.exception(
                 "Couldn't process pending order for fulfillment %s",
                 refno,
@@ -2313,7 +2313,7 @@ def check_and_process_pending_orders_for_resolution(
             cancel_count += 1
 
             log.info("Cancelled order %s.", order.reference_number)
-        except Exception:  # noqa: PERF203
+        except Exception:
             log.exception(
                 "Couldn't process pending order for cancellation %s",
                 refno,

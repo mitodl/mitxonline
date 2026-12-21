@@ -105,7 +105,7 @@ def sync_failed_contacts(chunk: List[int]) -> List[int]:  # noqa: UP006
             # Use intelligent rate limiting instead of fixed delay
             wait_for_hubspot_rate_limit()
             api.sync_contact_with_hubspot(user)
-        except ApiException:  # noqa: PERF203
+        except ApiException:
             failed_ids.append(user.id)
     return failed_ids
 

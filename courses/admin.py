@@ -101,7 +101,7 @@ class VerifiableCredentialBackfillAdminMixin:
         for certificate in certificates:
             try:
                 create_verifiable_credential(certificate, raise_on_error=True)
-            except Exception:  # noqa: PERF203, BLE001
+            except Exception:  # noqa: BLE001
                 failed_certificates.append(certificate)
 
         message = f"Successfully requested verifiable credential backfill for {len(certificates)} {self.model._meta.model_name} certificates."  # noqa: SLF001

@@ -815,7 +815,7 @@ def repair_faulty_openedx_users(users):
             # edX is our only openedx for the time being. If a different openedx is added, this
             # function will need to be updated.
             repair_faulty_edx_user(user)
-        except HTTPError as exc:  # noqa: PERF203
+        except HTTPError as exc:
             log.exception(
                 "Failed to repair faulty user %s (%s). %s",
                 user.edx_username,
@@ -1403,7 +1403,7 @@ def get_edx_grades_with_users(course_run, user=None):
         for edx_grade in all_grades:
             try:
                 user = User.objects.get(openedx_users__edx_username=edx_grade.username)
-            except User.DoesNotExist:  # noqa: PERF203
+            except User.DoesNotExist:
                 log.warning("User with username %s not found", edx_grade.username)
             else:
                 yield edx_grade, user

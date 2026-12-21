@@ -369,7 +369,7 @@ class Command(BaseCommand):
                     self.stdout.write(
                         self.style.SUCCESS(f"Added relationship for {readable_id}.")
                     )
-                except Exception:  # noqa: BLE001, PERF203
+                except Exception:  # noqa: BLE001
                     self.stderr.write(
                         self.style.ERROR(
                             f"Can't add relationship for {readable_id}: program not found."

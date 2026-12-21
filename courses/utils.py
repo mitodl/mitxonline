@@ -68,7 +68,7 @@ def exception_logging_generator(generator):
     while True:
         try:
             yield next(generator)
-        except StopIteration:  # noqa: PERF203
+        except StopIteration:
             return
         except HTTPError as exc:
             if (

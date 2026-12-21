@@ -5,7 +5,7 @@ Tests for course views
 # pylint: disable=unused-argument, redefined-outer-name, too-many-arguments
 import json
 import operator as op
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from urllib.parse import quote
@@ -1194,9 +1194,9 @@ class TestCourseFilterSet:
         CourseRunFactory.create(
             course=enrollable_course,
             live=True,
-            enrollment_start=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            enrollment_start=datetime(2020, 1, 1, tzinfo=UTC),
             enrollment_end=None,
-            start_date=datetime(2020, 1, 15, tzinfo=timezone.utc),
+            start_date=datetime(2020, 1, 15, tzinfo=UTC),
         )
 
         non_enrollable_course = CourseFactory.create(live=True)
@@ -1217,9 +1217,9 @@ class TestCourseFilterSet:
         CourseRunFactory.create(
             course=enrollable_course,
             live=True,
-            enrollment_start=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            enrollment_start=datetime(2020, 1, 1, tzinfo=UTC),
             enrollment_end=None,
-            start_date=datetime(2020, 1, 15, tzinfo=timezone.utc),
+            start_date=datetime(2020, 1, 15, tzinfo=UTC),
         )
 
         non_enrollable_course = CourseFactory.create(live=True)
