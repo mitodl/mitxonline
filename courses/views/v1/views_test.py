@@ -720,7 +720,7 @@ def test_user_enrollment_delete(  # noqa: PLR0913
         edx_emails_subscription=False,
     )
     patched_deactivate = mocker.patch(
-        "courses.views.v1.deactivate_run_enrollment",
+        "courses.views.utils.deactivate_run_enrollment",
         return_value=(None if deactivate_fail else inactive_enrollment),
     )
     resp = user_drf_client.delete(
@@ -745,7 +745,7 @@ def test_user_enrollment_delete_other_fail(mocker, settings, user_drf_client, us
     other_user_enrollment = CourseRunEnrollmentFactory.create(
         user__username="other-user", active=True, change_status=None
     )
-    patched_deactivate = mocker.patch("courses.views.v1.deactivate_run_enrollment")
+    patched_deactivate = mocker.patch("courses.views.utils.deactivate_run_enrollment")
     resp = user_drf_client.delete(
         reverse(
             "v1:user-enrollments-api-detail", kwargs={"pk": other_user_enrollment.id}
