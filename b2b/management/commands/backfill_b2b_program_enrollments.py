@@ -19,7 +19,7 @@ import logging
 from django.core.management import BaseCommand
 from django.db.models import Q
 
-from courses.api import create_program_enrollments
+from courses.api import create_program_enrollments, skip_export_compliance_check
 from courses.constants import PROGRAM_ENROLLMENT_UPGRADE_MODE
 from courses.models import CourseRunEnrollment, Program, ProgramEnrollment
 
@@ -52,6 +52,7 @@ matches are reported and skipped."""
             ),
         )
 
+    @skip_export_compliance_check()
     def handle(self, *args, **kwargs):  # noqa: ARG002
         """Perform the backfill."""
 

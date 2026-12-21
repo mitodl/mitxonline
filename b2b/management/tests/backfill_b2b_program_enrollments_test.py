@@ -8,6 +8,8 @@ from django.core.management import call_command
 from b2b.constants import CONTRACT_MEMBERSHIP_MANAGED
 from b2b.factories import ContractPageFactory
 from b2b.models import ContractProgramItem
+from compliance.api import ExportComplianceResult
+from compliance.models import ExportComplianceDecision
 from courses.factories import (
     CourseFactory,
     CourseRunEnrollmentFactory,
@@ -15,6 +17,7 @@ from courses.factories import (
     ProgramFactory,
 )
 from courses.models import ProgramEnrollment
+from main import features
 
 pytestmark = [pytest.mark.django_db]
 
@@ -174,3 +177,25 @@ def test_backfill_counts_each_program_enrollment_once():
     call_command(COMMAND, "--commit", stdout=out)
     assert "Created 1 program enrollment(s)." in out.getvalue()
     assert ProgramEnrollment.all_objects.filter(user=user, program=program).count() == 1
+
+
+def test_backfill_skips_export_compliance_check(settings, mocker):
+    """The backfill enrolls a learner CyberSource would decline, without checking."""
+    settings.FEATURES[features.EXPORT_COMPLIANCE_CHECK_ENABLED] = True
+    patched_verify = mocker.patch(
+        "courses.api.verify_user_with_exports",
+        return_value=ExportComplianceResult(
+            decision=ExportComplianceDecision.DECLINED,
+            reason_code="DECLINE",
+            request_id="req-123",
+            raw={},
+        ),
+    )
+    enrollment, program = _setup_b2b_enrollment()
+
+    call_command(COMMAND, "--commit")
+
+    patched_verify.assert_not_called()
+    assert ProgramEnrollment.objects.filter(
+        user=enrollment.user, program=program
+    ).exists()

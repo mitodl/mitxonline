@@ -19,7 +19,8 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
-from courses.api import create_run_enrollments
+from compliance.exceptions import ExportComplianceError
+from courses.api import create_run_enrollments, skip_export_compliance_check
 from courses.exceptions import CountryBlockedError
 from courses.models import CourseRun, PaidCourseRun
 from ecommerce.api import fulfill_completed_order
@@ -69,6 +70,7 @@ class Command(BaseCommand):
         )
         super().add_arguments(parser)
 
+    @skip_export_compliance_check(block_unresolved_decline=True)
     def handle(self, *args, **options):  # noqa: ARG002, C901
         """Handle command execution"""
         user = fetch_user(options["user"])
@@ -146,6 +148,13 @@ class Command(BaseCommand):
                         options["run"], options["user"]
                     )
                 )
+            except ExportComplianceError as exc:
+                message = (
+                    f"User {options['user']} has an unresolved export compliance "
+                    "decline. Resolve it (manual approval in the "
+                    "ExportComplianceLog admin) before enrolling them."
+                )
+                raise CommandError(message) from exc
             if not successful_enrollments:
                 raise CommandError("Failed to create the enrollment record")  # noqa: EM101
             order = PendingOrder.create_from_product(product, user, discount)

@@ -2047,12 +2047,17 @@ def downgrade_learner_from_order(order_id):
 
     # Forcing the enrollment here - if the refund comes after the end date
     # for the course for whatever reason, we still want to revert the mode.
+    # Downgrading only takes access away, and refunds are support-initiated
+    # (e.g. from the refunds Google Sheet), so export compliance doesn't
+    # apply. Skipping it records no compliance result, so the learner's next
+    # self-service enrollment is screened as usual.
     create_run_enrollments(
         user=order.purchaser,
         runs=audit_runs,
         keep_failed_enrollments=True,
         mode=EDX_ENROLLMENT_AUDIT_MODE,
         change_status=ENROLL_CHANGE_STATUS_REFUNDED,
+        skip_compliance_check=True,
         skip_country_block_check=True,
     )
 
