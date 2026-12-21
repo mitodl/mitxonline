@@ -45,6 +45,7 @@ from ecommerce.models import (
     RefundRequestStatus,
 )
 from ecommerce.serializers import (
+    BaseProductSerializer,
     BasketTaxFieldsMixin,
     DiscountShapeMixin,
     OrderTaxFieldsMixin,
@@ -293,19 +294,6 @@ class PurchasableObjectFieldExtension(OpenApiSerializerFieldExtension):
             resource_type_field_name="type",
         )
         return auto_schema.resolve_serializer(proxy, direction).ref
-
-
-class BaseProductSerializer(serializers.ModelSerializer):
-    """Simple serializer for Product without related purchasable objects"""
-
-    class Meta:
-        fields = [
-            "id",
-            "price",
-            "description",
-            "is_active",
-        ]
-        model = models.Product
 
 
 class ProductSerializer(BaseProductSerializer):
