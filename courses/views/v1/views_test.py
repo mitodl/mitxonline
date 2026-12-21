@@ -520,7 +520,7 @@ def test_user_enrollments_create(
     run = CourseRunFactory.create(course=course)
     fake_enrollment = CourseRunEnrollmentFactory.create(run=run)
     patched_enroll = mocker.patch(
-        "courses.serializers.v1.courses.create_run_enrollments",
+        "courses.serializers.utils.create_run_enrollments",
         return_value=([fake_enrollment], True),
     )
     resp = user_drf_client.post(
@@ -555,7 +555,7 @@ def test_user_enrollments_create_export_compliance_blocked(
     run = CourseRunFactory.create()
     exc = ExportComplianceError(user, "REJECT", "102")
     mocker.patch(
-        "courses.serializers.v1.courses.create_run_enrollments",
+        "courses.serializers.utils.create_run_enrollments",
         side_effect=exc,
     )
     resp = user_drf_client.post(
@@ -576,7 +576,7 @@ def test_user_enrollments_create_export_compliance_missing_data(
     run = CourseRunFactory.create()
     exc = ExportComplianceDataError(user, ["country"])
     mocker.patch(
-        "courses.serializers.v1.courses.create_run_enrollments",
+        "courses.serializers.utils.create_run_enrollments",
         side_effect=exc,
     )
     resp = user_drf_client.post(

@@ -1,17 +1,15 @@
 from __future__ import annotations
 
-from django.conf import settings
 from drf_spectacular.utils import (
     extend_schema_field,
     extend_schema_serializer,
     inline_serializer,
 )
 from rest_framework import serializers
-from rest_framework.exceptions import ValidationError
 
 from cms.serializers import CoursePageSerializer
 from courses import models
-from courses.api import create_run_enrollments
+from courses.serializers.utils import CreateRunEnrollmentMixin
 from courses.serializers.v1.base import (
     BaseCourseRunEnrollmentWithFlexiblePriceSerializer,
     BaseCourseRunSerializer,
@@ -20,7 +18,6 @@ from courses.serializers.v1.base import (
 )
 from courses.serializers.v1.departments import DepartmentSerializer
 from courses.utils import get_approved_flexible_price_exists
-from main import features
 
 
 class CourseSerializer(BaseCourseSerializer):
@@ -158,45 +155,13 @@ class CourseRunWithCourseSerializer(CourseRunSerializer):
         ]
 
 
-class CourseRunEnrollmentSerializer(BaseCourseRunEnrollmentWithFlexiblePriceSerializer):
+class CourseRunEnrollmentSerializer(
+    CreateRunEnrollmentMixin, BaseCourseRunEnrollmentWithFlexiblePriceSerializer
+):
     """CourseRunEnrollment model serializer"""
 
     run = CourseRunWithCourseSerializer(read_only=True)
     run_id = serializers.IntegerField(write_only=True)
-
-    def create(self, validated_data):
-        user = self.context["user"]
-        run_id = validated_data["run_id"]
-        try:
-            run = models.CourseRun.objects.get(id=run_id)
-        except models.CourseRun.DoesNotExist:
-            raise ValidationError({"run_id": f"Invalid course run id: {run_id}"})  # noqa: B904
-
-        if run.b2b_only:
-            raise ValidationError({"run_id": f"Invalid course run id: {run_id}"})
-
-        # The enrollment window governs getting into a run. An existing active
-        # enrollment is exempt so that mode changes and idempotent retries for
-        # already-enrolled learners keep working after the window closes.
-        if (
-            not run.is_enrollable
-            and not models.CourseRunEnrollment.objects.filter(
-                run=run, user=user, active=True
-            ).exists()
-        ):
-            raise ValidationError(
-                {"run_id": f"Course run is not open for enrollment: {run_id}"}
-            )
-
-        successful_enrollments, _ = create_run_enrollments(
-            user,
-            [run],
-            keep_failed_enrollments=settings.FEATURES.get(
-                features.IGNORE_EDX_FAILURES, False
-            ),
-        )
-
-        return successful_enrollments[0] if successful_enrollments else None
 
     class Meta(BaseCourseRunEnrollmentWithFlexiblePriceSerializer.Meta):
         fields = [
