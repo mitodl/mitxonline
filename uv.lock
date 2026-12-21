@@ -1952,7 +1952,7 @@ wheels = [
 
 [[package]]
 name = "mitol-django-apigateway"
-version = "2026.11.24"
+version = "2026.12.16"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "channels" },
@@ -1960,9 +1960,9 @@ dependencies = [
     { name = "django-stubs" },
     { name = "mitol-django-common" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/96/27/02c0e341b757daad6564fd1e551946c9cd80607181b4e14e2677e0d7ce57/mitol_django_apigateway-2026.11.24.tar.gz", hash = "sha256:61793311bc479d37331858ba464fa4279788316abf8dd10a64cc65a6bc91845e", size = 15062, upload-time = "2026-11-24T21:46:31.414Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/af/6c/769341835676cc1e8184efdfaa774d12f5366869d542fb122c167192cfe6/mitol_django_apigateway-2026.12.16.tar.gz", hash = "sha256:fea03962e03c8865c4f277a71aa4d44bc2cfa63c3f148425d34dcf634a6e47b2", size = 29732, upload-time = "2026-12-16T19:15:49.744Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ee/76/132b552b667993515ccb1293b2b433cb4d657630d39d6806ecb2af1267d0/mitol_django_apigateway-2026.11.24-py3-none-any.whl", hash = "sha256:96ed4e8379e050d9ace7785cd7172b51f63d7208e7246dec90e0b954b24c5ec8", size = 24171, upload-time = "2026-11-24T21:46:30.214Z" },
+    { url = "https://files.pythonhosted.org/packages/32/20/be16f5cccc0948e6206056b44bb0f053eb4e4859657ae3bc434cef8b2758/mitol_django_apigateway-2026.12.16-py3-none-any.whl", hash = "sha256:7b5f04bbe3eb950829c483527926ba97885fdc384f1e2ac0cf04d3da80467833", size = 43996, upload-time = "2026-12-16T19:15:48.593Z" },
 ]
 
 [[package]]
@@ -2351,7 +2351,7 @@ requires-dist = [
     { name = "granian", specifier = ">=2.5.4,<3" },
     { name = "hubspot-api-client", specifier = ">=12.0.0,<13" },
     { name = "ipython", specifier = ">=9.13,<10" },
-    { name = "mitol-django-apigateway", specifier = "==2026.11.24" },
+    { name = "mitol-django-apigateway", specifier = "==2026.12.16" },
     { name = "mitol-django-common", specifier = "==2026.10.29" },
     { name = "mitol-django-geoip", specifier = ">=2026.11.13" },
     { name = "mitol-django-google-sheets", specifier = ">=2026.10.29,<2027" },
