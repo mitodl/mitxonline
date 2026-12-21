@@ -231,7 +231,7 @@ div.std-card {
             background-position: center;
         }
 
-        &.edit-profile-page, &.create-account-page, &.my-account-page, &.financial-assistance-page, &.checkout-page {
+        &.create-account-page, &.my-account-page, &.financial-assistance-page, &.checkout-page {
             div.form-group {
                 margin-bottom: 16px;
             }
@@ -371,7 +371,7 @@ div.std-card-body, div.enrolled-item, div.cart-helptext {
         }
 
         div.std-card-body {
-            &.edit-profile-page, &.create-account-page, &.my-account-page, &.financial-assistance-page, &.checkout-page {
+            &.create-account-page, &.my-account-page, &.financial-assistance-page, &.checkout-page {
                 label.label-helptext {
                     display: flex;
                     flex-direction: column !important;

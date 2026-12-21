@@ -30,6 +30,7 @@ from main.views import (
     create_account_redirect,
     dashboard,
     index,
+    profile,
     refine,
     staff_dashboard_signin_redirect_to_site_signin,
 )
@@ -68,8 +69,7 @@ urlpatterns = [
     path("create-account/", create_account_redirect, name="signup"),
     path("create-profile/", index, name="profile-details"),
     path("create-profile-extra/", index, name="profile-details-extra"),
-    path("profile/", index, name="view-profile"),
-    path("profile/edit/", index, name="edit-profile"),
+    re_path(r"^profile/", profile, name="view-profile"),
     re_path(r"^account-settings/", index, name="account-settings"),
     re_path(r"^cart/.*", index, name="cart"),
     re_path(r"^orders/history/.*", index, name="order-history"),

@@ -73,6 +73,32 @@ def test_dashboard_redirect_preserves_query_params(settings):
     assert response.url == f"{settings.MIT_LEARN_DASHBOARD_URL}?a=1&b=2"
 
 
+@pytest.mark.parametrize("path", ["/profile/", "/profile/edit/"])
+@pytest.mark.parametrize("signed_in", [True, False])
+def test_profile_redirects_to_learn(settings, path, signed_in):
+    """The profile pages permanently redirect to the MIT Learn profile, uncached."""
+    client = Client()
+    if signed_in:
+        client.force_login(UserFactory.create())
+
+    response = client.get(path, follow=False)
+
+    assert response.status_code == 301
+    assert response.url == settings.MIT_LEARN_PROFILE_URL
+    assert (
+        response.headers["Cache-Control"]
+        == "max-age=0, no-cache, no-store, must-revalidate, private"
+    )
+
+
+def test_profile_redirect_preserves_query_params(settings):
+    """Query parameters are forwarded to the MIT Learn profile."""
+    response = Client().get("/profile/?a=1&b=2", follow=False)
+
+    assert response.status_code == 301
+    assert response.url == f"{settings.MIT_LEARN_PROFILE_URL}?a=1&b=2"
+
+
 @pytest.mark.parametrize(
     ("path", "expect_noindex"),
     [

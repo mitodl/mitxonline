@@ -716,6 +716,12 @@ MIT_LEARN_DASHBOARD_URL = get_string(
     description="MIT Learn dashboard URL, used for email links and /dashboard/ redirects",
 )
 
+MIT_LEARN_PROFILE_URL = get_string(
+    name="MIT_LEARN_PROFILE_URL",
+    default=f"{MIT_LEARN_DASHBOARD_URL}/profile",
+    description="MIT Learn profile URL, used for /profile/ redirects",
+)
+
 MIT_LEARN_TERMS_URL = get_string(
     name="MIT_LEARN_TERMS_URL",
     default=f"{MIT_LEARN_BASE_URL}/terms",
