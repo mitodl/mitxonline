@@ -30,7 +30,7 @@ from rest_framework.permissions import (
 )
 from rest_framework.response import Response
 
-from b2b.models import ContractPage, ContractProgramItem
+from b2b.models import ContractProgramItem
 from cms.models import CoursePage
 from courses.api import (
     create_run_enrollments,
@@ -80,7 +80,7 @@ from courses.utils import (
     live_certificate_page_exists,
     verified_courserun_exists,
 )
-from courses.views.utils import unenroll_run_enrollment
+from courses.views.utils import build_course_run_prefetch, unenroll_run_enrollment
 from ecommerce.api import create_verified_program_course_run_enrollment
 from ecommerce.exceptions import VerifiedProgramInvalidOrderError
 from ecommerce.models import Product
@@ -451,52 +451,7 @@ class CourseViewSet(
     def get_queryset(self):
         """Get the queryset for the viewset."""
         queryset = Course.objects.select_related("page", "page__feature_image")
-        # Use Prefetch for reverse GenericRelation (products on CourseRun)
-        # 1. Get the ContentType object for the CourseRun model
-        courserun_content_type = ContentType.objects.get_for_model(CourseRun)
-        # 2. Create a Prefetch object to specify the queryset for the 'tags' relation
-        # This internal queryset only fetches products related to the CourseRun content type
-        courserun_product_queryset = Product.objects.filter(
-            content_type=courserun_content_type
-        )
-        # 3. Use prefetch_related on main queryset, referencing the reverse relation's name (e.g., 'products')
-        products_prefetch = Prefetch(
-            "products",
-            queryset=courserun_product_queryset,
-            to_attr="prefetched_products",
-        )
-        modes_prefetch = Prefetch(
-            "enrollment_modes",
-            to_attr="prefetched_enrollment_modes",
-        )
-        # b2b_contracts is prefetched because get_first_unexpired_b2b_run and
-        # get_filtered_runs now match contracts in Python over the loaded runs
-        # rather than with a b2b_contracts__in filter - without it each run
-        # costs a query.
-        #
-        # Narrowed to organization_id because that and the pk are all those two
-        # methods read. ContractPage is a Wagtail Page, so the unnarrowed
-        # prefetch selects the whole multi-table row - ~50 columns including two
-        # RichTextFields - once per (run, contract) pair.
-        #
-        # active_objects, not objects: the M2M related manager filters to
-        # active, in-window contracts (see ContractPageManager), so this
-        # prefetch always has, and the unfiltered ContractPage.objects would
-        # silently widen it.
-        #
-        # ``contract.id`` stays free under only(): it is the MTI parent's pk, so
-        # DeferredAttribute._check_parent_chain resolves it from the loaded
-        # page_ptr_id rather than reloading the row.
-        contracts_prefetch = Prefetch(
-            "b2b_contracts",
-            queryset=ContractPage.active_objects.only("organization_id"),
-        )
-        course_runs_prefetch = Prefetch(
-            "courseruns",
-            queryset=CourseRun.objects.order_by("id").prefetch_related(
-                contracts_prefetch, modes_prefetch, products_prefetch
-            ),
-        )
+        course_runs_prefetch = build_course_run_prefetch(CourseRun.objects)
         # Topics are serialized per course along with their parent topics, whose
         # sort key is CoursesTopic.Meta.ordering == ["parent__name", "name"] -
         # hence walking up to the grandparent.
