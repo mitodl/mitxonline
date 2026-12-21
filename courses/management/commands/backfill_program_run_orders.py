@@ -11,9 +11,12 @@ Only the order is created. The learner's existing enrollment is left as it is:
 no edX call, no enrollment email, and no country-block or export-compliance
 check, since the learner was already enrolled and verified.
 
-Enrollments tied to a B2B contract are skipped. Runs with no active product
+Only a program that directly includes the run's course is matched, because that
+is all the pre-#4155 upgrade covered (and what the order helper accepts), so
+runs reached through a nested program are not backfilled. Enrollments tied to a
+B2B contract are skipped. Runs with no active product
 can't be ordered and are reported as failures, and the command exits non-zero
-if any order failed. Each enrollment is locked and rechecked before its order is
+if any order failed. Each funding order and enrollment is locked and rechecked before its order is
 made, so overlapping runs don't create duplicate orders. Without --commit this
 only reports what it would do.
 """
@@ -33,7 +36,7 @@ from courses.models import (
     ProgramEnrollment,
 )
 from ecommerce.api import create_verified_program_course_run_order
-from ecommerce.models import OrderStatus
+from ecommerce.models import Order, OrderStatus
 from openedx.constants import EDX_ENROLLMENT_VERIFIED_MODE
 
 log = logging.getLogger(__name__)
@@ -43,14 +46,28 @@ def _create_order_if_still_unordered(enrollment, program):
     """
     Create the order for an enrollment, unless it no longer needs one.
 
-    The scan that found the enrollment is only candidate discovery. This locks
-    the enrollment row and rechecks, in the transaction that creates the order,
-    so an overlapping run that got there first makes this one skip.
+    The scan that found the enrollment is only candidate discovery. In the
+    transaction that creates the order, this locks a still-fulfilled order
+    that funds the program (the same row a program refund locks) and then the
+    enrollment row, and rechecks. An overlapping run that got there first, or a
+    program refund that got there first, makes this one skip.
 
     Returns:
         bool: True if an order was created, False if it was skipped
     """
     with transaction.atomic():
+        funded = (
+            Order.objects.select_for_update()
+            .filter(
+                paid_programs__user_id=enrollment.user_id,
+                paid_programs__program=program,
+                state=OrderStatus.FULFILLED,
+            )
+            .exists()
+        )
+        if not funded:
+            return False
+
         still_eligible = (
             CourseRunEnrollment.objects.select_for_update()
             .filter(

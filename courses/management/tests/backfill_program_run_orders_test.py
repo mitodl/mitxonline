@@ -14,7 +14,7 @@ from courses.factories import (
 )
 from courses.models import PaidCourseRun, PaidProgram
 from ecommerce.factories import OrderFactory
-from ecommerce.models import OrderStatus
+from ecommerce.models import Order, OrderStatus
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
 
 pytestmark = [pytest.mark.django_db]
@@ -108,7 +108,9 @@ def test_backfill_program_run_orders_reports_failures(mocker):
     assert "Created 0 orders, 0 skipped, 1 failed" in out.getvalue()
 
 
-@pytest.mark.parametrize("change", ["fulfilled_order", "deactivated"])
+@pytest.mark.parametrize(
+    "change", ["fulfilled_order", "deactivated", "refunded_program"]
+)
 def test_backfill_program_run_orders_rechecks_before_creating(mocker, change):
     """An enrollment that stops needing an order after the scan is skipped."""
     mock_create = mocker.patch(f"{MODULE}.create_verified_program_course_run_order")
@@ -129,6 +131,10 @@ def test_backfill_program_run_orders_rechecks_before_creating(mocker, change):
             user=user,
             course_run=run,
             order=OrderFactory.create(purchaser=user, state=OrderStatus.FULFILLED),
+        )
+    elif change == "refunded_program":
+        Order.objects.filter(paid_programs__user=user).update(
+            state=OrderStatus.REFUNDED
         )
     else:
         enrollment.active = False
