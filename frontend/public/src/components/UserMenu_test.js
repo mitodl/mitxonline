@@ -13,22 +13,20 @@ describe("UserMenu component", () => {
     const userMenu = shallow(
       <UserMenu currentUser={user} useScreenOverlay={false} />
     )
-    assert.lengthOf(userMenu.find("MixedLink"), 2)
-    assert.lengthOf(userMenu.find("a"), 3)
+    assert.lengthOf(userMenu.find("MixedLink"), 1)
+    assert.lengthOf(userMenu.find("a"), 4)
   })
-
-  it("links to account settings with a full page load", () => {
-    const link = shallow(
-      <UserMenu currentUser={user} useScreenOverlay={false} />
-    ).find("a[aria-label='Account']")
-    assert.equal(link.prop("href"), routes.accountSettings)
-  })
-
-  it("links to the dashboard with a full page load", () => {
-    const link = shallow(
-      <UserMenu currentUser={user} useScreenOverlay={false} />
-    ).find("a[aria-label='Dashboard']")
-    assert.equal(link.prop("href"), routes.dashboard)
+  ;[
+    ["Dashboard", routes.dashboard],
+    ["Profile", routes.profile],
+    ["Account", routes.accountSettings]
+  ].forEach(([label, href]) => {
+    it(`links to ${label} with a full page load`, () => {
+      const link = shallow(
+        <UserMenu currentUser={user} useScreenOverlay={false} />
+      ).find(`a[aria-label='${label}']`)
+      assert.equal(link.prop("href"), href)
+    })
   })
 
   it("has the correct class applied to menu items in the mobile view", () => {
