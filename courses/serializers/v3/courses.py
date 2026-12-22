@@ -94,7 +94,7 @@ class CourseRunEnrollmentSerializer(BaseCourseRunEnrollmentSerializer):
     b2b_organization_id = serializers.SerializerMethodField(read_only=True)
     b2b_contract_id = serializers.SerializerMethodField(read_only=True)
     has_course_staff_role = serializers.SerializerMethodField(read_only=True)
-    # One row per user and run is reactivated in place, hence created_on.
+    # Re-enrolling reactivates the same row, so created_on doesn't move.
     enrolled_on = serializers.DateTimeField(
         source="created_on",
         read_only=True,
@@ -173,6 +173,14 @@ class CourseRunEnrollmentSerializer(BaseCourseRunEnrollmentSerializer):
             "change_status",
         ]
         read_only_fields = ["active", "change_status"]
+        extra_kwargs = {
+            "change_status": {
+                "help_text": (
+                    "The last change to this enrollment, or null. A refund on a run "
+                    "with a free audit track keeps it active, in audit, as refunded."
+                )
+            }
+        }
 
 
 @extend_schema_serializer(component_name="CourseOutlineModuleCounts")

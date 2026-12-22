@@ -740,6 +740,13 @@ components:
         change_status:
           readOnly: true
           nullable: true
+          description: |-
+            The last change to this enrollment, or null. A refund on a run with a free audit track keeps it active, in audit, as refunded.
+
+            * `deferred` - deferred
+            * `transferred` - transferred
+            * `refunded` - refunded
+            * `unenrolled` - unenrolled
           oneOf:
           - $ref: '#/components/schemas/ChangeStatusEnum'
           - $ref: '#/components/schemas/NullEnum'

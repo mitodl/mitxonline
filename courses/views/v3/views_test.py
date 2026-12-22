@@ -734,6 +734,9 @@ def test_user_enrollments_list_include_inactive(user_drf_client, user):
     inactive = CourseRunEnrollmentFactory.create(
         user=user, active=False, change_status=ENROLL_CHANGE_STATUS_UNENROLLED
     )
+    cert = CourseRunCertificateFactory.create(
+        user=user, course_run=inactive.run, past_issue_date=True
+    )
 
     resp = user_drf_client.get(
         reverse("v3:user_enrollments_api-list"), {"include_inactive": "true"}
@@ -745,6 +748,9 @@ def test_user_enrollments_list_include_inactive(user_drf_client, user):
     assert rows[inactive.id]["active"] is False
     assert rows[inactive.id]["change_status"] == ENROLL_CHANGE_STATUS_UNENROLLED
     assert rows[inactive.id]["enrolled_on"] == drf_datetime(inactive.created_on)
+    assert rows[inactive.id]["certificate"]["issue_date"] == drf_datetime(
+        cert.issue_date
+    )
 
 
 @pytest.mark.parametrize(
@@ -794,8 +800,8 @@ def test_user_enrollments_include_inactive_is_list_only(user_drf_client, user, m
 
 def test_user_enrollments_list_refunded_into_audit_is_active(user_drf_client, user):
     """
-    A refund on a run with an audit mode leaves the learner enrolled in audit,
-    so the enrollment stays in the default list with change_status "refunded".
+    An active enrollment marked "refunded" (a refund into audit) stays in the
+    default list and says so.
     """
     enrollment = CourseRunEnrollmentFactory.create(
         user=user,
