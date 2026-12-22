@@ -1,5 +1,12 @@
 """Utility functions for serializers"""
 
+from django.conf import settings
+from rest_framework.exceptions import ValidationError
+
+from courses import models
+from courses.api import create_run_enrollments
+from main import features
+
 
 def _parent_topic_sort_key(topic):
     """
@@ -68,3 +75,45 @@ def get_topics_from_page(page_instance) -> list[dict]:
         all_topics.append({"name": parent_topic.name})
 
     return all_topics
+
+
+class CreateRunEnrollmentMixin:
+    """
+    Serializer mixin implementing ``create`` for course run enrollments
+    submitted by ``run_id``.
+    """
+
+    def create(self, validated_data):
+        """Create a new course run enrollment."""
+        user = self.context["user"]
+        run_id = validated_data["run_id"]
+        try:
+            run = models.CourseRun.objects.get(id=run_id)
+        except models.CourseRun.DoesNotExist:
+            raise ValidationError({"run_id": f"Invalid course run id: {run_id}"})  # noqa: B904
+
+        if run.b2b_only:
+            raise ValidationError({"run_id": f"Invalid course run id: {run_id}"})
+
+        # The enrollment window governs getting into a run. An existing active
+        # enrollment is exempt so that mode changes and idempotent retries for
+        # already-enrolled learners keep working after the window closes.
+        if (
+            not run.is_enrollable
+            and not models.CourseRunEnrollment.objects.filter(
+                run=run, user=user, active=True
+            ).exists()
+        ):
+            raise ValidationError(
+                {"run_id": f"Course run is not open for enrollment: {run_id}"}
+            )
+
+        successful_enrollments, _ = create_run_enrollments(
+            user,
+            [run],
+            keep_failed_enrollments=settings.FEATURES.get(
+                features.IGNORE_EDX_FAILURES, False
+            ),
+        )
+
+        return successful_enrollments[0] if successful_enrollments else None
