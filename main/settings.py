@@ -1246,7 +1246,7 @@ CYBERSOURCE_INQUIRY_LOG_NACL_ENCRYPTION_KEY = get_string(
 
 EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS = get_int(
     name="EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS",
-    default=12,
+    default=6,
     description=(
         "Months a manual export compliance approval lets the learner enroll "
         "in any course run or program without a new CyberSource check."

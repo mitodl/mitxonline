@@ -233,6 +233,15 @@ def test_bump_my_version_format(settings):
     ), f'VERSION "{settings.VERSION}" does not match calver or semver format'
 
 
+def test_export_compliance_manual_approval_months_default(
+    settings_sandbox, monkeypatch
+):
+    """A manual approval lasts six months unless the environment says otherwise"""
+    monkeypatch.delenv("EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS", raising=False)
+    settings_vars = settings_sandbox.reload()
+    assert settings_vars["EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS"] == 6
+
+
 @pytest.mark.parametrize("months", ["0", "-1"])
 def test_export_compliance_manual_approval_months_minimum(settings_sandbox, months):
     """An approval period under one month is rejected at startup"""
