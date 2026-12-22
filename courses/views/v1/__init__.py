@@ -29,7 +29,6 @@ from reversion.models import Version
 from compliance.exceptions import ExportComplianceCheckError
 from courses.api import (
     create_run_enrollments,
-    deactivate_run_enrollment,
     get_relevant_course_run_qset,
     get_user_relevant_program_course_run_qset,
     partner_schools_for_program,
@@ -65,6 +64,7 @@ from courses.utils import (
     get_program_certificate_by_enrollment,
     get_unenrollable_courses,
 )
+from courses.views.utils import unenroll_run_enrollment
 from ecommerce.models import FulfilledOrder, OrderStatus, PendingOrder, Product
 from hubspot_sync.task_helpers import sync_hubspot_deal
 from main import features
@@ -451,17 +451,7 @@ class UserEnrollmentsApiViewSet(
         return super().list(request, *args, **kwargs)
 
     def destroy(self, request, *args, **kwargs):  # noqa: ARG002
-        enrollment = self.get_object()
-        deactivated_enrollment = deactivate_run_enrollment(
-            enrollment,
-            change_status=ENROLL_CHANGE_STATUS_UNENROLLED,
-            keep_failed_enrollments=settings.FEATURES.get(
-                features.IGNORE_EDX_FAILURES, False
-            ),
-        )
-        if deactivated_enrollment is None:
-            return Response(status=status.HTTP_400_BAD_REQUEST)
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        return unenroll_run_enrollment(self.get_object())
 
     @extend_schema(
         request=UpdateCourseRunEnrollmentSerializer,

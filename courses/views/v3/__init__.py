@@ -6,7 +6,6 @@ import logging
 import re
 
 import django_filters
-from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db.models import Exists, OuterRef, Prefetch, Q
 from django.shortcuts import get_object_or_404
@@ -28,7 +27,6 @@ from b2b.models import ContractPage
 from courses.api import (
     check_enrollment_eligibility,
     create_program_enrollments,
-    deactivate_run_enrollment,
 )
 from courses.constants import COURSE_KEY_PATTERN, ENROLL_CHANGE_STATUS_UNENROLLED
 from courses.exceptions import EnrollmentError
@@ -53,8 +51,8 @@ from courses.serializers.v3.programs import (
 )
 from courses.throttles import EnrollmentEligibilityThrottle
 from courses.utils import get_enrollable_courseruns_qs
+from courses.views.utils import unenroll_run_enrollment
 from ecommerce.models import Product
-from main import features
 from openedx.api import get_edx_course_outline
 from openedx.constants import OPENEDX_COURSE_STAFF_ROLES
 from openedx.exceptions import EdxApiCourseOutlineError
@@ -181,17 +179,7 @@ class UserEnrollmentsApiViewSet(
     )
     def destroy(self, request, *args, **kwargs):  # noqa: ARG002
         """Unenroll from a course."""
-        enrollment = self.get_object()
-        deactivated_enrollment = deactivate_run_enrollment(
-            enrollment,
-            change_status=ENROLL_CHANGE_STATUS_UNENROLLED,
-            keep_failed_enrollments=settings.FEATURES.get(
-                features.IGNORE_EDX_FAILURES, False
-            ),
-        )
-        if deactivated_enrollment is None:
-            return Response(status=status.HTTP_400_BAD_REQUEST)
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        return unenroll_run_enrollment(self.get_object())
 
 
 @extend_schema_view(

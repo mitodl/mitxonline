@@ -34,7 +34,6 @@ from b2b.models import ContractPage, ContractProgramItem
 from cms.models import CoursePage
 from courses.api import (
     create_run_enrollments,
-    deactivate_run_enrollment,
     reconcile_verified_program_enrollments,
 )
 from courses.constants import (
@@ -81,6 +80,7 @@ from courses.utils import (
     live_certificate_page_exists,
     verified_courserun_exists,
 )
+from courses.views.utils import unenroll_run_enrollment
 from ecommerce.api import create_verified_program_course_run_enrollment
 from ecommerce.exceptions import VerifiedProgramInvalidOrderError
 from ecommerce.models import Product
@@ -821,17 +821,7 @@ class UserEnrollmentsApiViewSet(
     )
     def destroy(self, request, *args, **kwargs):  # noqa: ARG002
         """Unenroll from a course."""
-        enrollment = self.get_object()
-        deactivated_enrollment = deactivate_run_enrollment(
-            enrollment,
-            change_status=ENROLL_CHANGE_STATUS_UNENROLLED,
-            keep_failed_enrollments=settings.FEATURES.get(
-                features.IGNORE_EDX_FAILURES, False
-            ),
-        )
-        if deactivated_enrollment is None:
-            return Response(status=status.HTTP_400_BAD_REQUEST)
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        return unenroll_run_enrollment(self.get_object())
 
 
 def _create_course_enrollment_from_program(request, courserun_id, program_enrollment):
