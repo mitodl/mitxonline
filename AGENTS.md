@@ -138,7 +138,7 @@ Models like `Course`, `Program`, and `CourseRun` support lookup by both:
 - Integer primary key: `/api/v2/courses/123/`
 - Human-readable ID: `/api/v2/courses/course-v1:MITx+6.00.1x+2024/`
 
-Implemented via `ReadableIdLookupMixin` in viewsets (see `courses/views/v2/__init__.py`).
+Implemented via `ReadableIdLookupMixin` in viewsets (see `courses/views/utils.py`).
 
 **Enrollment Hierarchy:**
 ```

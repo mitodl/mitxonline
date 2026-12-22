@@ -81,6 +81,7 @@ from courses.utils import (
     live_certificate_page_exists,
     verified_courserun_exists,
 )
+from courses.views.utils import ReadableIdLookupMixin
 from ecommerce.api import create_verified_program_course_run_enrollment
 from ecommerce.exceptions import VerifiedProgramInvalidOrderError
 from ecommerce.models import Product
@@ -106,31 +107,6 @@ def user_has_org_access(user, org_id):
 
 class NumberInFilter(django_filters.BaseInFilter, django_filters.NumberFilter):
     pass
-
-
-class ReadableIdLookupMixin:
-    """
-    Mixin to support lookup by either integer pk or readable_id string.
-    """
-
-    def get_object(self):
-        """
-        Returns the object the view is displaying.
-        Supports lookup by either integer pk or readable_id string.
-        """
-        queryset = self.filter_queryset(self.get_queryset())
-        lookup_url_kwarg = self.lookup_url_kwarg or self.lookup_field
-        identifier = self.kwargs[lookup_url_kwarg]
-
-        filter_kwargs = (
-            {"pk": int(identifier)}
-            if identifier.isdigit()
-            else {"readable_id": identifier}
-        )
-
-        obj = get_object_or_404(queryset, **filter_kwargs)
-        self.check_object_permissions(self.request, obj)
-        return obj
 
 
 class ProgramFilterSet(django_filters.FilterSet):
