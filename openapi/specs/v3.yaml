@@ -160,12 +160,19 @@ paths:
       description: List user enrollments with B2B organization and contract information
         - API v3. Use ?exclude_b2b=true to filter out enrollments made through a B2B
         contract. Use ?org_id=<id> to filter enrollments by specific B2B organization.
+        Use ?include_inactive=true to also list enrollments that are no longer active.
       parameters:
       - in: query
         name: exclude_b2b
         schema:
           type: boolean
         description: Exclude B2B enrollments (enrollments made through a B2B contract)
+      - in: query
+        name: include_inactive
+        schema:
+          type: boolean
+        description: Also list enrollments that are no longer active. Defaults to
+          false.
       - in: query
         name: org_id
         schema:
@@ -586,6 +593,23 @@ components:
     BlankEnum:
       enum:
       - ''
+    ChangeStatusEnum:
+      enum:
+      - deferred
+      - transferred
+      - refunded
+      - unenrolled
+      type: string
+      description: |-
+        * `deferred` - deferred
+        * `transferred` - transferred
+        * `refunded` - refunded
+        * `unenrolled` - unenrolled
+      x-enum-descriptions:
+      - deferred
+      - transferred
+      - refunded
+      - unenrolled
     CourseOutlineBadRequestResponse:
       type: object
       properties:
@@ -702,10 +726,30 @@ components:
         has_course_staff_role:
           type: boolean
           readOnly: true
+        enrolled_on:
+          type: string
+          format: date-time
+          readOnly: true
+          description: When MITx Online first recorded this enrollment. Re-enrolling
+            keeps this date.
+        active:
+          type: boolean
+          readOnly: true
+          description: Indicates whether or not this enrollment should be considered
+            active
+        change_status:
+          readOnly: true
+          nullable: true
+          oneOf:
+          - $ref: '#/components/schemas/ChangeStatusEnum'
+          - $ref: '#/components/schemas/NullEnum'
       required:
+      - active
       - b2b_contract_id
       - b2b_organization_id
       - certificate
+      - change_status
+      - enrolled_on
       - enrollment_mode
       - grades
       - has_course_staff_role
@@ -1418,7 +1462,12 @@ components:
             Format: /certificate/<uuid>/
             Example: /certificate/93ebd74e-5f88-4b47-bb09-30a6d575328f/
           readOnly: true
+        issue_date:
+          type: string
+          format: date-time
+          readOnly: true
       required:
+      - issue_date
       - link
       - uuid
     V3ProgramCertificate:
@@ -1436,7 +1485,12 @@ components:
             Format: /certificate/program/<uuid>/
             Example: /certificate/program/93ebd74e-5f88-4b47-bb09-30a6d575328f/
           readOnly: true
+        issue_date:
+          type: string
+          format: date-time
+          readOnly: true
       required:
+      - issue_date
       - link
       - uuid
     V3ProgramEnrollmentRequestRequest:

@@ -10,7 +10,8 @@ class ProgramCertificateSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ProgramCertificate
-        fields = ["uuid", "link"]
+        fields = ["uuid", "link", "issue_date"]
+        read_only_fields = ["issue_date"]
 
 
 @extend_schema_serializer(component_name="V3CourseRunCertificate")
@@ -19,4 +20,5 @@ class CourseRunCertificateSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = CourseRunCertificate
-        fields = ["uuid", "link"]
+        fields = ["uuid", "link", "issue_date"]
+        read_only_fields = ["issue_date"]

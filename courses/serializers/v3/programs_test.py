@@ -35,7 +35,11 @@ def test_serialize_program_enrollment(user, with_certificate, enrollment_mode):
                 "live": enrollment.program.live,
                 "has_live_product_page": enrollment.program.has_live_product_page,
             },
-            "certificate": {"uuid": certificate.uuid, "link": certificate.link}
+            "certificate": {
+                "uuid": certificate.uuid,
+                "link": certificate.link,
+                "issue_date": certificate.issue_date,
+            }
             if with_certificate
             else None,
             "enrollment_mode": enrollment_mode,

@@ -96,7 +96,16 @@ class UserEnrollmentFilterSet(django_filters.FilterSet):
         operation_id="user_enrollments_list_v3",
         description="List user enrollments with B2B organization and contract information - API v3. "
         "Use ?exclude_b2b=true to filter out enrollments made through a B2B contract. "
-        "Use ?org_id=<id> to filter enrollments by specific B2B organization.",
+        "Use ?org_id=<id> to filter enrollments by specific B2B organization. "
+        "Use ?include_inactive=true to also list enrollments that are no longer active.",
+        parameters=[
+            OpenApiParameter(
+                name="include_inactive",
+                type=OpenApiTypes.BOOL,
+                location=OpenApiParameter.QUERY,
+                description="Also list enrollments that are no longer active. Defaults to false.",
+            )
+        ],
     ),
     create=extend_schema(
         operation_id="user_enrollments_create_v3",
@@ -130,7 +139,7 @@ class UserEnrollmentsApiViewSet(
     filterset_class = UserEnrollmentFilterSet
 
     queryset = (
-        CourseRunEnrollment.objects.select_related(
+        CourseRunEnrollment.all_objects.select_related(
             # these possibly get joined anyway via filer, so select over prefetch
             "run",
             "b2b_contract",
@@ -155,7 +164,7 @@ class UserEnrollmentsApiViewSet(
 
     def get_queryset(self):
         """Get the queryset for user enrollments."""
-        return (
+        queryset = (
             super()
             .get_queryset()
             .filter(user=self.request.user)
@@ -170,6 +179,20 @@ class UserEnrollmentsApiViewSet(
                 )
             )
         )
+        # List only: retrieve and destroy must never reach an inactive row.
+        if self.action == "list" and self._include_inactive():
+            return queryset
+        return queryset.filter(active=True)
+
+    def _include_inactive(self):
+        """Parse ?include_inactive; a value that isn't a boolean is a 400."""
+        value = self.request.query_params.get("include_inactive")
+        if value is None:
+            return False
+        try:
+            return serializers.BooleanField().to_internal_value(value)
+        except serializers.ValidationError as exc:
+            raise serializers.ValidationError({"include_inactive": exc.detail}) from exc
 
     def get_serializer_context(self):
         """Get the serializer context."""

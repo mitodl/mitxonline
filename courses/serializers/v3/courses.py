@@ -94,6 +94,12 @@ class CourseRunEnrollmentSerializer(BaseCourseRunEnrollmentSerializer):
     b2b_organization_id = serializers.SerializerMethodField(read_only=True)
     b2b_contract_id = serializers.SerializerMethodField(read_only=True)
     has_course_staff_role = serializers.SerializerMethodField(read_only=True)
+    # One row per user and run is reactivated in place, hence created_on.
+    enrolled_on = serializers.DateTimeField(
+        source="created_on",
+        read_only=True,
+        help_text="When MITx Online first recorded this enrollment. Re-enrolling keeps this date.",
+    )
 
     @extend_schema_field(serializers.BooleanField())
     def get_has_course_staff_role(self, enrollment):
@@ -162,7 +168,11 @@ class CourseRunEnrollmentSerializer(BaseCourseRunEnrollmentSerializer):
             "b2b_contract_id",
             "certificate",
             "has_course_staff_role",
+            "enrolled_on",
+            "active",
+            "change_status",
         ]
+        read_only_fields = ["active", "change_status"]
 
 
 @extend_schema_serializer(component_name="CourseOutlineModuleCounts")
