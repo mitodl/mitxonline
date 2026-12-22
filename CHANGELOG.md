@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [2026.12.17.1] - 2026-12-17
+
+### Changes
+
+- **Make UserDiscount an allow list for the discount** (#4411) by jkachel@mit.edu
+- **Calculate tax on baskets and orders, and show it in the APIs and UI** (#4332) by jkachel@mit.edu
+- **Record the user's location on baskets and orders via basket hooks** (#4331) by jkachel@mit.edu
+- **Add a tax rate store and tax calculation API** (#4330) by jkachel@mit.edu
+- **Drop unused JS dependency declarations** (#4354) by asad.ali@arbisoft.com
+- **Refund Stripe-paid orders through the payment gateway** (#4428) by jkachel@mit.edu
+- **Update dependency minimatch to v11 [SECURITY]** (#4424) by 29139614+renovate[bot]@users.noreply.github.com
+- **Add enrollment and date earned to the learner record API** (#4429) by ahiguera@mit.edu
+- **Update dependency django to v5.2.20 [SECURITY]** (#4416) by 29139614+renovate[bot]@users.noreply.github.com
+- **Restore a paid run's verified enrollment on upgrade and block setting it to audit in admin** (#4356) by ahtisham300@gmail.com
+- **fix: schedule the duplicate discount and double-spent source checks** (#4357) by 88967643+Anas12091101@users.noreply.github.com
+
 ## [2026.12.15.1] - 2026-12-15
 
 ### Changes
