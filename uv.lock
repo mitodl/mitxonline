@@ -795,16 +795,17 @@ wheels = [
 
 [[package]]
 name = "django-anymail"
-version = "11.1"
+version = "15.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "django" },
+    { name = "idna" },
     { name = "requests" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9b/bf/cfbb881d794ac470f56372e8348a3f492a8cf224ac0a3e59b4f63c82350e/django_anymail-11.1.tar.gz", hash = "sha256:ec373c0a2d79f5e6a3ecda819c8087af0b0e114e4ec1d8576dea4c786f9b2a59", size = 94145, upload-time = "2024-08-07T19:50:08.415Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/33/54/9bdd14efe04826a16f46eefb1a555017b64f73907087a2da1feec47949aa/django_anymail-15.3.tar.gz", hash = "sha256:37b8731308a5f181d359a896ea8981d787936c37d1b95f473f514b0e648fbf8b", size = 110793, upload-time = "2026-11-24T17:18:30.603Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2e/82/0d33bc1edf5845709709d3f1e883bc9e42726a80286d07e32e6566c4dc69/django_anymail-11.1-py3-none-any.whl", hash = "sha256:f1a5b2de713f46fbdf311f875a9546511e4aa9bfa1c3f8350d21b43e75579acc", size = 130212, upload-time = "2024-08-07T19:50:06.383Z" },
+    { url = "https://files.pythonhosted.org/packages/db/10/e1bd7ff01ddbf4353d0ad46919883e08902b26ddc04d90300d9ee964880b/django_anymail-15.3-py3-none-any.whl", hash = "sha256:b2a27c5129a3cedaebe93348839aa4776e238ddcd040ca4e0ae5f5bb15fb10a7", size = 151000, upload-time = "2026-11-24T17:18:29.255Z" },
 ]
 
 [[package]]
@@ -2324,7 +2325,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.1,!=8.2.0" },
     { name = "dj-database-url", specifier = ">=3.1.2,<4" },
     { name = "django", specifier = ">=5.2,<5.3" },
-    { name = "django-anymail", extras = ["mailgun"], specifier = ">=11.1,<12" },
+    { name = "django-anymail", extras = ["mailgun"], specifier = ">=15.3,<16" },
     { name = "django-cors-headers", specifier = ">=4.0.0,<5" },
     { name = "django-countries", specifier = ">=7.2.1,<8" },
     { name = "django-filter", specifier = ">=24.3,<25" },
