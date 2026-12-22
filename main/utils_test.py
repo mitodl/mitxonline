@@ -1,6 +1,9 @@
 """Utils tests"""
 
 from datetime import date, datetime
+from threading import Timer
+from time import monotonic
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -15,6 +18,7 @@ from main.utils import (
     get_learn_base_url,
     get_learn_product_url,
     get_partitioned_set_difference,
+    get_redis_lock,
     keycloak_realm_url,
     parse_supplied_date,
 )
@@ -161,3 +165,24 @@ def test_date_to_datetime():
 
     with pytest.raises(AttributeError):
         date_to_datetime("this date isn't a date at all", TIME_ZONE)
+
+
+def test_get_redis_lock():
+    """A second caller waits for the lock, and gets it when it is released"""
+    name = f"test-lock-{uuid4()}"
+    holder = get_redis_lock(name, expire=30)
+    waiter = get_redis_lock(name, expire=30)
+
+    assert holder.acquire(blocking=False)
+    start = monotonic()
+    assert not waiter.acquire(timeout=1)
+    assert monotonic() - start >= 0.9
+
+    release = Timer(0.5, holder.release)
+    release.start()
+    start = monotonic()
+    assert waiter.acquire(timeout=8)
+    # Woken by the release, not by its own timeout.
+    assert monotonic() - start < 6
+    release.join()
+    waiter.release()

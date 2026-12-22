@@ -31,7 +31,6 @@ from mitol.google_sheets_deferrals.settings.google_sheets_deferrals import *  # 
 from mitol.google_sheets_refunds.settings.google_sheets_refunds import *  # noqa: F403
 from mitol.payment_gateway.constants import MITOL_PAYMENT_GATEWAY_CYBERSOURCE
 from mitol.scim.settings.scim import *  # noqa: F403
-from redbeat import RedBeatScheduler
 
 from main.celery_utils import OffsettingSchedule
 from main.constants import ENV_TO_LEARN_HOSTNAME_MAP
@@ -933,8 +932,6 @@ CELERY_RESULT_BACKEND = get_string(
     default=_redis_url,
     description="Where celery should put task results, default is Redis URL",
 )
-CELERY_BEAT_SCHEDULER = RedBeatScheduler
-CELERY_REDBEAT_REDIS_URL = _redis_url
 CELERY_TASK_ALWAYS_EAGER = get_bool(
     name="CELERY_TASK_ALWAYS_EAGER",
     default=False,
