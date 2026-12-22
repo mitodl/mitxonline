@@ -40,12 +40,12 @@ class UserRetrieveViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
     required_scopes = ["user"]
 
 
-class CurrentUserRetrieveUpdateViewSet(
+class CurrentUserBaseViewSet(
     mixins.UpdateModelMixin,
     mixins.RetrieveModelMixin,
     viewsets.GenericViewSet,
 ):
-    """User retrieve and update viewsets for the current user"""
+    """Shared skeleton for the viewsets that retrieve and update the current user"""
 
     versioning_class = V0Versioning
     # NOTE: this is a separate viewset from UserRetrieveViewSet because of the differences in permission requirements
@@ -57,6 +57,10 @@ class CurrentUserRetrieveUpdateViewSet(
         """Returns the current request user"""
         # NOTE: this may be a logged in or anonymous user
         return self.request.user
+
+
+class CurrentUserRetrieveUpdateViewSet(CurrentUserBaseViewSet):
+    """User retrieve and update viewsets for the current user"""
 
     def update(self, request, *args, **kwargs):
         with transaction.atomic():
