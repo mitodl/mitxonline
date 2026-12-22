@@ -77,7 +77,15 @@ class ProgramEnrollmentActionsMixin:
     detail_serializer_class = None
 
     def retrieve_program_enrollment(self, request, pk=None):
-        """Retrieve a specific program enrollment."""
+        """
+        Retrieve a specific program enrollment.
+
+        Unlike ``destroy_program_enrollment``, this uses a bare ``.get()``, so an
+        unknown program pk or a user with no enrollment in the program raises
+        ``DoesNotExist`` and surfaces as a 500 rather than a 404. That behavior
+        predates the move to this mixin and is kept so the refactor doesn't
+        change API responses.
+        """
         program = Program.objects.get(pk=pk)
         enrollment = ProgramEnrollment.objects.get(user=request.user, program=program)
         serializer = self.detail_serializer_class(
