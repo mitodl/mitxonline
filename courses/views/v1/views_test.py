@@ -689,6 +689,13 @@ def test_user_enrollments_create_closed_run_invalid(user_drf_client, user):
     assert not CourseRunEnrollment.objects.filter(user=user, run=run).exists()
 
 
+ENROLLMENT_ROUTE_NAMES = [
+    "v1:user-enrollments-api-detail",
+    "v2:user-enrollments-api-detail",
+    "v3:user_enrollments_api-detail",
+]
+
+
 @pytest.mark.parametrize(
     "deactivate_fail, exp_success, exp_status_code",  # noqa: PT006
     [
@@ -696,6 +703,8 @@ def test_user_enrollments_create_closed_run_invalid(user_drf_client, user):
         [True, False, status.HTTP_400_BAD_REQUEST],  # noqa: PT007
     ],
 )
+@pytest.mark.parametrize("ignore_edx_failures", [True, False])
+@pytest.mark.parametrize("route_name", ENROLLMENT_ROUTE_NAMES)
 def test_user_enrollment_delete(  # noqa: PLR0913
     mocker,
     settings,
@@ -704,12 +713,15 @@ def test_user_enrollment_delete(  # noqa: PLR0913
     deactivate_fail,
     exp_success,
     exp_status_code,
+    route_name,
+    ignore_edx_failures,
 ):
     """
-    The user enrollment view DELETE handler should unenroll in edX and deactivate the local enrollment record, and
-    return the appropriate status code depending on the success of the unenrollment.
+    The user enrollment view DELETE handler (v1, v2 and v3) should unenroll in edX and deactivate the local
+    enrollment record, and return the appropriate status code depending on the success of the unenrollment.
+    The IGNORE_EDX_FAILURES setting should be passed through as keep_failed_enrollments.
     """
-    settings.FEATURES[features.IGNORE_EDX_FAILURES] = False
+    settings.FEATURES[features.IGNORE_EDX_FAILURES] = ignore_edx_failures
     enrollment = CourseRunEnrollmentFactory.create(
         user=user, active=True, change_status=None
     )
@@ -723,13 +735,11 @@ def test_user_enrollment_delete(  # noqa: PLR0913
         "courses.views.utils.deactivate_run_enrollment",
         return_value=(None if deactivate_fail else inactive_enrollment),
     )
-    resp = user_drf_client.delete(
-        reverse("v1:user-enrollments-api-detail", kwargs={"pk": enrollment.id})
-    )
+    resp = user_drf_client.delete(reverse(route_name, kwargs={"pk": enrollment.id}))
     patched_deactivate.assert_called_once_with(
         enrollment,
         change_status=ENROLL_CHANGE_STATUS_UNENROLLED,
-        keep_failed_enrollments=False,
+        keep_failed_enrollments=ignore_edx_failures,
     )
     assert resp.status_code == exp_status_code
     final_enrollment = patched_deactivate.return_value
@@ -738,18 +748,19 @@ def test_user_enrollment_delete(  # noqa: PLR0913
         assert final_enrollment.edx_emails_subscription is False
 
 
-def test_user_enrollment_delete_other_fail(mocker, settings, user_drf_client, user):
+@pytest.mark.parametrize("route_name", ENROLLMENT_ROUTE_NAMES)
+def test_user_enrollment_delete_other_fail(
+    mocker, settings, user_drf_client, user, route_name
+):
     """
-    The user enrollment view DELETE handler should reject a request to deactivate another user's enrollment
+    The user enrollment view DELETE handler (v1, v2 and v3) should reject a request to deactivate another user's enrollment
     """
     other_user_enrollment = CourseRunEnrollmentFactory.create(
         user__username="other-user", active=True, change_status=None
     )
     patched_deactivate = mocker.patch("courses.views.utils.deactivate_run_enrollment")
     resp = user_drf_client.delete(
-        reverse(
-            "v1:user-enrollments-api-detail", kwargs={"pk": other_user_enrollment.id}
-        )
+        reverse(route_name, kwargs={"pk": other_user_enrollment.id})
     )
     assert resp.status_code == status.HTTP_404_NOT_FOUND
     patched_deactivate.assert_not_called()

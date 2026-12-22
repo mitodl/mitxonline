@@ -15,7 +15,7 @@ from courses.constants import ENROLL_CHANGE_STATUS_UNENROLLED
 from main import features
 from main.pagination import Pagination
 
-__all__ = ["Pagination", "ReadableIdLookupMixin", "unenroll_run_enrollment"]
+__all__ = ["Pagination", "ReadableIdLookupMixin"]
 
 
 class ReadableIdLookupMixin:
@@ -47,8 +47,9 @@ def unenroll_run_enrollment(enrollment):
     """
     Unenroll the user from a course run enrollment.
 
-    Returns a 204 response on success and a 400 response if the enrollment
-    could not be deactivated.
+    Returns a 204 response on success. Returns a 400 response if the edX
+    unenroll fails and IGNORE_EDX_FAILURES is off; with the flag on, an edX
+    failure still deactivates the enrollment locally and returns 204.
     """
     deactivated_enrollment = deactivate_run_enrollment(
         enrollment,
