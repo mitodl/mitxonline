@@ -689,6 +689,31 @@ def test_user_enrollments_create_closed_run_invalid(user_drf_client, user):
     assert not CourseRunEnrollment.objects.filter(user=user, run=run).exists()
 
 
+def test_user_enrollments_create_closed_run_existing_enrollment(
+    mocker, user_drf_client, user
+):
+    """
+    A learner who already holds an active seat isn't blocked by a closed window.
+
+    The window governs getting into a run; mode changes and idempotent retries
+    for an existing enrollment must keep working after it closes.
+    """
+    course = CourseFactory.create()
+    run = CourseRunFactory.create(course=course, past_enrollment_end=True)
+    enrollment = CourseRunEnrollmentFactory.create(user=user, run=run, active=True)
+    patched_enroll = mocker.patch(
+        "courses.serializers.utils.create_run_enrollments",
+        return_value=([enrollment], True),
+    )
+
+    resp = user_drf_client.post(
+        reverse("v1:user-enrollments-api-list"), data={"run_id": run.id}
+    )
+
+    assert resp.status_code == status.HTTP_201_CREATED
+    patched_enroll.assert_called_once()
+
+
 ENROLLMENT_ROUTE_NAMES = [
     "v1:user-enrollments-api-detail",
     "v2:user-enrollments-api-detail",
