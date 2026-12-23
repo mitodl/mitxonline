@@ -805,9 +805,10 @@ def test_get_active_manual_approval_uses_newest_approval(settings):
 
 @pytest.mark.parametrize("courseware_factory", [CourseRunFactory, ProgramFactory])
 def test_verify_user_with_exports_uses_manual_approval_for_other_courseware(
-    mocker, export_settings, courseware_factory
+    mocker, settings, export_settings, courseware_factory
 ):
     """An unexpired manual approval for one run accepts any run or program without a new check."""
+    settings.EXPORT_COMPLIANCE_MANUAL_APPROVAL_MONTHS = 12
     user = UserFactory.create()
     approval = _approved_log(
         user, CourseRunFactory.create(), now_in_utc() - relativedelta(months=6)
