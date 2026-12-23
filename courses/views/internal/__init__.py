@@ -1,12 +1,10 @@
 """Internal-only views for courses."""
 
-from django.contrib.contenttypes.models import ContentType
 from django.db.models import Prefetch
 from prefetch import PrefetchOption
 from rest_framework import viewsets
 from rest_framework_api_key.permissions import HasAPIKey
 
-from b2b.models import ContractPage
 from courses.models import (
     Course,
     CourseRun,
@@ -15,8 +13,7 @@ from courses.models import (
 from courses.permissions import IsEtlUser
 from courses.serializers.internal import IngestibleCourseWithCourseRunsSerializer
 from courses.utils import live_certificate_page_exists, verified_courserun_exists
-from courses.views.utils import Pagination
-from ecommerce.models import Product
+from courses.views.utils import Pagination, build_course_run_prefetch
 
 
 class IngestibleCourseViewSet(viewsets.ReadOnlyModelViewSet):
@@ -41,40 +38,13 @@ class IngestibleCourseViewSet(viewsets.ReadOnlyModelViewSet):
         # page__feature_image matches the v2 CourseViewSet: CoursePageSerializer
         # .get_feature_image_src dereferences it for every serialized course.
         queryset = Course.objects.select_related("page", "page__feature_image")
-        # Use Prefetch for reverse GenericRelation (products on CourseRun)
-        # 1. Get the ContentType object for the CourseRun model
-        courserun_content_type = ContentType.objects.get_for_model(CourseRun)
-        # 2. Create a Prefetch object to specify the queryset for the 'tags' relation
-        # This internal queryset only fetches products related to the CourseRun content type
-        courserun_product_queryset = Product.objects.filter(
-            content_type=courserun_content_type
-        )
-        # 3. Use prefetch_related on main queryset, referencing the reverse relation's name (e.g., 'products')
-        products_prefetch = Prefetch(
-            "products",
-            queryset=courserun_product_queryset,
-            to_attr="prefetched_products",
-        )
-        modes_prefetch = Prefetch(
-            "enrollment_modes",
-            to_attr="prefetched_enrollment_modes",
-        )
-        # No to_attr: this has to land in the plain "courseruns" prefetch cache,
-        # because Course.first_unexpired_run reads self.courseruns.all(). Under a
-        # to_attr-only prefetch that cache stays empty and every serialized
-        # course issues its own query. IngestibleCourseWithCourseRunsSerializer
-        # already falls back to instance.courseruns, so nothing else changes.
-        # Narrowed to organization_id - see CourseViewSet for why.
-        contracts_prefetch = Prefetch(
-            "b2b_contracts",
-            queryset=ContractPage.active_objects.only("organization_id"),
-        )
-        course_runs_prefetch = Prefetch(
-            "courseruns",
-            queryset=CourseRun.all_objects.order_by("id").prefetch_related(
-                modes_prefetch, products_prefetch, contracts_prefetch
-            ),
-        )
+        # No to_attr on the courseruns prefetch: it has to land in the plain
+        # "courseruns" prefetch cache, because Course.first_unexpired_run reads
+        # self.courseruns.all(). Under a to_attr-only prefetch that cache stays
+        # empty and every serialized course issues its own query.
+        # IngestibleCourseWithCourseRunsSerializer already falls back to
+        # instance.courseruns, so nothing else changes.
+        course_runs_prefetch = build_course_run_prefetch(CourseRun.all_objects)
         dated_runs_prefetch = Prefetch(
             "courseruns",
             queryset=CourseRun.all_objects.enrollable().filter(is_self_paced=False),
