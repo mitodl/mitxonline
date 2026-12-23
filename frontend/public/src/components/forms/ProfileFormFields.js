@@ -24,27 +24,6 @@ const seedYear = moment().year()
 export const NAME_REGEX_FAIL_MESSAGE =
   "Name cannot start with a special character (~!@&)(+:'.?,-), and cannot contain any of (/^$#*=[]`%_;\\<>{}\"|)"
 
-export const legalAddressValidation = yup.object().shape({
-  name:          yup.string().required().label("Full Name").min(2).max(254),
-  legal_address: yup.object().shape({
-    country: yup
-      .string()
-      .required()
-      .label("Country")
-      .matches(/^[A-Z]+$/, "Country code must be uppercase letters only")
-      .min(2, "Country code must be exactly 2 letters")
-      .max(2, "Country code must be exactly 2 letters"),
-    state: yup
-      .string()
-      .label("State")
-      .when("country", {
-        is:        value => value === "US" || value === "CA",
-        then:      yup.string().required().typeError("State is a required field"),
-        otherwise: yup.string().nullable()
-      })
-  })
-})
-
 export const legalAddressCountryValidation = yup.object().shape({
   legal_address: yup.object().shape({
     country: yup
@@ -110,17 +89,6 @@ export const needsComplianceInfo = (user: ?CurrentUser): boolean => {
     missing.length > 0 :
     missing.some(field => field !== "state" && field !== "postal_code")
 }
-
-export const profileValidation = yup.object().shape({
-  user_profile: yup.object().shape({
-    gender:        yup.string().label("Gender").nullable(),
-    year_of_birth: yup
-      .number()
-      .min(13 - new Date().getFullYear())
-      .label("Year of Birth")
-      .required()
-  })
-})
 
 export const addlProfileFieldsValidation = yup.object().shape({
   user_profile: yup.object().shape({
@@ -471,148 +439,6 @@ export const LegalAddressComplianceFields = ({
           </div>
         )
       })}
-    </React.Fragment>
-  )
-}
-
-export const LegalAddressFields = ({
-  errors,
-  countries,
-  values
-}: LegalAddressProps) => {
-  const addressErrors = errors && errors.legal_address
-  return (
-    <React.Fragment>
-      <div className="form-group">
-        <CardLabel
-          htmlFor="name"
-          isRequired={true}
-          label="Full Name"
-          subLabel="Name that will appear on your certificates"
-        />
-        <Field
-          type="text"
-          name="name"
-          id="name"
-          className="form-control"
-          autoComplete="name"
-          aria-invalid={errors.name ? "true" : null}
-          aria-describedby={errors.name ? "full-name-error" : null}
-          aria-label="Full Name"
-          aria-description="Name that will appear on your certificates"
-        />
-        <ErrorMessage name="name" component={FormError} />
-      </div>
-      <div className="form-group">
-        <CardLabel
-          htmlFor="legal_address.country"
-          isRequired={true}
-          label="Country"
-        />
-        <Field
-          component="select"
-          name="legal_address.country"
-          id="legal_address.country"
-          aria-invalid={addressErrors && addressErrors.country ? "true" : null}
-          aria-describedby={
-            addressErrors && addressErrors.country ? "country-error" : null
-          }
-          className="form-control"
-          autoComplete="country"
-          required
-          title="The country where you live."
-        >
-          <option value="">-----</option>
-          {countries ?
-            countries.map((country, i) => (
-              <option key={i} value={country.code}>
-                {country.name}
-              </option>
-            )) :
-            null}
-        </Field>
-        <ErrorMessage
-          id="country-error"
-          name="legal_address.country"
-          component={FormError}
-        />
-      </div>
-      {findStates(values.legal_address.country, countries) ? (
-        <div className="form-group">
-          <CardLabel
-            htmlFor="legal_address.state"
-            isRequired={true}
-            label="State"
-          />
-          <Field
-            component="select"
-            name="legal_address.state"
-            id="legal_address.state"
-            aria-invalid={addressErrors && addressErrors.state ? "true" : null}
-            aria-describedby={
-              addressErrors && addressErrors.state ? "state-error" : null
-            }
-            aria-description="The state, territory, or province where you live."
-            className="form-control"
-            autoComplete="state"
-            title="The state, territory, or province where you live."
-            required
-          >
-            <option value="">-----</option>
-            {findStates(values.legal_address.country, countries) ?
-              findStates(values.legal_address.country, countries).map(
-                (state, i) => (
-                  <option key={i} value={state.code}>
-                    {state.name}
-                  </option>
-                )
-              ) :
-              null}
-          </Field>
-          <ErrorMessage
-            id="state-error"
-            name="legal_address.state"
-            component={FormError}
-          />
-        </div>
-      ) : null}
-    </React.Fragment>
-  )
-}
-
-export const GenderAndDOBProfileFields = errors => {
-  return (
-    <React.Fragment>
-      <div className="row small-gap">
-        <div className="col">
-          <div className="form-group">
-            <CardLabel htmlFor="user_profile.gender" label="Gender" />
-
-            <Field
-              component="select"
-              name="user_profile.gender"
-              id="user_profile.gender"
-              className="form-control"
-              title="Select your gender."
-            >
-              <option value="">-----</option>
-              <option value="f">Female</option>
-              <option value="m">Male</option>
-              <option value="t">Transgender</option>
-              <option value="nb">Non-binary/non-conforming</option>
-              <option value="o">Other / Prefer not to say</option>
-            </Field>
-            <ErrorMessage
-              name="user_profile.gender"
-              id="user_profile.genderError"
-              component={FormError}
-            />
-          </div>
-        </div>
-        <div className="col">
-          <div className="form-group">{renderYearOfBirthField(errors)}</div>
-        </div>
-      </div>
     </React.Fragment>
   )
 }
