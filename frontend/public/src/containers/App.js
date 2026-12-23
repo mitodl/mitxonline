@@ -26,7 +26,6 @@ import CartPage from "./pages/checkout/CartPage"
 import OrderHistory from "./pages/checkout/OrderHistory"
 import OrderReceiptPage from "./pages/checkout/OrderReceiptPage"
 import LearnerRecordsPage from "./pages/records/LearnerRecordsPage"
-import CatalogPage from "./pages/CatalogPage"
 
 import type { Match, Location } from "react-router"
 import type { CurrentUser } from "../flow/authTypes"
@@ -173,18 +172,6 @@ export class App extends React.Component<Props, void> {
             <PrivateRoute
               path={urljoin(match.url, String(routes.learnerRecords))}
               component={LearnerRecordsPage}
-            />
-            <Route
-              path={urljoin(match.url, String(routes.catalogTabByDepartment))}
-              component={CatalogPage}
-            />
-            <Route
-              path={urljoin(match.url, String(routes.catalogTab))}
-              component={CatalogPage}
-            />
-            <Route
-              path={urljoin(match.url, String(routes.catalog))}
-              component={CatalogPage}
             />
           </Switch>
         </div>

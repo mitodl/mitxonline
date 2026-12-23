@@ -9,7 +9,6 @@ import { NODETYPE_OPERATOR, NODETYPE_COURSE, NODEOPER_ALL } from "../constants"
 import type {
   CourseRunDetail,
   CourseRun,
-  CourseDetail,
   RequirementNode,
   LearnerRecord,
   ProgramRequirement
@@ -68,12 +67,6 @@ export const generateStartDateText = (run: CourseRunDetail) => {
   }
 
   return null
-}
-
-export const isFinancialAssistanceAvailable = (run: CourseRunDetail) => {
-  return run.course.page ?
-    !!run.course.page.financial_assistance_form_url :
-    false
 }
 
 const isNodeCompleted = (
@@ -150,34 +143,4 @@ export const learnerProgramIsCompleted = (learnerRecord: LearnerRecord) => {
     return requirementsDone && electivesDone
   }
   return !!requirementsDone
-}
-
-export const getFirstRelevantRun = (
-  course: CourseDetail,
-  courseRuns: Array<CourseRunDetail>
-) => {
-  /*
-   Finds the next most relevant course run:
-   - If the course has a next_run_id, return that run
-   - If there are no runs, return null
-
-   Args:
-   course: CourseDetail - the course itself
-   courseRuns: Array<CourseRunDetail> - the course runs to search
-
-   Returns: CourseRunDetail
-  */
-
-  if (
-    course.courseruns.length === 0 ||
-    courseRuns === null ||
-    courseRuns.length === 0
-  ) {
-    return null
-  }
-
-  if (course.next_run_id) {
-    return courseRuns.find(run => run.id === course.next_run_id)
-  }
-  return null
 }

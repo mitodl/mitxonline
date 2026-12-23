@@ -11,12 +11,12 @@ describe("AnonymousMenu component", () => {
     it(`has a catalog link and a gateway login link when mobileView=${String(
       mobileView
     )}`, () => {
-      const links = shallow(<AnonymousMenu mobileView={mobileView} />).find(
-        "MixedLink"
-      )
-      assert.equal(links.length, 2)
-      assert.equal(links.at(0).prop("dest"), routes.catalog)
-      assert.equal(links.at(1).prop("dest"), routes.apiGatewayLogin)
+      const menu = shallow(<AnonymousMenu mobileView={mobileView} />)
+      // A plain anchor: the catalog lives on MIT Learn, so it needs a page load
+      assert.equal(menu.find("a#catalog").prop("href"), routes.catalog)
+      const links = menu.find("MixedLink")
+      assert.equal(links.length, 1)
+      assert.equal(links.at(0).prop("dest"), routes.apiGatewayLogin)
     })
   })
 })

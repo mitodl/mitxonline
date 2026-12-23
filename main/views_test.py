@@ -74,6 +74,22 @@ def test_dashboard_redirect_preserves_query_params(settings):
 
 
 @pytest.mark.parametrize(
+    ("path", "query"),
+    [
+        ("/catalog/", ""),
+        ("/catalog/programs/", ""),
+        ("/catalog/courses/economics", "?a=1"),
+    ],
+)
+def test_catalog_redirects_to_learn(settings, path, query):
+    """Every legacy catalog path is permanently redirected to MITx on MIT Learn."""
+    response = Client().get(f"{path}{query}", follow=False)
+
+    assert response.status_code == 301
+    assert response.url == f"{settings.MIT_LEARN_BASE_URL}/c/unit/mitx{query}"
+
+
+@pytest.mark.parametrize(
     ("path", "expect_noindex"),
     [
         ("/records/", True),

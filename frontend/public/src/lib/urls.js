@@ -5,24 +5,17 @@ import qs from "query-string"
 
 export const getNextParam = (search: string) => qs.parse(search).next || "/"
 
-export const learnProductUrl = (productType: string, readableId: string) => {
-  const base = SETTINGS.mit_learn_base_url || "https://learn.mit.edu"
-  return `${base}/${productType}/${readableId}`
-}
-
 export const routes = {
-  root:                   "/",
-  dashboard:              "/dashboard/",
-  profile:                "/profile/",
-  create_profile:         "/create-profile/",
-  create_profile_extra:   "/create-profile-extra/",
-  accountSettings:        "/account-settings/",
-  logout:                 "/logout/",
-  orderHistory:           "/orders/history",
-  catalogTabByDepartment: "/catalog/:tab/:department",
-  catalogTab:             "/catalog/:tab",
-  catalog:                "/catalog/",
-  apiGatewayLogin:        "/login/",
+  root:                 "/",
+  dashboard:            "/dashboard/",
+  profile:              "/profile/",
+  create_profile:       "/create-profile/",
+  create_profile_extra: "/create-profile-extra/",
+  accountSettings:      "/account-settings/",
+  logout:               "/logout/",
+  orderHistory:         "/orders/history",
+  catalog:              "/catalog/",
+  apiGatewayLogin:      "/login/",
 
   account: include("/account/", {
     action: include("action/start/", {

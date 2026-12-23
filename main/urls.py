@@ -26,6 +26,7 @@ from wagtail.documents import urls as wagtaildocs_urls
 from cms.views import instructor_page
 from cms.wagtail_api.urls import api_router as wagtail_api_router
 from main.views import (
+    catalog,
     cms_signin_redirect_to_site_signin,
     create_account_redirect,
     dashboard,
@@ -75,7 +76,7 @@ urlpatterns = [
     re_path(r"^orders/history/.*", index, name="order-history"),
     re_path(r"^orders/receipt/.*", index, name="order-receipt"),
     re_path(r"^records/.*", index, {"noindex": True}, name="learner-records"),
-    re_path(r"^catalog/", index, name="catalog"),
+    re_path(r"^catalog/", catalog, name="catalog"),
     path("api/instructor/<int:pk>/", instructor_page, name="cms_instructor_page"),
     # Wagtail
     re_path(

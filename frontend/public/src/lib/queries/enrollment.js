@@ -1,26 +1,6 @@
-import { pathOr } from "ramda"
-
 import { getCsrfOptions, nextState } from "./util"
-import { emptyOrNil } from "../util"
 
-export const programEnrollmentsSelector = pathOr(null, [
-  "entities",
-  "program_enrollments"
-])
-
-export const programEnrollmentsQueryKey = "program_enrollments"
 export const learnerRecordQueryKey = "learner_record"
-
-export const programEnrollmentsQuery = () => ({
-  queryKey:  programEnrollmentsQueryKey,
-  url:       "/api/v1/program_enrollments/",
-  transform: json => ({
-    program_enrollments: json
-  }),
-  update: {
-    program_enrollments: nextState
-  }
-})
 
 export const learnerRecordQuery = (programId: number) => ({
   queryKey:  learnerRecordQueryKey,
@@ -41,28 +21,6 @@ export const sharedLearnerRecordQuery = (uuid: string) => ({
   }),
   update: {
     learnerRecord: nextState
-  }
-})
-
-export const deactivateEnrollmentMutation = (enrollmentId: number) => ({
-  url:     `/api/v1/enrollments/${enrollmentId}/`,
-  options: {
-    ...getCsrfOptions(),
-    method: "DELETE"
-  },
-  update: {
-    program_enrollments: prevProgramEnrollments => {
-      return emptyOrNil(prevProgramEnrollments) ?
-        [] :
-        prevProgramEnrollments.map(programEnrollment => {
-          return {
-            ...programEnrollment,
-            enrollments: programEnrollment.enrollments.filter(
-              enrollment => enrollment.id !== enrollmentId
-            )
-          }
-        })
-    }
   }
 })
 
@@ -98,30 +56,4 @@ export const revokeLearnerRecordSharingLinkMutation = (programId: number) => ({
   update: {
     learnerRecord: nextState
   }
-})
-
-export const enrollmentMutation = (runId: number) => ({
-  url:  `/enrollments/`,
-  body: {
-    run:   `${runId}`,
-    isapi: true
-  },
-  options: {
-    ...getCsrfOptions(),
-    method: "POST"
-  },
-  update: {}
-})
-
-export const programEnrollmentQuery = (programId: number) => ({
-  url:  `/api/v3/program_enrollments/`,
-  body: {
-    program_id: `${programId}`,
-    isapi:      true
-  },
-  options: {
-    ...getCsrfOptions(),
-    method: "POST"
-  },
-  update: {}
 })
