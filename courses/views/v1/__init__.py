@@ -64,7 +64,7 @@ from courses.utils import (
     get_program_certificate_by_enrollment,
     get_unenrollable_courses,
 )
-from courses.views.utils import unenroll_run_enrollment
+from courses.views.utils import ProgramEnrollmentActionsMixin, unenroll_run_enrollment
 from ecommerce.models import FulfilledOrder, OrderStatus, PendingOrder, Product
 from hubspot_sync.task_helpers import sync_hubspot_deal
 from main import features
@@ -508,8 +508,9 @@ class UserEnrollmentsApiViewSet(
             raise NotImplementedError
 
 
-class UserProgramEnrollmentsViewSet(viewsets.ViewSet):
+class UserProgramEnrollmentsViewSet(ProgramEnrollmentActionsMixin, viewsets.ViewSet):
     permission_classes = [IsAuthenticated]
+    detail_serializer_class = UserProgramEnrollmentDetailSerializer
 
     id_parameter = OpenApiParameter(
         name="id",
@@ -569,12 +570,7 @@ class UserProgramEnrollmentsViewSet(viewsets.ViewSet):
         """
         Retrieve a specific program enrollment.
         """
-        program = Program.objects.get(pk=pk)
-        enrollment = ProgramEnrollment.objects.get(user=request.user, program=program)
-        serializer = UserProgramEnrollmentDetailSerializer(
-            enrollment, context={"request": request}
-        )
-        return Response(serializer.data)
+        return self.retrieve_program_enrollment(request, pk)
 
     @extend_schema(
         responses={200: UserProgramEnrollmentDetailSerializer},
@@ -586,22 +582,7 @@ class UserProgramEnrollmentsViewSet(viewsets.ViewSet):
         function for CourseRunEnrollments; edX doesn't really know what programs
         are so there's nothing to process there.
         """
-
-        program = get_object_or_404(Program, pk=pk)
-        enrollment = ProgramEnrollment.objects.filter(
-            user=request.user, program=program
-        ).first()
-        if enrollment:
-            if not enrollment.can_unenroll:
-                return Response(
-                    {
-                        "message": "Cannot unenroll from a purchased program, contact support."
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            enrollment.deactivate_and_save(ENROLL_CHANGE_STATUS_UNENROLLED)
-
-        return self.list(request)
+        return self.destroy_program_enrollment(request, pk)
 
 
 class PartnerSchoolViewSet(viewsets.ReadOnlyModelViewSet):

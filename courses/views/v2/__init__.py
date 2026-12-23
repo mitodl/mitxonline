@@ -80,7 +80,7 @@ from courses.utils import (
     live_certificate_page_exists,
     verified_courserun_exists,
 )
-from courses.views.utils import unenroll_run_enrollment
+from courses.views.utils import ProgramEnrollmentActionsMixin, unenroll_run_enrollment
 from ecommerce.api import create_verified_program_course_run_enrollment
 from ecommerce.exceptions import VerifiedProgramInvalidOrderError
 from ecommerce.models import Product
@@ -1091,10 +1091,11 @@ class ProgramCertificateRetrieveViewSet(_BaseCertificateRetrieveViewSet):
     queryset = ProgramCertificate.objects.prefetch_related("user")
 
 
-class UserProgramEnrollmentsViewSet(viewsets.ViewSet):
+class UserProgramEnrollmentsViewSet(ProgramEnrollmentActionsMixin, viewsets.ViewSet):
     """ViewSet for user program and courserun enrollments with v2 serializers."""
 
     permission_classes = [IsAuthenticated]
+    detail_serializer_class = UserProgramEnrollmentDetailSerializer
 
     id_parameter = OpenApiParameter(
         name="id",
@@ -1161,12 +1162,7 @@ class UserProgramEnrollmentsViewSet(viewsets.ViewSet):
         """
         Retrieve a specific program enrollment using v2 serializers.
         """
-        program = Program.objects.get(pk=pk)
-        enrollment = ProgramEnrollment.objects.get(user=request.user, program=program)
-        serializer = UserProgramEnrollmentDetailSerializer(
-            enrollment, context={"request": request}
-        )
-        return Response(serializer.data)
+        return self.retrieve_program_enrollment(request, pk)
 
     @extend_schema(
         operation_id="v2_program_enrollments_destroy",
@@ -1179,22 +1175,7 @@ class UserProgramEnrollmentsViewSet(viewsets.ViewSet):
         function for CourseRunEnrollments; edX doesn't really know what programs
         are so there's nothing to process there.
         """
-
-        program = get_object_or_404(Program, pk=pk)
-        enrollment = ProgramEnrollment.objects.filter(
-            user=request.user, program=program
-        ).first()
-        if enrollment:
-            if not enrollment.can_unenroll:
-                return Response(
-                    {
-                        "message": "Cannot unenroll from a purchased program, contact support."
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            enrollment.deactivate_and_save(ENROLL_CHANGE_STATUS_UNENROLLED)
-
-        return self.list(request)
+        return self.destroy_program_enrollment(request, pk)
 
 
 @extend_schema(
