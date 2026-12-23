@@ -1,0 +1,50 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">{% translate 'Home' %}</a>
+  &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+  &rsaquo; <a href="{% url 'admin:users_user_changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+  &rsaquo; <a href="{{ user_change_url }}">{{ retiring_user }}</a>
+  &rsaquo; Retire
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+  {% if not retiring_user.is_active %}
+    <p>This user is already deactivated.</p>
+    <p><a href="{{ user_change_url }}" class="button">Back to user</a></p>
+  {% else %}
+    <p>Retiring <strong>{{ retiring_user.email }}</strong>{% if retiring_user.edx_username %} (edX username <strong>{{ retiring_user.edx_username }}</strong>){% endif %} will:</p>
+    <ol>
+      <li>Change their email to a retired placeholder address, here and on edX, so the original email can be used by another account.</li>
+      <li>Request retirement of their edX account.</li>
+      <li>Deactivate their MITx Online account and make their password unusable.</li>
+    </ol>
+    <p><strong>This can't be undone.</strong></p>
+
+    <form method="post">
+      {% csrf_token %}
+      <p>
+        <label>
+          <input type="checkbox" name="block_email" value="1">
+          Also add the original email to the blocklist, so it <em>can't</em> be used to sign up again
+        </label>
+      </p>
+      <p>
+        <label>
+          <input type="checkbox" name="skip_edx" value="1" {% if not has_edx_user %}checked{% endif %}>
+          Skip edX (use when the user has no edX account)
+        </label>
+        {% if not has_edx_user %}<br><small>This user has no synced edX account.</small>{% endif %}
+      </p>
+      <div class="submit-row">
+        <input type="submit" class="default" value="Yes, retire this user">
+        <a href="{{ user_change_url }}" class="button cancel-link">Cancel</a>
+      </div>
+    </form>
+  {% endif %}
+</div>
+{% endblock %}
