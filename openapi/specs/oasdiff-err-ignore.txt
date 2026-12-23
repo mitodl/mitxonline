@@ -116,3 +116,16 @@ PUT /api/v0/change-emails/{code}/ api path removed without deprecation
 # Delete this block once the change has shipped to `release`.
 GET /api/v1/departments/ API path removed without deprecation
 GET /api/v1/departments/{id}/ API path removed without deprecation
+
+# Course and program pages' `price` StreamField is removed (ag/remove_price).
+# It was free text ("price details") that the page's list_price and
+# min_price/max_price fields replaced, so the Wagtail pages API stops sending
+# it. MITx Online's only reader, the program page's certificate track line
+# (ProgramInfoBox), shows the program page's list_price instead, in the same
+# change.
+#
+# Delete this block once the change has shipped to `release`.
+GET /api/v2/pages/?fields=*&type=cms.coursepage removed the required property `items/items/price` from the response with the `200` status
+GET /api/v2/pages/?fields=*&type=cms.programpage removed the required property `items/items/price` from the response with the `200` status
+GET /api/v2/pages/{id}/ removed the required property `oneOf[#/components/schemas/CoursePageItem]/price` from the response with the `200` status
+GET /api/v2/pages/{id}/ removed the required property `oneOf[#/components/schemas/ProgramPageItem]/price` from the response with the `200` status

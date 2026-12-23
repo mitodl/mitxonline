@@ -1006,10 +1006,6 @@ components:
           minimum: -32768
           nullable: true
           description: The maximum number of weeks required to complete the course/program.
-        price:
-          type: array
-          items:
-            $ref: '#/components/schemas/PriceItem'
         min_price:
           type: string
           format: decimal
@@ -1131,7 +1127,6 @@ components:
       - min_weekly_hours
       - min_weeks
       - prerequisites
-      - price
       - show_course_outline
       - testimonials
       - title
@@ -2176,22 +2171,6 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/V2ProgramDetail'
-    PriceItem:
-      type: object
-      description: Serializer for price items used in course pages.
-      properties:
-        type:
-          type: string
-        value:
-          type: object
-          additionalProperties: {}
-        id:
-          type: string
-          format: uuid
-      required:
-      - id
-      - type
-      - value
     ProgramCertificate:
       type: object
       description: ProgramCertificate model serializer
@@ -2248,11 +2227,6 @@ components:
           description: A short description indicating how much effort is required
             (e.g. 1-3 hours per week).
           maxLength: 100
-        price:
-          type: string
-          nullable: true
-          description: Get the price text from the program page.
-          readOnly: true
         list_price:
           type: string
           format: decimal
@@ -2266,7 +2240,6 @@ components:
       - list_price
       - live
       - page_url
-      - price
     ProgramPageItem:
       type: object
       description: Serializer for individual program page items, including all relevant
@@ -2318,10 +2291,6 @@ components:
           minimum: -32768
           nullable: true
           description: The maximum number of weeks required to complete the course/program.
-        price:
-          type: array
-          items:
-            $ref: '#/components/schemas/PriceItem'
         min_price:
           type: string
           format: decimal
@@ -2420,7 +2389,6 @@ components:
       - min_weekly_hours
       - min_weeks
       - prerequisites
-      - price
       - program_details
       - testimonials
       - title
