@@ -154,7 +154,11 @@ class UserEnrollmentsApiViewSet(
             ),
             Prefetch(
                 "run__products",
-                queryset=Product.objects.only("id", "price", "is_active"),
+                # The generic relation matches products to runs on these two
+                # fields; deferring them costs two queries per product.
+                queryset=Product.objects.only(
+                    "id", "price", "is_active", "object_id", "content_type"
+                ),
                 to_attr="prefetched_products",
             ),
         )

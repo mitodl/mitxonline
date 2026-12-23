@@ -42,7 +42,7 @@ from courses.models import (
 from courses.serializers.v3.programs import SimpleProgramSerializer
 from courses.test_utils import maybe_serialize_course_cert, maybe_serialize_program_cert
 from courses.throttles import EnrollmentEligibilityThrottle
-from ecommerce.factories import OrderFactory
+from ecommerce.factories import OrderFactory, ProductFactory
 from ecommerce.models import OrderStatus
 from main.test_utils import drf_datetime
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE
@@ -490,7 +490,10 @@ def test_user_enrollments_list_query_count_guard(
 
 
 def test_user_enrollments_include_inactive_query_count_is_flat(user_drf_client, user):
-    """More inactive rows, each with a certificate and grade, add no queries."""
+    """
+    More inactive rows, each with a certificate, grade and upgrade product, add
+    no queries.
+    """
     url = reverse("v3:user_enrollments_api-list")
     params = {"include_inactive": "true"}
 
@@ -502,6 +505,7 @@ def test_user_enrollments_include_inactive_query_count_is_flat(user_drf_client, 
             user=user, course_run=enrollment.run, past_issue_date=True
         )
         CourseRunGradeFactory.create(user=user, course_run=enrollment.run)
+        ProductFactory.create(purchasable_object=enrollment.run)
 
     add_inactive_enrollment()
     # The first request also fills one-time caches (sites, content types).
