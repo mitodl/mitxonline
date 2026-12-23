@@ -3737,7 +3737,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@prettier/eslint@npm:prettier-eslint@^16.1.0, prettier-eslint@npm:^16.3.0":
+"@prettier/eslint@npm:prettier-eslint@^16.1.0, prettier-eslint@npm:16.4.1":
   version: 16.4.1
   resolution: "prettier-eslint@npm:16.4.1"
   dependencies:
@@ -9304,7 +9304,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"eslint-plugin-flowtype@npm:^8.0.3":
+"eslint-plugin-flowtype@npm:8.0.3, eslint-plugin-flowtype@npm:^8.0.3":
   version: 8.0.3
   resolution: "eslint-plugin-flowtype@npm:8.0.3"
   dependencies:
@@ -9389,7 +9389,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"eslint-plugin-mocha@npm:^10.4.3":
+"eslint-plugin-mocha@npm:10.5.0":
   version: 10.5.0
   resolution: "eslint-plugin-mocha@npm:10.5.0"
   dependencies:
@@ -9402,7 +9402,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"eslint-plugin-react-hooks@npm:^4.3.0, eslint-plugin-react-hooks@npm:^4.6.2":
+"eslint-plugin-react-hooks@npm:4.6.2, eslint-plugin-react-hooks@npm:^4.3.0":
   version: 4.6.2
   resolution: "eslint-plugin-react-hooks@npm:4.6.2"
   peerDependencies:
@@ -9411,7 +9411,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"eslint-plugin-react@npm:^7.27.1, eslint-plugin-react@npm:^7.34.3":
+"eslint-plugin-react@npm:7.37.5, eslint-plugin-react@npm:^7.27.1":
   version: 7.37.5
   resolution: "eslint-plugin-react@npm:7.37.5"
   dependencies:
@@ -9511,7 +9511,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"eslint@npm:^8.3.0, eslint@npm:^8.51.0, eslint@npm:^8.57.1, eslint@npm:^8.x":
+"eslint@npm:8.57.1, eslint@npm:^8.3.0, eslint@npm:^8.51.0, eslint@npm:^8.57.1":
   version: 8.57.1
   resolution: "eslint@npm:8.57.1"
   dependencies:
@@ -13906,14 +13906,14 @@ __metadata:
     css-loader: "npm:3.6.0"
     enzyme: "npm:3.11.0"
     enzyme-adapter-react-16: "npm:1.15.8"
-    eslint: "npm:^8.x"
+    eslint: "npm:8.57.1"
     eslint-config-google: "npm:0.14.0"
     eslint-config-mitodl: "npm:^2.1.0"
     eslint-plugin-flow-vars: "npm:0.5.0"
-    eslint-plugin-flowtype: "npm:^8.0.3"
-    eslint-plugin-mocha: "npm:^10.4.3"
-    eslint-plugin-react: "npm:^7.34.3"
-    eslint-plugin-react-hooks: "npm:^4.6.2"
+    eslint-plugin-flowtype: "npm:8.0.3"
+    eslint-plugin-mocha: "npm:10.5.0"
+    eslint-plugin-react: "npm:7.37.5"
+    eslint-plugin-react-hooks: "npm:4.6.2"
     expose-loader: "npm:3.1.0"
     fetch-mock: "npm:5.13.1"
     flow-bin: "npm:0.95.1"
@@ -13927,7 +13927,7 @@ __metadata:
     mini-css-extract-plugin: "npm:2.9.4"
     mocha: "npm:9.2.2"
     moment: "npm:2.31.0"
-    moment-locales-webpack-plugin: "npm:^1.2.0"
+    moment-locales-webpack-plugin: "npm:1.2.0"
     moment-timezone: "npm:^0.6.0"
     named-urls: "npm:1.4.0"
     nyc: "npm:15.1.0"
@@ -13936,8 +13936,8 @@ __metadata:
     postcss-loader: "npm:6.2.1"
     posthog-js: "npm:^1.75.4"
     prettier: "npm:2.8.8"
-    prettier-eslint: "npm:^16.3.0"
-    prettier-eslint-cli: "npm:^8.0.1"
+    prettier-eslint: "npm:16.4.1"
+    prettier-eslint-cli: "npm:8.0.1"
     prop-types: "npm:15.8.1"
     query-string: "npm:6.14.1"
     raf: "npm:3.4.1"
@@ -13969,7 +13969,7 @@ __metadata:
     video.js: "npm:7.21.7"
     videojs-youtube: "npm:2.6.1"
     webpack: "npm:5.104.1"
-    webpack-bundle-analyzer: "npm:^4.6.1"
+    webpack-bundle-analyzer: "npm:4.10.2"
     webpack-bundle-tracker: "npm:1.4.0"
     webpack-cli: "npm:6.0.1"
     webpack-dev-server: "npm:5.2.6"
@@ -14061,7 +14061,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"moment-locales-webpack-plugin@npm:^1.2.0":
+"moment-locales-webpack-plugin@npm:1.2.0":
   version: 1.2.0
   resolution: "moment-locales-webpack-plugin@npm:1.2.0"
   dependencies:
@@ -16109,7 +16109,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"prettier-eslint-cli@npm:^8.0.1":
+"prettier-eslint-cli@npm:8.0.1":
   version: 8.0.1
   resolution: "prettier-eslint-cli@npm:8.0.1"
   dependencies:
@@ -20681,7 +20681,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"webpack-bundle-analyzer@npm:^4.6.1":
+"webpack-bundle-analyzer@npm:4.10.2":
   version: 4.10.2
   resolution: "webpack-bundle-analyzer@npm:4.10.2"
   dependencies:
