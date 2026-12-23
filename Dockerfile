@@ -1,7 +1,7 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # hadolint global ignore=DL3008
 
-FROM mitodl/ol-python-base:3.11 AS base
+FROM mitodl/ol-python-base:3.11@sha256:09f1682fd25d37b86ea79b74a7159eaca29f8f0bc73b31149a801564a0ce01e3 AS base
 LABEL maintainer="ODL DevOps <mitx-devops@mit.edu>"
 
 # App-specific apt extras; common-core packages are in mitodl/ol-python-base:3.11.
@@ -57,7 +57,7 @@ COPY . /src
 WORKDIR /src
 
 # ─── Node / frontend asset build ─────────────────────────────────────────────
-FROM node:20.18 AS node
+FROM node:20.18@sha256:bcf90f85634194bc51e92f8add1221c7fdeeff94b7f1ff360aeaa7498086d641 AS node
 
 WORKDIR /src
 # Only the build inputs, so a backend-only change reuses this stage. The
