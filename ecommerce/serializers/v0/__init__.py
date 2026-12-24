@@ -47,6 +47,7 @@ from ecommerce.models import (
 from ecommerce.serializers import (
     BasketTaxFieldsMixin,
     DiscountShapeMixin,
+    InvalidPurchasableObjectTypeError,
     OrderTaxFieldsMixin,
     TaxRecordSerializer,
     UserLocationFieldsMixin,
@@ -239,10 +240,6 @@ class ProgramProductPurchasableObjectSerializer(serializers.ModelSerializer):
     class Meta:
         model = Program
         fields = ["id", "type", "title", "readable_id", "page"]
-
-
-class InvalidPurchasableObjectTypeError(Exception):
-    """Exception raised for invalid purchasable object types."""
 
 
 class ProductPurchasableObjectField(serializers.RelatedField):
