@@ -381,13 +381,6 @@ class User(
         )
 
     @property
-    def should_skip_onboarding(self):
-        user_profile = getattr(self, "user_profile", None)
-        return (
-            user_profile is not None and user_profile.completed_onboarding
-        ) or self.courserunenrollment_set(manager="all_objects").exists()
-
-    @property
     def openedx_user_exists(self):
         """Return True if the openedx user has been created"""
         openedx_user = self.openedx_users.first()

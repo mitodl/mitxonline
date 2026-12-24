@@ -1638,9 +1638,6 @@ def test_flexible_pricing_form_serve_redirects_anonymous_user_to_login(settings)
     # The whole path comes back, query string included, so a visitor arriving
     # from Learn returns to the same chrome-less view they started in.
     assert query["next"] == [f"{form_path}?ecom-service=true"]
-    # Nothing on this form needs the MITxOnline profile, so don't detour through
-    # onboarding on the way back.
-    assert query["skip_onboarding"] == ["1"]
 
 
 def test_flexible_pricing_form_serve_renders_for_authenticated_user():

@@ -3,7 +3,6 @@ import { assert } from "chai"
 
 import {
   qsPartialTokenSelector,
-  qsNextSelector,
   qsVerificationCodeSelector,
   qsErrorSelector,
   qsEmailSelector
@@ -49,24 +48,6 @@ describe("selector utils", () => {
         qsVerificationCodeSelector({}, makeSearchProps("abc=123"))
       )
       assert.isUndefined(qsVerificationCodeSelector({}, makeSearchProps("")))
-    })
-  })
-
-  describe("qsNextSelector", () => {
-    it("should return the next param", () => {
-      const url = "/url/for/next"
-      assert.equal(
-        qsNextSelector(
-          {},
-          makeSearchProps(`abc=123&next=${encodeURIComponent(url)}`)
-        ),
-        url
-      )
-    })
-
-    it("should return '/' if no next param", () => {
-      assert.equal(qsNextSelector({}, makeSearchProps("abc=123")), null)
-      assert.equal(qsNextSelector({}, makeSearchProps("")), null)
     })
   })
 
