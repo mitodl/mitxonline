@@ -37,11 +37,11 @@ def test_create_account_redirects_signed_in_user_to_dashboard(user_client):
     assert response.url == reverse("user-dashboard")
 
 
-@pytest.mark.parametrize("url_name", ["user-dashboard", "staff-dashboard"])
+@pytest.mark.parametrize("url_name", ["user-dashboard", "staff-dashboard", "catalog"])
 def test_never_cache_views(staff_client, url_name):
     """
-    Test that the staff dashboard and the dashboard redirect instruct clients
-    not to cache the response
+    Test that the staff dashboard and the dashboard and catalog redirects
+    instruct clients not to cache the response
     """
     response = staff_client.get(reverse(url_name))
 
@@ -82,7 +82,7 @@ def test_dashboard_redirect_preserves_query_params(settings):
     ],
 )
 def test_catalog_redirects_to_learn(settings, path, query):
-    """Every legacy catalog path is permanently redirected to MITx on MIT Learn."""
+    """Paths under /catalog/ are permanently redirected to MITx on MIT Learn."""
     response = Client().get(f"{path}{query}", follow=False)
 
     assert response.status_code == 301
