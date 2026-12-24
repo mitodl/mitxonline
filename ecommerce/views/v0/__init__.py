@@ -1230,7 +1230,7 @@ class OrderReceiptView(RetrieveAPIView):
 
 
 class ReceiptByRunView(LoginRequiredMixin, View):
-    """Redirects to the receipt page for an order associated with a course run."""
+    """Redirects to the MIT Learn receipt for an order associated with a course run."""
 
     def get(self, request, run_id):
         """Look up the receipt for the given course run and redirect to it."""
@@ -1245,11 +1245,11 @@ class ReceiptByRunView(LoginRequiredMixin, View):
         )
         if paid_run is None:
             raise Http404
-        return redirect(f"/orders/receipt/{paid_run.order_id}/")
+        return redirect(f"{settings.MIT_LEARN_BASE_URL}/receipt/{paid_run.order_id}")
 
 
 class ReceiptByProgramView(LoginRequiredMixin, View):
-    """Redirects to the receipt page for an order associated with a program."""
+    """Redirects to the MIT Learn receipt for an order associated with a program."""
 
     def get(self, request, program_id):
         """Look up the receipt for the given program and redirect to it."""
@@ -1264,7 +1264,9 @@ class ReceiptByProgramView(LoginRequiredMixin, View):
         )
         if paid_program is None:
             raise Http404
-        return redirect(f"/orders/receipt/{paid_program.order_id}/")
+        return redirect(
+            f"{settings.MIT_LEARN_BASE_URL}/receipt/{paid_program.order_id}"
+        )
 
 
 @extend_schema(

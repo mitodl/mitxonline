@@ -21,8 +21,6 @@ import PrivateRoute from "../components/PrivateRoute"
 
 import LoginSso from "./pages/login/LoginSso"
 import CartPage from "./pages/checkout/CartPage"
-import OrderHistory from "./pages/checkout/OrderHistory"
-import OrderReceiptPage from "./pages/checkout/OrderReceiptPage"
 import LearnerRecordsPage from "./pages/records/LearnerRecordsPage"
 
 import type { Match, Location } from "react-router"
@@ -72,14 +70,6 @@ export class App extends React.Component<Props, void> {
     return (
       !!matchPath(location.pathname, {
         path:  urljoin(match.url, String(routes.cart)),
-        exact: false
-      }) ||
-      !!matchPath(location.pathname, {
-        path:  urljoin(match.url, String(routes.orderHistory)),
-        exact: false
-      }) ||
-      !!matchPath(location.pathname, {
-        path:  urljoin(match.url, String(routes.orderReceipt)),
         exact: false
       }) ||
       !!matchPath(location.pathname, {
@@ -150,14 +140,6 @@ export class App extends React.Component<Props, void> {
             <Route
               path={urljoin(match.url, String(routes.sharedLearnerRecord))}
               component={LearnerRecordsPage}
-            />
-            <PrivateRoute
-              path={urljoin(match.url, String(routes.orderHistory))}
-              component={OrderHistory}
-            />
-            <PrivateRoute
-              path={urljoin(match.url, String(routes.orderReceipt))}
-              component={OrderReceiptPage}
             />
             <PrivateRoute
               path={urljoin(match.url, String(routes.learnerRecords))}

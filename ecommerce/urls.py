@@ -23,8 +23,6 @@ from ecommerce.views.legacy import (
     NestedDiscountRedemptionViewSet,
     NestedDiscountTierViewSet,
     NestedUserDiscountViewSet,
-    OrderHistoryViewSet,
-    OrderReceiptView,
     ProductViewSet,
     UserDiscountViewSet,
 )
@@ -37,7 +35,6 @@ router = SimpleRouterWithNesting()
 router.register(r"products/all", AllProductViewSet, basename="all_products_api")
 router.register(r"products", ProductViewSet, basename="products_api")
 router.register(r"checkout", CheckoutApiViewSet, basename="checkout_api")
-router.register(r"orders/history", OrderHistoryViewSet, basename="orderhistory_api")
 router.register(r"discounts/user", UserDiscountViewSet, basename="userdiscounts_api")
 
 discountsRouter = router.register(  # noqa: N816
@@ -105,11 +102,6 @@ urlpatterns = [
         r"^checkout/anonymous/?$",
         AnonymousCheckoutView.as_view(),
         name="checkout-anonymous",
-    ),
-    path(
-        "api/orders/receipt/<int:pk>/",
-        OrderReceiptView.as_view(),
-        name="order_receipt_api",
     ),
     re_path(
         r"^api/checkout/result/",

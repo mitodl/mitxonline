@@ -153,40 +153,6 @@ describe("Top-level App", () => {
     assert.isFalse(inner.find("Header").exists())
   })
 
-  it("does not render header on order history page", async () => {
-    helper.handleRequestStub.returns(anonymousUser)
-    renderPage = helper.configureMountRenderer(
-      App,
-      InnerApp,
-      {},
-      {
-        match:    { url: routes.root },
-        location: {
-          pathname: "/orders/history"
-        }
-      }
-    )
-    const { inner } = await renderPage()
-    assert.isFalse(inner.find("Header").exists())
-  })
-
-  it("does not render header on order receipt page", async () => {
-    helper.handleRequestStub.returns(anonymousUser)
-    renderPage = helper.configureMountRenderer(
-      App,
-      InnerApp,
-      {},
-      {
-        match:    { url: routes.root },
-        location: {
-          pathname: "/orders/receipt/123"
-        }
-      }
-    )
-    const { inner } = await renderPage()
-    assert.isFalse(inner.find("Header").exists())
-  })
-
   it("does not render header on learner record page", async () => {
     helper.handleRequestStub.returns(anonymousUser)
     renderPage = helper.configureMountRenderer(
