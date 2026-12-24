@@ -51,7 +51,6 @@ from courses.api import (
     VERIFIABLE_CREDENTIAL_STATUS_DISABLED_NO_CRITERIA,
     VERIFIABLE_CREDENTIAL_STATUS_ENABLED,
     VERIFIABLE_CREDENTIAL_STATUS_NO_CRITERIA,
-    ProgramCertificateResult,
     ProgramCertificateSkipReason,
     ProgramCompletionEnrollmentStatus,
     _export_compliance_check_skipped,
@@ -7500,18 +7499,22 @@ def test_generate_program_certificates_on_completion_isolates_failures(user, moc
     log_mock.exception.assert_called_once()
 
 
-def test_generate_program_certificates_on_completion_rolls_back_unsaved_certificate(
+def test_generate_program_certificates_on_completion_keeps_enrollment_without_certificate(
     user, mocker
 ):
-    """A new enrollment is rolled back when its certificate fails to save."""
+    """
+    An enrollment whose certificate fails to save is kept: the nightly
+    certificate job only finds enrolled learners, so it can issue it later.
+    """
     program = _completed_program(user)
     mocker.patch(
-        "courses.api.generate_program_certificate_with_result",
-        return_value=ProgramCertificateResult(
-            None, created=False, skip_reason=ProgramCertificateSkipReason.SAVE_FAILED
-        ),
+        "courses.api.ProgramCertificate.all_objects.get_or_create",
+        side_effect=IntegrityError,
     )
     mocker.patch("courses.api.log")
 
-    assert generate_program_certificates_on_completion(user, [program]) == []
-    assert not ProgramEnrollment.all_objects.filter(user=user, program=program).exists()
+    assert generate_program_certificates_on_completion(user, [program]) == [
+        (None, False)
+    ]
+    assert ProgramEnrollment.objects.filter(user=user, program=program).exists()
+    assert get_eligible_program_certificate_candidates().filter(user=user).exists()

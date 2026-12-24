@@ -30,8 +30,8 @@ when the program is outside --program.
 A learner and program pair that fails is rolled back, reported as failed, and
 makes the command exit with an error once the rest have been processed. Run it
 again to retry. The exception is a failed pair that a later pair's certificate
-then enrolled without a certificate (the program has no live certificate
-page): it is reported as such, and a rerun skips it as already enrolled.
+then enrolled without a certificate: it is reported as such, a rerun skips it
+as already enrolled, and the nightly certificate job issues its certificate.
 """
 
 from collections import Counter
@@ -295,11 +295,12 @@ class Command(BaseCommand):
             )
         retained = counts[RESULT_ERROR_THEN_ENROLLED]
         if retained:
-            # The cascade keeps an enrollment whose program has no live
-            # certificate page; the nightly job issues the certificate later.
+            # The cascade keeps an enrollment it couldn't issue a certificate
+            # for, so the nightly job, which scans enrollments, can.
             problems.append(
                 f"{retained} failed and were then enrolled with no certificate. "
-                "A rerun skips them as already enrolled."
+                "A rerun skips them as already enrolled; the nightly "
+                "certificate job issues the certificate."
             )
         if problems:
             raise CommandError(" ".join(problems))
