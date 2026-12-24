@@ -8,20 +8,29 @@ from unittest.mock import patch
 import pytest
 from mitol.common.utils.datetime import now_in_utc
 
+from courses.constants import (
+    ENROLL_CHANGE_STATUS_UNENROLLED,
+    PROGRAM_ENROLLMENT_UPGRADE_MODE,
+)
 from courses.factories import (
     CourseFactory,
     CourseRunCertificateFactory,
     CourseRunEnrollmentFactory,
     CourseRunFactory,
+    EnrollmentModeFactory,
     ProgramCertificateFactory,
+    ProgramEnrollmentFactory,
     ProgramFactory,
     UserFactory,
 )
-from courses.models import CourseRun
+from courses.models import CourseRun, ProgramCertificate, ProgramEnrollment
 from courses.signals import (
     capture_previous_upgrade_deadline,
     sync_upgrade_deadline_to_edx_on_save,
 )
+from ecommerce.api import _get_verified_program_course_run_product_and_discount
+from ecommerce.exceptions import VerifiedProgramNoEnrollmentError
+from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
 
 pytestmark = pytest.mark.django_db
 
@@ -44,11 +53,11 @@ def mock_certificate_hubspot_sync_tasks(mocker):
     "courses.signals.transaction.on_commit",
     side_effect=lambda callback, **_: callback(),
 )
-@patch("courses.signals.generate_multiple_programs_certificate", autospec=True)
+@patch("courses.signals.generate_program_certificates_on_completion", autospec=True)
 def test_create_course_certificate(generate_program_cert_mock, mock_on_commit, mocker):
     """
-    Test that generate_multiple_programs_certificate is called when a course
-    certificate is created
+    Test that generate_program_certificates_on_completion is called when a
+    course certificate is created, and not when it is saved again
     """
     user = UserFactory.create()
     course_run = CourseRunFactory.create()
@@ -64,12 +73,38 @@ def test_create_course_certificate(generate_program_cert_mock, mock_on_commit, m
     "courses.signals.transaction.on_commit",
     side_effect=lambda callback, **_: callback(),
 )
-@patch("courses.signals.generate_multiple_programs_certificate", autospec=True)
+@patch("courses.signals.generate_program_certificates_on_completion", autospec=True)
+def test_create_course_certificate_includes_programs_requiring(
+    generate_program_cert_mock, mock_on_commit
+):
+    """Live programs that require a program containing the course are checked too."""
+    user = UserFactory.create()
+    course_run = CourseRunFactory.create()
+    program = ProgramFactory.create()
+    program.add_requirement(course_run.course)
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(program)
+    grandparent = ProgramFactory.create()
+    grandparent.add_program_requirement(parent)
+    ProgramFactory.create(live=False).add_program_requirement(program)
+
+    CourseRunCertificateFactory.create(user=user, course_run=course_run)
+
+    generate_program_cert_mock.assert_called_once_with(
+        user, [program, parent, grandparent]
+    )
+
+
+@patch(
+    "courses.signals.transaction.on_commit",
+    side_effect=lambda callback, **_: callback(),
+)
+@patch("courses.signals.generate_program_certificates_on_completion", autospec=True)
 def test_generate_program_certificate_if_not_live(
     generate_program_cert_mock, mock_on_commit, mocker
 ):
     """
-    Test that generate_multiple_programs_certificate is not called when a program is not live
+    Test that generate_program_certificates_on_completion is not called when a program is not live
     """
     user = UserFactory.create()
     course_run = CourseRunFactory.create()
@@ -86,12 +121,12 @@ def test_generate_program_certificate_if_not_live(
     "courses.signals.transaction.on_commit",
     side_effect=lambda callback, **_: callback(),
 )
-@patch("courses.signals.generate_multiple_programs_certificate", autospec=True)
+@patch("courses.signals.generate_program_certificates_on_completion", autospec=True)
 def test_generate_program_certificate_not_called(
     generate_program_cert_mock, mock_on_commit, mocker
 ):
     """
-    Test that generate_multiple_programs_certificate is not called when a course
+    Test that generate_program_certificates_on_completion is not called when a course
     is not associated with program.
     """
     user = UserFactory.create()
@@ -100,6 +135,250 @@ def test_generate_program_certificate_not_called(
     cert = CourseRunCertificateFactory.create(user=user, course_run=course_run)
     cert.save()
     generate_program_cert_mock.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Program enrollment and certificate on completing a program without enrolling
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def completion_hooks(mocker):
+    """
+    Run on_commit callbacks at once, and stub out the calls certificate
+    issuance makes to other services.
+    """
+    mocker.patch(
+        "courses.signals.transaction.on_commit",
+        side_effect=lambda callback, **_: callback(),
+    )
+    mocker.patch("hubspot_sync.task_helpers.sync_hubspot_user")
+    mocker.patch("courses.api.create_verifiable_credential")
+    return mocker.patch("courses.api._verify_exports_compliance_for_enrollment")
+
+
+def _earn_course_certificate(user, course):
+    """Give the user a verified enrollment and a certificate in a new run of the course."""
+    run = CourseRunFactory.create(course=course)
+    CourseRunEnrollmentFactory.create(
+        user=user, run=run, enrollment_mode=EDX_ENROLLMENT_VERIFIED_MODE
+    )
+    return CourseRunCertificateFactory.create(user=user, course_run=run)
+
+
+def _has_program_certificate(user, program):
+    return ProgramCertificate.all_objects.filter(user=user, program=program).exists()
+
+
+def test_last_course_certificate_creates_audit_enrollment_and_certificate(
+    completion_hooks,
+):
+    """
+    Completing a program with no program enrollment creates an audit enrollment
+    and a program certificate, without an export compliance check. A course
+    certificate that doesn't complete the program creates neither.
+    """
+    user = UserFactory.create()
+    first_course, last_course = CourseFactory.create_batch(2)
+    program = ProgramFactory.create()
+    program.add_requirement(first_course)
+    program.add_requirement(last_course)
+
+    _earn_course_certificate(user, first_course)
+
+    assert not ProgramEnrollment.all_objects.filter(user=user).exists()
+    assert not _has_program_certificate(user, program)
+
+    _earn_course_certificate(user, last_course)
+
+    enrollment = ProgramEnrollment.objects.get(user=user, program=program)
+    assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    assert _has_program_certificate(user, program)
+    completion_hooks.assert_not_called()
+
+
+def test_shared_course_enrolls_only_in_completed_program(completion_hooks):
+    """A course in two programs enrolls the learner only in the one it completes."""
+    user = UserFactory.create()
+    shared_course, other_course = CourseFactory.create_batch(2)
+    complete_program = ProgramFactory.create()
+    complete_program.add_requirement(shared_course)
+    incomplete_program = ProgramFactory.create()
+    incomplete_program.add_requirement(shared_course)
+    incomplete_program.add_requirement(other_course)
+
+    _earn_course_certificate(user, shared_course)
+
+    assert list(
+        ProgramEnrollment.all_objects.filter(user=user).values_list(
+            "program", flat=True
+        )
+    ) == [complete_program.id]
+    assert _has_program_certificate(user, complete_program)
+    assert not _has_program_certificate(user, incomplete_program)
+
+
+@pytest.mark.parametrize(
+    "program_kwargs",
+    [{"live": False}, {"b2b_only": True}, {"certificates_disabled": True}],
+)
+def test_completion_skips_ineligible_programs(completion_hooks, program_kwargs):
+    """Non-live, B2B-only and certificate-disabled programs get no enrollment."""
+    user = UserFactory.create()
+    course = CourseFactory.create()
+    program = ProgramFactory.create(**program_kwargs)
+    program.add_requirement(course)
+
+    _earn_course_certificate(user, course)
+
+    assert not ProgramEnrollment.all_objects.filter(user=user).exists()
+    assert not _has_program_certificate(user, program)
+
+
+def test_completion_leaves_inactive_enrollment_alone(completion_hooks):
+    """A learner who unenrolled stays unenrolled and gets no certificate."""
+    user = UserFactory.create()
+    course = CourseFactory.create()
+    program = ProgramFactory.create()
+    program.add_requirement(course)
+    enrollment = ProgramEnrollmentFactory.create(
+        user=user,
+        program=program,
+        active=False,
+        change_status=ENROLL_CHANGE_STATUS_UNENROLLED,
+        enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE,
+    )
+
+    _earn_course_certificate(user, course)
+
+    enrollment.refresh_from_db()
+    assert enrollment.active is False
+    assert enrollment.change_status == ENROLL_CHANGE_STATUS_UNENROLLED
+    assert enrollment.enrollment_mode == PROGRAM_ENROLLMENT_UPGRADE_MODE
+    assert not _has_program_certificate(user, program)
+
+
+def test_completion_keeps_existing_enrollment_mode(completion_hooks):
+    """An existing enrollment keeps its mode, and still gets the certificate."""
+    user = UserFactory.create()
+    course = CourseFactory.create()
+    program = ProgramFactory.create()
+    program.add_requirement(course)
+    ProgramEnrollmentFactory.create(
+        user=user, program=program, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
+    )
+
+    _earn_course_certificate(user, course)
+
+    enrollment = ProgramEnrollment.objects.get(user=user, program=program)
+    assert enrollment.enrollment_mode == PROGRAM_ENROLLMENT_UPGRADE_MODE
+    assert _has_program_certificate(user, program)
+
+
+def test_completing_required_program_completes_parent(completion_hooks):
+    """
+    A required program with a paid mode counts through its certificate: issuing
+    it enrolls the learner in, and certifies, the program that requires it.
+    """
+    user = UserFactory.create()
+    course = CourseFactory.create()
+    paid_mode = EnrollmentModeFactory.create(
+        mode_slug="paid-for-test", requires_payment=True
+    )
+    child = ProgramFactory.create(enrollment_modes=[paid_mode])
+    child.add_requirement(course)
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+
+    _earn_course_certificate(user, course)
+
+    for program in (child, parent):
+        assert ProgramEnrollment.objects.filter(
+            user=user, program=program, enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE
+        ).exists()
+        assert _has_program_certificate(user, program)
+
+
+def test_completing_free_required_program_completes_parent(completion_hooks):
+    """
+    A required program with no paid mode counts through its own requirements,
+    so the parent completes even when the child issues no certificate.
+    """
+    user = UserFactory.create()
+    course = CourseFactory.create()
+    audit_mode = EnrollmentModeFactory.create(mode_slug=EDX_ENROLLMENT_AUDIT_MODE)
+    audit_mode.requires_payment = False
+    audit_mode.save()
+    child = ProgramFactory.create(
+        certificates_disabled=True, enrollment_modes=[audit_mode]
+    )
+    child.add_requirement(course)
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+
+    _earn_course_certificate(user, course)
+
+    assert not _has_program_certificate(user, child)
+    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+    assert _has_program_certificate(user, parent)
+
+
+def test_completing_non_live_required_program_completes_parent(completion_hooks):
+    """
+    A required program that isn't live still counts toward its parent through
+    its own requirements, so the live parent is checked and completed.
+    """
+    user = UserFactory.create()
+    course = CourseFactory.create()
+    audit_mode = EnrollmentModeFactory.create(mode_slug=EDX_ENROLLMENT_AUDIT_MODE)
+    audit_mode.requires_payment = False
+    audit_mode.save()
+    child = ProgramFactory.create(live=False, enrollment_modes=[audit_mode])
+    child.add_requirement(course)
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+
+    _earn_course_certificate(user, course)
+
+    assert not ProgramEnrollment.all_objects.filter(user=user, program=child).exists()
+    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+    assert _has_program_certificate(user, parent)
+
+
+def test_completion_enrollment_grants_no_paid_access(completion_hooks):
+    """
+    The audit enrollment made on completion doesn't unlock program pricing or
+    free verified runs: those need the upgrade mode.
+    """
+    user = UserFactory.create()
+    course = CourseFactory.create()
+    program = ProgramFactory.create()
+    program.add_requirement(course)
+
+    _earn_course_certificate(user, course)
+
+    assert ProgramEnrollment.objects.filter(user=user, program=program).exists()
+    with pytest.raises(VerifiedProgramNoEnrollmentError):
+        _get_verified_program_course_run_product_and_discount(
+            user, CourseRunFactory.create(course=course), program
+        )
+
+
+def test_program_certificate_cascade_ignores_revoked_and_updates(completion_hooks):
+    """Only a newly created, unrevoked program certificate re-checks its parents."""
+    with patch(
+        "courses.signals.generate_program_certificates_on_completion", autospec=True
+    ) as generate_mock:
+        child_cert = ProgramCertificateFactory.create(is_revoked=True)
+        parent = ProgramFactory.create()
+        parent.add_program_requirement(child_cert.program)
+        ProgramCertificateFactory.create(is_revoked=True, program=child_cert.program)
+        child_cert.save()
+        generate_mock.assert_not_called()
+
+        new_cert = ProgramCertificateFactory.create(program=child_cert.program)
+
+        generate_mock.assert_called_once_with(new_cert.user, [parent])
 
 
 @patch(

@@ -8,7 +8,8 @@ from django.db.models.signals import m2m_changed, post_save, pre_save
 from django.dispatch import receiver
 
 from courses.api import (
-    generate_multiple_programs_certificate,
+    generate_program_certificates_on_completion,
+    get_live_programs_requiring,
     revoke_program_certificates_if_requirements_unmet,
 )
 from courses.models import (
@@ -46,14 +47,23 @@ def handle_create_course_run_certificate(
     if created:
         user = instance.user
         course = instance.course_run.course
-        programs = list(
-            Program.objects.filter(
-                all_requirements__course=course, live=True
-            ).distinct()
+        direct_programs = list(
+            Program.objects.filter(all_requirements__course=course).distinct()
         )
+        programs = [program for program in direct_programs if program.live]
+        if direct_programs:
+            # Programs that require one of these can be completed by this
+            # certificate too: a required program without a paid mode counts
+            # through its own requirements, not a program certificate, so the
+            # program certificate cascade below never reaches them. That holds
+            # for a required program that isn't live too, so parents are found
+            # from every direct program. Checking a parent before its child's
+            # certificate exists is harmless: the child's certificate re-checks
+            # it.
+            programs += get_live_programs_requiring(direct_programs)
         if programs:
             transaction.on_commit(
-                lambda: generate_multiple_programs_certificate(user, programs)
+                lambda: generate_program_certificates_on_completion(user, programs)
             )
 
     if instance.is_revoked:
@@ -92,13 +102,21 @@ def handle_create_program_certificate(
     **kwargs,  # pylint: disable=unused-argument  # noqa: ARG001
 ):
     """When a ProgramCertificate model is created."""
-    _ = created
     # robust=True so a broker failure on the HubSpot enqueue can't interrupt a
     # revocation cascade.
     transaction.on_commit(
         lambda: hubspot_tasks.sync_program_certificate_with_hubspot.delay(instance.id),
         robust=True,
     )
+    if created and not instance.is_revoked:
+        user = instance.user
+        # A new certificate can complete the programs that require this one.
+        programs = get_live_programs_requiring([instance.program])
+        if programs:
+            transaction.on_commit(
+                lambda: generate_program_certificates_on_completion(user, programs),
+                robust=True,
+            )
     if instance.is_revoked:
         user = instance.user
         programs = list(
