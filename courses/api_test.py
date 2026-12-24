@@ -7448,20 +7448,28 @@ def test_enroll_in_completed_program_is_idempotent(user, mocker):
     compliance_mock.assert_not_called()
 
 
-def test_enroll_in_completed_program_reports_failed_creation(user, mocker):
-    """A swallowed creation error is reported, not passed off as a new enrollment."""
-    mocker.patch("courses.api.mail_api.send_enrollment_failure_message")
-    mocker.patch(
-        "courses.api.ProgramEnrollment.all_objects.get_or_create",
-        side_effect=DatabaseError,
-    )
+def test_enroll_in_completed_program_keeps_concurrently_created_enrollment(
+    user, mocker
+):
+    """
+    An enrollment committed by another transaction after the eligibility check
+    (e.g. a program purchase) is left as it is.
+    """
     program = _completed_program(user)
+    ProgramEnrollmentFactory.create(
+        user=user, program=program, enrollment_mode=PROGRAM_ENROLLMENT_UPGRADE_MODE
+    )
+    mocker.patch(
+        "courses.api.get_program_completion_enrollment_status",
+        return_value=ProgramCompletionEnrollmentStatus.ELIGIBLE,
+    )
 
     assert (
         enroll_in_completed_program(user, program)
-        == ProgramCompletionEnrollmentStatus.ENROLLMENT_FAILED
+        == ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS
     )
-    assert not ProgramEnrollment.all_objects.filter(user=user, program=program).exists()
+    enrollment = ProgramEnrollment.all_objects.get(user=user, program=program)
+    assert enrollment.enrollment_mode == PROGRAM_ENROLLMENT_UPGRADE_MODE
 
 
 def test_generate_program_certificates_on_completion_isolates_failures(user, mocker):

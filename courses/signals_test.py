@@ -323,6 +323,28 @@ def test_completing_free_required_program_completes_parent(completion_hooks):
     assert _has_program_certificate(user, parent)
 
 
+def test_completing_non_live_required_program_completes_parent(completion_hooks):
+    """
+    A required program that isn't live still counts toward its parent through
+    its own requirements, so the live parent is checked and completed.
+    """
+    user = UserFactory.create()
+    course = CourseFactory.create()
+    audit_mode = EnrollmentModeFactory.create(mode_slug=EDX_ENROLLMENT_AUDIT_MODE)
+    audit_mode.requires_payment = False
+    audit_mode.save()
+    child = ProgramFactory.create(live=False, enrollment_modes=[audit_mode])
+    child.add_requirement(course)
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+
+    _earn_course_certificate(user, course)
+
+    assert not ProgramEnrollment.all_objects.filter(user=user, program=child).exists()
+    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+    assert _has_program_certificate(user, parent)
+
+
 def test_completion_enrollment_grants_no_paid_access(completion_hooks):
     """
     The audit enrollment made on completion doesn't unlock program pricing or

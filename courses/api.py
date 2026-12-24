@@ -2528,7 +2528,10 @@ def _lock_user_for_program_certificates(user):
     Take a row lock on the user so certificate issuance and revocation for one
     learner run one at a time. Must be called inside transaction.atomic().
     """
-    type(user).objects.select_for_update().filter(pk=user.pk).first()
+    # no_key: a plain FOR UPDATE also blocks the foreign-key check of any other
+    # transaction inserting a row for this user (e.g. checkout creating a
+    # program enrollment), which can deadlock with a write made under this lock.
+    type(user).objects.select_for_update(no_key=True).filter(pk=user.pk).first()
 
 
 def revoke_program_certificates_if_requirements_unmet(user, programs):
@@ -2593,7 +2596,6 @@ class ProgramCompletionEnrollmentStatus(StrEnum):
     PROGRAM_NOT_LIVE = "the program is not live"
     PROGRAM_B2B_ONLY = "the program is B2B only"
     CERTIFICATES_DISABLED = "certificates are disabled for this program"
-    ENROLLMENT_FAILED = "the program enrollment could not be created (see the logs)"
 
 
 def get_program_completion_enrollment_status(user, program):
@@ -2642,8 +2644,7 @@ def enroll_in_completed_program(user, program):
 
     Returns:
         ProgramCompletionEnrollmentStatus: ELIGIBLE when the enrollment was
-        created, ENROLLMENT_FAILED when creating it failed, or why the learner
-        wasn't eligible.
+        created, or why it wasn't.
     """
     # The lock serializes this with certificate issuance and revocation for the
     # learner, so two grade sync workers can't both see no enrollment and both
@@ -2651,23 +2652,25 @@ def enroll_in_completed_program(user, program):
     with transaction.atomic():
         _lock_user_for_program_certificates(user)
         status = get_program_completion_enrollment_status(user, program)
-        if status == ProgramCompletionEnrollmentStatus.ELIGIBLE:
-            # No row exists, so this only creates one: it can't reactivate an
-            # enrollment or change its mode.
-            # create_program_enrollments logs and swallows its own errors.
-            if not create_program_enrollments(
-                user,
-                [program],
-                enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE,
-                skip_export_compliance_check=True,
-            ):
-                return ProgramCompletionEnrollmentStatus.ENROLLMENT_FAILED
-            log.info(
-                "Created audit program enrollment for user=%s program=%s: "
-                "program completed without an enrollment",
-                user.id,
-                program.readable_id,
-            )
+        if status != ProgramCompletionEnrollmentStatus.ELIGIBLE:
+            return status
+        # Insert only. Not create_program_enrollments: when another transaction
+        # (e.g. a program purchase) commits its enrollment after the check
+        # above, that would rewrite the new row's mode to audit.
+        enrollment, created = ProgramEnrollment.all_objects.get_or_create(
+            user=user,
+            program=program,
+            defaults={"enrollment_mode": EDX_ENROLLMENT_AUDIT_MODE},
+        )
+        if not created:
+            return ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS
+        enrollment.save_and_log(None)
+        log.info(
+            "Created audit program enrollment for user=%s program=%s: "
+            "program completed without an enrollment",
+            user.id,
+            program.readable_id,
+        )
     return status
 
 
