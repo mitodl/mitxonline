@@ -37,11 +37,13 @@ def test_create_account_redirects_signed_in_user_to_dashboard(user_client):
     assert response.url == reverse("user-dashboard")
 
 
-@pytest.mark.parametrize("url_name", ["user-dashboard", "staff-dashboard", "catalog"])
+@pytest.mark.parametrize(
+    "url_name", ["user-dashboard", "staff-dashboard", "catalog", "account-settings"]
+)
 def test_never_cache_views(staff_client, url_name):
     """
-    Test that the staff dashboard and the dashboard and catalog redirects
-    instruct clients not to cache the response
+    Test that the staff dashboard and the dashboard, catalog and account
+    settings redirects instruct clients not to cache the response
     """
     response = staff_client.get(reverse(url_name))
 
@@ -87,6 +89,20 @@ def test_catalog_redirects_to_learn(settings, path, query):
 
     assert response.status_code == 301
     assert response.url == f"{settings.MIT_LEARN_BASE_URL}/c/unit/mitx{query}"
+
+
+@pytest.mark.parametrize("signed_in", [True, False])
+@pytest.mark.parametrize("query", ["", "?a=1"])
+def test_account_settings_redirects_to_learn(settings, signed_in, query):
+    """Every visitor is permanently redirected to the MIT Learn settings page."""
+    client = Client()
+    if signed_in:
+        client.force_login(UserFactory.create())
+
+    response = client.get(f"/account-settings/{query}", follow=False)
+
+    assert response.status_code == 301
+    assert response.url == f"{settings.MIT_LEARN_DASHBOARD_URL}/settings{query}"
 
 
 @pytest.mark.parametrize(

@@ -17,13 +17,6 @@ export const routes = {
   catalog:              "/catalog/",
   apiGatewayLogin:      "/login/",
 
-  account: include("/account/", {
-    action: include("action/start/", {
-      updateEmail:    "update-email/",
-      updatePassword: "update-password/"
-    })
-  }),
-
   cart: include("/cart/", {
     begin: ""
   }),

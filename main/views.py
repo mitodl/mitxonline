@@ -56,6 +56,14 @@ def catalog(request, **kwargs):  # noqa: ARG001
     return learn_redirect(request, f"{get_learn_base_url()}/c/unit/mitx")
 
 
+def account_settings(request, **kwargs):  # noqa: ARG001
+    """
+    Permanently redirect to the MIT Learn settings page, which replaced the
+    legacy MITx Online account settings page.
+    """
+    return learn_redirect(request, f"{settings.MIT_LEARN_DASHBOARD_URL}/settings")
+
+
 @never_cache
 def refine(request, **kwargs):  # noqa: ARG001
     """
