@@ -9,6 +9,7 @@ from django.core.management.base import CommandError
 from courses.api import (
     ProgramCertificateResult,
     ProgramCertificateSkipReason,
+    enroll_in_completed_program,
     generate_program_certificate_with_result,
 )
 from courses.constants import (
@@ -26,7 +27,9 @@ from courses.factories import (
 )
 from courses.management.commands.create_completed_program_enrollments import (
     RESULT_ENROLLED_BY_CASCADE,
+    RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE,
     RESULT_ENROLLED_CERTIFIED,
+    RESULT_ENROLLED_HAS_CERTIFICATE,
     RESULT_WOULD_ENROLL,
 )
 from courses.models import (
@@ -375,3 +378,83 @@ def test_cascade_enrollment_outside_the_program_filter_is_reported(mocker):
         f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_BY_CASCADE}" in output
     )
     assert f"1  {RESULT_ENROLLED_BY_CASCADE}" in output
+
+
+def test_user_with_parent_and_child_program_certificates():
+    """
+    --user alone still checks a program the learner holds a certificate for,
+    when their only other progress is a certificate for a program it requires.
+    """
+    child, _ = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    for program in (child, parent):
+        ProgramCertificateFactory.create(user=user, program=program)
+
+    output = _run("--user", user.email)
+
+    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+    assert (
+        f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_HAS_CERTIFICATE}"
+        in output
+    )
+
+
+def test_failed_pair_enrolled_by_a_later_cascade_is_not_a_failure(mocker):
+    """
+    A pair that fails, and that a later pair's certificate then enrolls through
+    the cascade, is reported as enrolled and doesn't fail the command.
+    """
+    parent = ProgramFactory.create()
+    child, (course,) = _program()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    real_enroll = enroll_in_completed_program
+
+    def _enroll(user_, program_):
+        if program_ == parent:
+            raise RuntimeError
+        return real_enroll(user_, program_)
+
+    mocker.patch(
+        "courses.management.commands.create_completed_program_enrollments"
+        ".enroll_in_completed_program",
+        side_effect=_enroll,
+    )
+    mocker.patch(
+        "courses.signals.transaction.on_commit",
+        side_effect=lambda callback, **_: callback(),
+    )
+
+    output = _run("--program", parent.readable_id, "--program", child.readable_id)
+
+    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+    assert (
+        f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_BY_CASCADE}" in output
+    )
+    assert "1  failed" not in output
+
+
+def test_cascade_enrollment_without_certificate_is_reported_as_such(mocker):
+    """A cascade enrollment whose certificate wasn't issued says so."""
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    parent.page.certificate_page.delete()
+    user = UserFactory.create()
+    _pass_course(user, course)
+    mocker.patch(
+        "courses.signals.transaction.on_commit",
+        side_effect=lambda callback, **_: callback(),
+    )
+
+    output = _run("--program", child.readable_id)
+
+    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+    assert not ProgramCertificate.all_objects.filter(program=parent).exists()
+    assert (
+        f"{user.email} | {parent.readable_id}: "
+        f"{RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE}" in output
+    )

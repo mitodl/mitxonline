@@ -21,7 +21,9 @@ one is required.
 
 Issuing a certificate also checks the programs that require that program, as
 it does in normal operation, so a learner can be enrolled in a program outside
---program. Those enrollments are reported too. --dry-run can't predict them: it
+--program. Those enrollments are reported too, and say so when the certificate
+wasn't issued with them (the nightly job issues it once it can be). --dry-run
+can't predict them: it
 reports a program that would complete this way as not complete, or not at all
 when the program is outside --program.
 
@@ -66,6 +68,9 @@ RESULT_ENROLLED_NO_CERTIFICATE = "enrolled, no certificate"
 RESULT_ENROLLED_BY_CASCADE = (
     "enrolled after a required program's certificate was issued"
 )
+RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE = (
+    f"{RESULT_ENROLLED_BY_CASCADE}, no certificate yet"
+)
 RESULT_ERROR = "failed"
 
 
@@ -90,8 +95,8 @@ def _passed_courses(user=None):
 def _candidate_programs(user):
     """
     Return the live programs the user has progress in, with the programs that
-    require them. Progress is a passed course, or an unrevoked certificate for
-    a required program (e.g. one imported from edX.org with no course records).
+    require them. Progress is a passed course, or an unrevoked program
+    certificate (e.g. one imported from edX.org with no course records).
     """
     direct_programs = list(
         Program.objects.filter(
@@ -105,8 +110,11 @@ def _candidate_programs(user):
             ).values("program_id")
         )
     )
+    # get_live_programs_requiring leaves out the programs it is given, so the
+    # certified programs are listed themselves: one can require another.
     programs = [
         *(program for program in direct_programs if program.live),
+        *(program for program in certified_programs if program.live),
         *get_live_programs_requiring([*direct_programs, *certified_programs]),
     ]
     return list({program.id: program for program in programs}.values())
@@ -193,10 +201,12 @@ class Command(BaseCommand):
             if not dry_run and result in (
                 ProgramCompletionEnrollmentStatus.NOT_COMPLETE,
                 ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS,
+                RESULT_ERROR,
             ):
                 # Issuing a required program's certificate, earlier or later in
-                # this run, can enroll the learner in this program. Decide what
-                # to report once everything has been processed.
+                # this run, can enroll the learner in this program, even after
+                # this pair failed. Decide what to report once everything has
+                # been processed.
                 deferred.append((user, program, result))
                 continue
             self._report(counts, user, program, result)
@@ -209,7 +219,7 @@ class Command(BaseCommand):
                 counts,
                 user,
                 program,
-                RESULT_ENROLLED_BY_CASCADE if enrolled_by_this_run else result,
+                self._cascade_result(user, program) if enrolled_by_this_run else result,
             )
 
         self._report_cascaded(counts, reported, certified_user_ids, started)
@@ -233,8 +243,15 @@ class Command(BaseCommand):
                     counts,
                     enrollment.user,
                     enrollment.program,
-                    RESULT_ENROLLED_BY_CASCADE,
+                    self._cascade_result(enrollment.user, enrollment.program),
                 )
+
+    @staticmethod
+    def _cascade_result(user, program):
+        """Say whether a cascade enrollment came with its certificate."""
+        if ProgramCertificate.all_objects.filter(user=user, program=program).exists():
+            return RESULT_ENROLLED_BY_CASCADE
+        return RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE
 
     def _summarize(self, counts, *, dry_run):
         """Print the counts, and fail the command if any pair failed."""
@@ -264,13 +281,17 @@ class Command(BaseCommand):
         return users
 
     def _fetch_programs(self, readable_ids):
-        programs = list(Program.objects.filter(readable_id__in=readable_ids))
-        missing = set(readable_ids) - {program.readable_id for program in programs}
+        found = {
+            program.readable_id: program
+            for program in Program.objects.filter(readable_id__in=readable_ids)
+        }
+        missing = set(readable_ids) - set(found)
         if missing:
             raise CommandError(
                 f"Could not find programs with readable_id: {', '.join(sorted(missing))}."  # noqa: EM102
             )
-        return programs
+        # In the order given, without repeats.
+        return [found[readable_id] for readable_id in dict.fromkeys(readable_ids)]
 
     def _pairs(self, users, programs):
         """Yield each (user, program) to check, from whichever filters were given."""
