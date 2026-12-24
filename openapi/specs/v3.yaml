@@ -172,7 +172,8 @@ paths:
         schema:
           type: boolean
         description: Also list enrollments that are no longer active. Defaults to
-          false.
+          false. An inactive enrollment's run can still be upgradable, so check active
+          before offering an upgrade.
       - in: query
         name: org_id
         schema:
@@ -741,7 +742,7 @@ components:
           readOnly: true
           nullable: true
           description: |-
-            The last change to this enrollment, or null. A refund on a run with a free audit track keeps it active, in audit, as refunded.
+            The last change to this enrollment, or null. A refund on a run with a free audit track, or a deferral, keeps it active, in audit, with that status. Re-enrolling resets it to null, so use active to tell whether the enrollment still counts.
 
             * `deferred` - deferred
             * `transferred` - transferred

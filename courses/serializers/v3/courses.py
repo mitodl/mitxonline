@@ -177,7 +177,9 @@ class CourseRunEnrollmentSerializer(BaseCourseRunEnrollmentSerializer):
             "change_status": {
                 "help_text": (
                     "The last change to this enrollment, or null. A refund on a run "
-                    "with a free audit track keeps it active, in audit, as refunded."
+                    "with a free audit track, or a deferral, keeps it active, in "
+                    "audit, with that status. Re-enrolling resets it to null, so "
+                    "use active to tell whether the enrollment still counts."
                 )
             }
         }

@@ -103,7 +103,11 @@ class UserEnrollmentFilterSet(django_filters.FilterSet):
                 name="include_inactive",
                 type=OpenApiTypes.BOOL,
                 location=OpenApiParameter.QUERY,
-                description="Also list enrollments that are no longer active. Defaults to false.",
+                description=(
+                    "Also list enrollments that are no longer active. Defaults to false. "
+                    "An inactive enrollment's run can still be upgradable, so check "
+                    "active before offering an upgrade."
+                ),
             )
         ],
     ),
