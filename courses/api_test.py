@@ -7497,3 +7497,24 @@ def test_generate_program_certificates_on_completion_isolates_failures(user, moc
         user=user, program=failing_program
     ).exists()
     log_mock.exception.assert_called_once()
+
+
+def test_generate_program_certificates_on_completion_keeps_enrollment_without_certificate(
+    user, mocker
+):
+    """
+    An enrollment whose certificate fails to save is kept: the nightly
+    certificate job only finds enrolled learners, so it can issue it later.
+    """
+    program = _completed_program(user)
+    mocker.patch(
+        "courses.api.ProgramCertificate.all_objects.get_or_create",
+        side_effect=IntegrityError,
+    )
+    mocker.patch("courses.api.log")
+
+    assert generate_program_certificates_on_completion(user, [program]) == [
+        (None, False)
+    ]
+    assert ProgramEnrollment.objects.filter(user=user, program=program).exists()
+    assert get_eligible_program_certificate_candidates().filter(user=user).exists()
