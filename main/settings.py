@@ -487,18 +487,6 @@ KEYCLOAK_REALM_NAME = get_string(
     description="Name of the realm the app uses in Keycloak.",
 )
 
-KEYCLOAK_CLIENT_ID = get_string(
-    name="KEYCLOAK_CLIENT_ID",
-    default=None,
-    description="The client name for mitxonline.",
-)
-
-KEYCLOAK_CLIENT_SECRET = get_string(
-    name="KEYCLOAK_CLIENT_SECRET",
-    default=None,
-    description="The client secret for mitxonline.",
-)
-
 KEYCLOAK_DISCOVERY_URL = get_string(
     name="KEYCLOAK_DISCOVERY_URL",
     default=None,
@@ -713,7 +701,7 @@ MIT_LEARN_API_BASE_URL = get_string(
 MIT_LEARN_DASHBOARD_URL = get_string(
     name="MIT_LEARN_DASHBOARD_URL",
     default=f"{MIT_LEARN_BASE_URL}/dashboard",
-    description="MIT Learn dashboard URL, used for email links and /dashboard/ redirects",
+    description="MIT Learn dashboard URL, used for email links and the /dashboard/ and /account-settings/ redirects",
 )
 
 MIT_LEARN_TERMS_URL = get_string(

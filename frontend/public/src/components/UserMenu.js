@@ -94,9 +94,10 @@ const UserMenu = ({ currentUser, useScreenOverlay }: Props) => {
           </a>
         </li>
         <li {...(menuChildProps.li || {})}>
-          <MixedLink dest={routes.accountSettings} aria-label="Account">
+          {/* A full page load, so the server can redirect to MIT Learn */}
+          <a href={routes.accountSettings} aria-label="Account">
             {makeNavLink("Account")}
-          </MixedLink>
+          </a>
         </li>
         <li {...(menuChildProps.li || {})}>
           <MixedLink dest={routes.orderHistory} aria-label="Order History">
