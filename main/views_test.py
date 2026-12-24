@@ -92,14 +92,15 @@ def test_catalog_redirects_to_learn(settings, path, query):
 
 
 @pytest.mark.parametrize("signed_in", [True, False])
+@pytest.mark.parametrize("path", ["/account-settings/", "/account-settings/email/"])
 @pytest.mark.parametrize("query", ["", "?a=1"])
-def test_account_settings_redirects_to_learn(settings, signed_in, query):
+def test_account_settings_redirects_to_learn(settings, signed_in, path, query):
     """Every visitor is permanently redirected to the MIT Learn settings page."""
     client = Client()
     if signed_in:
         client.force_login(UserFactory.create())
 
-    response = client.get(f"/account-settings/{query}", follow=False)
+    response = client.get(f"{path}{query}", follow=False)
 
     assert response.status_code == 301
     assert response.url == f"{settings.MIT_LEARN_DASHBOARD_URL}/settings{query}"
