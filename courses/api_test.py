@@ -52,6 +52,7 @@ from courses.api import (
     VERIFIABLE_CREDENTIAL_STATUS_ENABLED,
     VERIFIABLE_CREDENTIAL_STATUS_NO_CRITERIA,
     ProgramCertificateSkipReason,
+    ProgramCompletionEnrollmentStatus,
     _export_compliance_check_skipped,
     _has_earned_program_cert,
     _unresolved_decline_blocks_skipped_check,
@@ -65,14 +66,17 @@ from courses.api import (
     defer_enrollment,
     downgrade_learner,
     downgrade_program_enrollment_and_verified_runs,
+    enroll_in_completed_program,
     explain_program_requirements,
     generate_course_run_certificates,
     generate_missing_program_certificates,
     generate_openedx_course_url,
     generate_program_certificate,
     generate_program_certificate_with_result,
+    generate_program_certificates_on_completion,
     get_certificate_grade_eligible_runs,
     get_eligible_program_certificate_candidates,
+    get_program_completion_enrollment_status,
     get_verifiable_credentials_payload,
     import_courserun_from_edx,
     manage_course_run_certificate_access,
@@ -7365,3 +7369,123 @@ def test_revoke_program_certificates_if_requirements_unmet_cascades_to_parents()
         parent_cert.id,
         grandparent_cert.id,
     }
+
+
+def _completed_program(user, **program_kwargs):
+    """Return a program whose only required course the user holds a certificate in."""
+    program = ProgramFactory.create(**program_kwargs)
+    run = CourseRunFactory.create()
+    CourseRunEnrollmentFactory.create(user=user, run=run)
+    CourseRunCertificateFactory.create(user=user, course_run=run)
+    program.add_requirement(run.course)
+    return program
+
+
+@pytest.mark.parametrize(
+    ("program_kwargs", "enrollment_kwargs", "complete", "expected"),
+    [
+        ({}, None, True, ProgramCompletionEnrollmentStatus.ELIGIBLE),
+        ({}, None, False, ProgramCompletionEnrollmentStatus.NOT_COMPLETE),
+        ({}, {}, True, ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS),
+        (
+            {},
+            {"active": False, "change_status": ENROLL_CHANGE_STATUS_UNENROLLED},
+            True,
+            ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS,
+        ),
+        (
+            {"live": False},
+            None,
+            True,
+            ProgramCompletionEnrollmentStatus.PROGRAM_NOT_LIVE,
+        ),
+        (
+            {"b2b_only": True},
+            None,
+            True,
+            ProgramCompletionEnrollmentStatus.PROGRAM_B2B_ONLY,
+        ),
+        (
+            {"certificates_disabled": True},
+            None,
+            True,
+            ProgramCompletionEnrollmentStatus.CERTIFICATES_DISABLED,
+        ),
+    ],
+)
+def test_get_program_completion_enrollment_status(
+    user, program_kwargs, enrollment_kwargs, complete, expected
+):
+    """The status names the first reason the learner shouldn't be enrolled."""
+    program = _completed_program(user, **program_kwargs)
+    if not complete:
+        program.add_requirement(CourseFactory.create())
+    if enrollment_kwargs is not None:
+        ProgramEnrollmentFactory.create(user=user, program=program, **enrollment_kwargs)
+
+    assert get_program_completion_enrollment_status(user, program) == expected
+
+
+def test_enroll_in_completed_program_is_idempotent(user, mocker):
+    """The first call creates one audit enrollment; later calls change nothing."""
+    compliance_mock = mocker.patch(
+        "courses.api._verify_exports_compliance_for_enrollment"
+    )
+    program = _completed_program(user)
+
+    assert (
+        enroll_in_completed_program(user, program)
+        == ProgramCompletionEnrollmentStatus.ELIGIBLE
+    )
+    assert (
+        enroll_in_completed_program(user, program)
+        == ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS
+    )
+
+    enrollment = ProgramEnrollment.all_objects.get(user=user, program=program)
+    assert enrollment.active is True
+    assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    compliance_mock.assert_not_called()
+
+
+def test_enroll_in_completed_program_reports_failed_creation(user, mocker):
+    """A swallowed creation error is reported, not passed off as a new enrollment."""
+    mocker.patch("courses.api.mail_api.send_enrollment_failure_message")
+    mocker.patch(
+        "courses.api.ProgramEnrollment.all_objects.get_or_create",
+        side_effect=DatabaseError,
+    )
+    program = _completed_program(user)
+
+    assert (
+        enroll_in_completed_program(user, program)
+        == ProgramCompletionEnrollmentStatus.ENROLLMENT_FAILED
+    )
+    assert not ProgramEnrollment.all_objects.filter(user=user, program=program).exists()
+
+
+def test_generate_program_certificates_on_completion_isolates_failures(user, mocker):
+    """A program that raises is logged and skipped; the others are still processed."""
+    mocker.patch("hubspot_sync.task_helpers.sync_hubspot_user")
+    mocker.patch("courses.api.create_verifiable_credential")
+    failing_program = _completed_program(user)
+    program = _completed_program(user)
+    real_enroll = enroll_in_completed_program
+
+    def _enroll(user_, program_):
+        if program_ == failing_program:
+            raise RuntimeError
+        return real_enroll(user_, program_)
+
+    mocker.patch("courses.api.enroll_in_completed_program", side_effect=_enroll)
+    log_mock = mocker.patch("courses.api.log")
+
+    results = generate_program_certificates_on_completion(
+        user, [failing_program, program]
+    )
+
+    assert [certificate.program for certificate, _ in results] == [program]
+    assert not ProgramEnrollment.all_objects.filter(
+        user=user, program=failing_program
+    ).exists()
+    log_mock.exception.assert_called_once()

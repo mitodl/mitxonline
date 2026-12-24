@@ -2581,29 +2581,153 @@ def revoke_program_certificates_if_requirements_unmet(user, programs):
     return revoked
 
 
-def generate_multiple_programs_certificate(user, programs):
+class ProgramCompletionEnrollmentStatus(StrEnum):
     """
-    Create a program certificate if the user has a course certificate
-    for each course in the program. Also, It will create the
-    program enrollment if it does not exist for the user.
+    Whether a learner should get a program enrollment because they completed
+    the program without enrolling in it.
+    """
+
+    ELIGIBLE = "completed the program with no program enrollment"
+    ENROLLMENT_EXISTS = "already has a program enrollment (active or inactive)"
+    NOT_COMPLETE = "has not completed the program"
+    PROGRAM_NOT_LIVE = "the program is not live"
+    PROGRAM_B2B_ONLY = "the program is B2B only"
+    CERTIFICATES_DISABLED = "certificates are disabled for this program"
+    ENROLLMENT_FAILED = "the program enrollment could not be created (see the logs)"
+
+
+def get_program_completion_enrollment_status(user, program):
+    """
+    Say whether the learner should get an audit enrollment in the program
+    because they completed it without enrolling.
+
+    They should when the program is live, not B2B only and issues certificates,
+    the learner has no enrollment row for it at all (an inactive one counts, so
+    a learner who unenrolled stays unenrolled), and the learner has satisfied
+    its requirement tree (_has_earned_program_cert, as certificate generation
+    uses).
 
     Args:
         user (User): a Django user.
-        programs (list of objects of programs.models.Program): programs where the user is enrolled.
+        program (courses.models.Program): the program to check.
 
     Returns:
-        list of [(ProgramCertificate or None, bool), (ProgramCertificate or None, bool)]: the return
-        result is ordered as the order of programs list
+        ProgramCompletionEnrollmentStatus: ELIGIBLE, or why not.
+    """
+    if not program.live:
+        return ProgramCompletionEnrollmentStatus.PROGRAM_NOT_LIVE
+    if program.b2b_only:
+        return ProgramCompletionEnrollmentStatus.PROGRAM_B2B_ONLY
+    if program.certificates_disabled:
+        return ProgramCompletionEnrollmentStatus.CERTIFICATES_DISABLED
+    if ProgramEnrollment.all_objects.filter(user=user, program=program).exists():
+        return ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS
+    if not _has_earned_program_cert(user, program):
+        return ProgramCompletionEnrollmentStatus.NOT_COMPLETE
+    return ProgramCompletionEnrollmentStatus.ELIGIBLE
 
-    (ProgramCertificate or None, bool): A tuple containing a
-    ProgramCertificate (or None if one was not found or created) paired
-    with a boolean indicating whether the certificate was newly created.
+
+def enroll_in_completed_program(user, program):
+    """
+    Give the learner an audit enrollment in the program if they completed it
+    without enrolling (see get_program_completion_enrollment_status).
+
+    An existing enrollment is never changed. The export compliance check is
+    skipped: the learner passed it for the course runs that completed the
+    program, and this runs inside grade sync.
+
+    Args:
+        user (User): a Django user.
+        program (courses.models.Program): the program to check.
+
+    Returns:
+        ProgramCompletionEnrollmentStatus: ELIGIBLE when the enrollment was
+        created, ENROLLMENT_FAILED when creating it failed, or why the learner
+        wasn't eligible.
+    """
+    # The lock serializes this with certificate issuance and revocation for the
+    # learner, so two grade sync workers can't both see no enrollment and both
+    # try to create one.
+    with transaction.atomic():
+        _lock_user_for_program_certificates(user)
+        status = get_program_completion_enrollment_status(user, program)
+        if status == ProgramCompletionEnrollmentStatus.ELIGIBLE:
+            # No row exists, so this only creates one: it can't reactivate an
+            # enrollment or change its mode.
+            # create_program_enrollments logs and swallows its own errors.
+            if not create_program_enrollments(
+                user,
+                [program],
+                enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE,
+                skip_export_compliance_check=True,
+            ):
+                return ProgramCompletionEnrollmentStatus.ENROLLMENT_FAILED
+            log.info(
+                "Created audit program enrollment for user=%s program=%s: "
+                "program completed without an enrollment",
+                user.id,
+                program.readable_id,
+            )
+    return status
+
+
+def generate_program_certificates_on_completion(user, programs):
+    """
+    Issue program certificates for programs the learner may have just completed.
+
+    A learner who completed a program without enrolling in it first gets an
+    audit enrollment (enroll_in_completed_program). Then every program the
+    learner has an active enrollment in gets generate_program_certificate.
+
+    Each program is handled on its own, so one failure doesn't stop the rest:
+    this runs from transaction.on_commit() callbacks inside grade sync.
+
+    Args:
+        user (User): a Django user.
+        programs (iterable of courses.models.Program): programs to check.
+
+    Returns:
+        list of (ProgramCertificate or None, bool): generate_program_certificate's
+        result for each program the learner is actively enrolled in.
     """
     results = []
     for program in programs:
-        result = generate_program_certificate(user, program)
-        results.append(result)
+        try:
+            with transaction.atomic():
+                enroll_in_completed_program(user, program)
+                if program.enrollments.filter(user=user, active=True).exists():
+                    results.append(generate_program_certificate(user, program))
+        except Exception:  # noqa: PERF203
+            log.exception(
+                "Failed to process program completion for user=%s program=%s",
+                user.id,
+                program.readable_id,
+            )
     return results
+
+
+def get_live_programs_requiring(programs):
+    """
+    Return the live programs that require any of the given programs, directly
+    or through other required programs, excluding the given programs.
+
+    Args:
+        programs (iterable of courses.models.Program): the required programs.
+
+    Returns:
+        list of courses.models.Program
+    """
+    program_ids = {program.id for program in programs}
+    ancestor_ids = set(
+        itertools.chain.from_iterable(
+            programs_requiring(program_id) for program_id in program_ids
+        )
+    )
+    return list(
+        Program.objects.filter(id__in=ancestor_ids - program_ids, live=True).order_by(
+            "id"
+        )
+    )
 
 
 def get_eligible_program_certificate_candidates():
