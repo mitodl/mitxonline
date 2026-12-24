@@ -33,7 +33,7 @@ from rest_framework import mixins, serializers, status
 from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.decorators import action
 from rest_framework.exceptions import ParseError
-from rest_framework.generics import ListCreateAPIView, RetrieveAPIView
+from rest_framework.generics import ListCreateAPIView
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -95,8 +95,6 @@ from ecommerce.serializers import (
     DiscountProductSerializer,
     DiscountRedemptionSerializer,
     DiscountSerializer,
-    OrderHistorySerializer,
-    OrderSerializer,
     ProductSerializer,
     UserDiscountMetaSerializer,
     UserDiscountSerializer,
@@ -1480,27 +1478,3 @@ class CheckoutInterstitialView(LoginRequiredMixin, TemplateView):
             self.template_name,
             context,
         )
-
-
-class OrderHistoryViewSet(ReadOnlyModelViewSet):
-    serializer_class = OrderHistorySerializer
-    pagination_class = RefinePagination
-    permission_classes = [IsAuthenticated]
-
-    def get_queryset(self):
-        return (
-            Order.objects.filter(purchaser=self.request.user)
-            .filter(state__in=[OrderStatus.FULFILLED, OrderStatus.REFUNDED])
-            # Read by LineSerializer's tax fields.
-            .prefetch_related("lines__taxes")
-            .order_by("-created_on")
-            .all()
-        )
-
-
-class OrderReceiptView(RetrieveAPIView):
-    serializer_class = OrderSerializer
-    permission_classes = [IsAuthenticated]
-
-    def get_queryset(self):
-        return Order.objects.filter(purchaser=self.request.user).all()

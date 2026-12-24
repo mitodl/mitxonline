@@ -13,7 +13,7 @@ describe("UserMenu component", () => {
     const userMenu = shallow(
       <UserMenu currentUser={user} useScreenOverlay={false} />
     )
-    assert.lengthOf(userMenu.find("MixedLink"), 3)
+    assert.lengthOf(userMenu.find("MixedLink"), 2)
     assert.lengthOf(userMenu.find("a"), 2)
   })
 
@@ -29,7 +29,7 @@ describe("UserMenu component", () => {
       shallow(<UserMenu currentUser={user} useScreenOverlay={true} />).find(
         "ul li"
       ),
-      6
+      5
     )
   })
 

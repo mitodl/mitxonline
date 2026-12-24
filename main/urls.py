@@ -31,6 +31,7 @@ from main.views import (
     create_account_redirect,
     dashboard,
     index,
+    order_receipt,
     refine,
     staff_dashboard_signin_redirect_to_site_signin,
 )
@@ -73,8 +74,11 @@ urlpatterns = [
     path("profile/edit/", index, name="edit-profile"),
     re_path(r"^account-settings/", index, name="account-settings"),
     re_path(r"^cart/.*", index, name="cart"),
-    re_path(r"^orders/history/.*", index, name="order-history"),
-    re_path(r"^orders/receipt/.*", index, name="order-receipt"),
+    # MIT Learn has no order history page; its dashboard is the closest match.
+    re_path(r"^orders/history/", dashboard, name="order-history"),
+    re_path(
+        r"^orders/receipt/(?P<order_id>\d+)/?$", order_receipt, name="order-receipt"
+    ),
     re_path(r"^records/.*", index, {"noindex": True}, name="learner-records"),
     re_path(r"^catalog/", catalog, name="catalog"),
     path("api/instructor/<int:pk>/", instructor_page, name="cms_instructor_page"),

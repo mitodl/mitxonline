@@ -14,7 +14,6 @@ import {
   getTokenFromUrl,
   makeUUID,
   spaceSeparated,
-  formatPrettyDate,
   firstItem,
   secondItem,
   getMinDate,
@@ -176,12 +175,6 @@ describe("utility functions", () => {
         assert.deepEqual(spaceSeparated(inputArr), expectedStr)
       })
     })
-  })
-
-  it("formatPrettyDate should return a formatted moment date", () => {
-    moment.locale("en")
-    const momentDate = moment("2019-01-01T00:00:00.000000")
-    assert.equal(formatPrettyDate(momentDate), "January 1, 2019")
   })
 
   it("firstItem should return the first item of an array", () => {

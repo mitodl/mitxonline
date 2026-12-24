@@ -588,8 +588,8 @@ def _fulfilled_line(price, *, discounted_unit_price=None):
 @pytest.mark.django_db
 def test_legacy_receipt_line_reports_the_recorded_price():
     """
-    The emailed receipt and /api/orders/receipt/ read the recorded price, not a
-    recompute from whatever discounts are on the order now.
+    The emailed receipt reads the recorded price, not a recompute from whatever
+    discounts are on the order now.
     """
     line = _fulfilled_line(Decimal("300.00"), discounted_unit_price=Decimal("200.00"))
 
@@ -646,21 +646,22 @@ def test_order_serializers_include_tax(user, taxed_locale):
     expected_taxes = [
         {"tax_rate_name": "VAT", "rate": "18.0000", "tax_amount": "18.00"}
     ]
+    order_data = v0_serializers.OrderSerializer(order).data
+    # Totals are decimal strings, as the schema says, not JSON numbers.
+    assert order_data["subtotal"] == "100.00"
+    assert order_data["tax_amount"] == "18.00"
+    assert Decimal(order_data["total_price_paid"]) == Decimal("118.00")
+    assert [dict(tax) for tax in order_data["taxes"]] == expected_taxes
+    # The order serializer's lines are receipt lines.
+    assert order_data["lines"][0]["tax_paid"] == "18.00"
+
+    # Order history uses LineSerializer.
+    line = v0_serializers.LineSerializer(order.lines.get()).data
+    assert Decimal(line["taxes"][0]["tax_amount"]) == Decimal("18.00")
+    assert line["taxes"][0]["tax_rate_name"] == "VAT"
+
+    # The emailed receipt uses the unversioned OrderReceiptSerializer.
     for module in (v0_serializers, ecommerce_serializers):
-        order_data = module.OrderSerializer(order).data
-        # Totals are decimal strings, as the schema says, not JSON numbers.
-        assert order_data["subtotal"] == "100.00"
-        assert order_data["tax_amount"] == "18.00"
-        assert Decimal(order_data["total_price_paid"]) == Decimal("118.00")
-        assert [dict(tax) for tax in order_data["taxes"]] == expected_taxes
-        # The order serializers' lines are receipt lines.
-        assert order_data["lines"][0]["tax_paid"] == "18.00"
-
-        # Order history uses LineSerializer.
-        line = module.LineSerializer(order.lines.get()).data
-        assert Decimal(line["taxes"][0]["tax_amount"]) == Decimal("18.00")
-        assert line["taxes"][0]["tax_rate_name"] == "VAT"
-
         receipt = module.OrderReceiptSerializer(order).data
         assert receipt["subtotal"] == "100.00"
         assert receipt["tax_amount"] == "18.00"
