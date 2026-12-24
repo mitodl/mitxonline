@@ -26,8 +26,7 @@ import {
   isErrorResponse,
   isUnauthorizedResponse,
   formatLocalePrice,
-  intCheckFeatureFlag,
-  getStartDateText
+  intCheckFeatureFlag
 } from "./util"
 
 describe("utility functions", () => {
@@ -335,111 +334,6 @@ describe("utility functions", () => {
       assert.isTrue(
         intCheckFeatureFlag("flagtwo", "anonymousUser", document, SETTINGS)
       )
-    })
-  })
-
-  describe("getStartDateText", () => {
-    [
-      ["course", "past", false, "Started"],
-      ["course run", "past", false, "Started"],
-      ["course", "future", false, "Starts"],
-      ["course run", "future", false, "Starts"],
-      ["course", "past", true, "Start Anytime"],
-      ["course run", "past", true, "Start Anytime"],
-      ["course", "future", true, "Starts"],
-      ["course run", "future", true, "Starts"]
-    ].forEach(([coursewareType, startDatePosition, selfPaced, displayText]) => {
-      it(`displays the ${displayText} text when the ${coursewareType} has a start date in the ${startDatePosition} and there ${
-        selfPaced ? "are" : "are no"
-      } self-paced courses`, () => {
-        const course = {
-          courseruns: [
-            {
-              start_date:
-                startDatePosition === "future" ?
-                  moment().add(1, "days") :
-                  moment().subtract(1, "days"),
-              is_self_paced: false
-            }
-          ]
-        }
-
-        if (selfPaced) {
-          course["courseruns"][0]["is_self_paced"] = true
-        }
-
-        assert.isTrue(
-          getStartDateText(
-            coursewareType === "course" ? course : course["courseruns"][0]
-          ).includes(displayText)
-        )
-      })
-    })
-
-    it("displays the earliest start date if there are multiple future start dates", () => {
-      const startDates = [
-        moment().add(1, "days"),
-        moment().add(2, "days"),
-        moment().add(3, "days")
-      ]
-
-      const course = {
-        courseruns: [
-          {
-            start_date: startDates[0]
-          },
-          {
-            start_date: startDates[1]
-          },
-          {
-            start_date: startDates[2]
-          }
-        ]
-      }
-
-      assert.isTrue(getStartDateText(course).includes("Starts"))
-      assert.isTrue(
-        getStartDateText(course).includes(formatPrettyDate(startDates[0]))
-      )
-      assert.isFalse(
-        getStartDateText(course).includes(formatPrettyDate(startDates[2]))
-      )
-    })
-
-    it("displays the earliest start date if there are multiple past start dates", () => {
-      const startDates = [
-        moment().subtract(1, "days"),
-        moment().subtract(2, "days"),
-        moment().subtract(3, "days")
-      ]
-
-      const course = {
-        courseruns: [
-          {
-            start_date: startDates[2]
-          },
-          {
-            start_date: startDates[1]
-          },
-          {
-            start_date: startDates[0]
-          }
-        ]
-      }
-
-      assert.isTrue(getStartDateText(course).includes("Started"))
-      assert.isTrue(
-        getStartDateText(course).includes(formatPrettyDate(startDates[2]))
-      )
-      assert.isFalse(
-        getStartDateText(course).includes(formatPrettyDate(startDates[0]))
-      )
-    })
-    it("displays an empty string if it's a course and there's no course runs", () => {
-      const course = {
-        courseruns: []
-      }
-      assert.equal(getStartDateText(course), "")
     })
   })
 })

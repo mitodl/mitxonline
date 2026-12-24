@@ -9,7 +9,6 @@ import type { Location } from "react-router"
 import DelayedNotificationContainer from "./DelayedNotificationContainer"
 
 import type { CurrentUser } from "../flow/authTypes"
-import MixedLink from "./MixedLink"
 import { checkFeatureFlag } from "../lib/util"
 
 type Props = {
@@ -72,24 +71,25 @@ const TopBar = ({ currentUser, cartItemsCount }: Props) => {
                         {cartItemsCount}
                       </span>
                     ) : null}
-                    <MixedLink
+                    {/* A full page load, so the server can redirect to MIT Learn */}
+                    <a
                       id="catalog"
-                      dest={routes.catalog}
+                      href={routes.catalog}
                       className="top-nav-link border-left-top-bar"
                       aria-label="Catalog"
                     >
                       Catalog
-                    </MixedLink>
+                    </a>
                   </>
                 ) : (
-                  <MixedLink
+                  <a
                     id="catalog"
-                    dest={routes.catalog}
+                    href={routes.catalog}
                     className="top-nav-link"
                     aria-label="Catalog"
                   >
                     Catalog
-                  </MixedLink>
+                  </a>
                 )}
                 <UserMenu currentUser={currentUser} useScreenOverlay={false} />
               </>

@@ -154,10 +154,6 @@ export const ORDER_HISTORY_COLUMN_TITLES = [
   "Order details"
 ]
 
-export const DISCOUNT_TYPE_FIXED_PRICE = "fixed-price"
-export const DISCOUNT_TYPE_DOLLARS_OFF = "dollars-off"
-export const DISCOUNT_TYPE_PERCENT_OFF = "percent-off"
-
 export const RECORDS_PAGE_TITLE = "Program Record"
 
 /* Program Requirements constants */

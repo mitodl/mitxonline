@@ -33,6 +33,13 @@ describe("UserMenu component", () => {
     )
   })
 
+  it("links to the catalog with a full page load in the mobile view", () => {
+    const link = shallow(
+      <UserMenu currentUser={user} useScreenOverlay={true} />
+    ).find("a[aria-label='Catalog']")
+    assert.equal(link.prop("href"), routes.catalog)
+  })
+
   it("has a link to logout", () => {
     assert.equal(
       shallow(<UserMenu currentUser={user} useScreenOverlay={false} />)

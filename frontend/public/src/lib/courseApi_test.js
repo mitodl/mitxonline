@@ -1,19 +1,13 @@
 // @flow
 import {
   generateStartDateText,
-  isFinancialAssistanceAvailable,
   learnerProgramIsCompleted,
-  walkNodes,
-  getFirstRelevantRun
+  walkNodes
 } from "./courseApi"
 import { assert } from "chai"
 import moment from "moment"
 
-import {
-  makeCourseRunDetail,
-  makeLearnerRecord,
-  makeCourseDetailWithRuns
-} from "../factories/course"
+import { makeCourseRunDetail, makeLearnerRecord } from "../factories/course"
 
 import type { CourseRunDetail } from "../flow/courseTypes"
 
@@ -67,19 +61,6 @@ describe("Course API", () => {
           typeof generateStartDateText(courseRun),
           typeof expLinkable
         )
-      })
-    })
-  })
-
-  describe("isFinancialAssistanceAvailable", () => {
-    [
-      ["", false],
-      [null, false],
-      ["/courses/course-v1:MITx+14.310x/financial-assistance-request/", true]
-    ].forEach(([url, expResult]) => {
-      it(`returns ${String(expResult)}`, () => {
-        courseRun["course"]["page"] = { financial_assistance_form_url: url }
-        assert.equal(isFinancialAssistanceAvailable(courseRun), expResult)
       })
     })
   })
@@ -159,30 +140,6 @@ describe("Course API", () => {
         const result = walkNodes(node, learnerRecord)
         assert.equal(result, expResult)
       })
-    })
-  })
-
-  describe("getFirstRelevantRun", () => {
-    it("returns null if there aren't any supplied course runs", () => {
-      const course = makeCourseDetailWithRuns()
-      const result = getFirstRelevantRun(course, [])
-      assert.equal(result, null)
-    })
-
-    it("returns null if next_run_id is not provided for the course", () => {
-      const testCourse = {
-        ...makeCourseDetailWithRuns(),
-        courseruns: []
-      }
-      const result = getFirstRelevantRun(testCourse, [makeCourseRunDetail()])
-      assert.equal(result, null)
-    })
-    it("returns next_run_id for the course", () => {
-      const testCourse = makeCourseDetailWithRuns()
-      const courseRun = testCourse.courseruns[0]
-      testCourse.next_run_id = courseRun.id
-      const result = getFirstRelevantRun(testCourse, [courseRun])
-      assert.equal(result, courseRun)
     })
   })
 })

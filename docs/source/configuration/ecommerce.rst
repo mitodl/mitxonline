@@ -45,7 +45,7 @@ In MITx Online
 7. Select Add Child Page.
 8. Fill out the form. The course you added in steps 1-4 should appear. (If not, double-check your settings in Django Admin.) Publish the page when ready.
 
-You should now be able to navigate to the course page and enroll. (At this point, you won't have a Product set up, so enrolling now should just enroll you in the course.)
+The course page on MITx Online no longer has an enroll button: learners enroll from the course's page on MIT Learn. You should now be able to open the course there and enroll. (At this point, you won't have a Product set up, so enrolling now should just enroll you in the course.)
 
 Setting Up a Product
 ####################
@@ -55,9 +55,8 @@ Setting Up a Product
 
 You should now be able to enroll in the upgraded course.
 
-* If you've enrolled in the course already, you should now see the upsell card on the course listing page.
-* If you haven't enrolled, enrolling should pop the upgrade modal.
-* In either case, enrolling in the paid version of the course should bring you to the cart, and you should then be able to check out.
+* Choosing the paid version of the course on MIT Learn should bring you to the MITx Online cart, and you should then be able to check out.
+* Without MIT Learn running, you can add the product to your cart directly by opening ``/cart/add?product_id=<id>`` on MITx Online while signed in, using the ID of the Product you just created.
 
 Testing Checkout
 ----------------

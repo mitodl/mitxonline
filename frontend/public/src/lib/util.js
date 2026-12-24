@@ -21,14 +21,6 @@ import posthog from "posthog-js"
 
 import type Moment from "moment"
 import type { HttpResponse } from "../flow/httpTypes"
-import type { Product } from "../flow/cartTypes"
-import type { BaseCourseRun, CourseDetailWithRuns } from "../flow/courseTypes"
-
-import {
-  DISCOUNT_TYPE_DOLLARS_OFF,
-  DISCOUNT_TYPE_PERCENT_OFF,
-  DISCOUNT_TYPE_FIXED_PRICE
-} from "../constants"
 
 if (SETTINGS.posthog_api_host && SETTINGS.posthog_api_token) {
   const environment = SETTINGS.environment
@@ -120,10 +112,6 @@ export function* incrementer(): Generator<number, *, *> {
 export const formatPrettyDate = (momentDate: Moment) =>
   momentDate.format("MMMM D, YYYY")
 
-// Example return values: "Jan 1, 2019", "Dec 31, 2019"
-export const formatPrettyShortDate = (momentDate: Moment) =>
-  momentDate.format("MMM D, YYYY")
-
 export const formatPrettyDateTimeAmPmTz = (monthDate: Moment) =>
   monthDate.tz(moment.tz.guess()).format("LLL z")
 
@@ -189,28 +177,6 @@ export const formatLocalePrice = (amount: number | null) => {
   return amount.toLocaleString("en-US", { style: "currency", currency: "USD" })
 }
 
-export const getFlexiblePriceForProduct = (product: Product) => {
-  const flexDiscountAmount =
-    product && product.product_flexible_price ?
-      product.product_flexible_price.amount :
-      0
-  const flexDiscountType =
-    product && product.product_flexible_price ?
-      product.product_flexible_price.discount_type :
-      null
-
-  switch (flexDiscountType) {
-  case DISCOUNT_TYPE_DOLLARS_OFF:
-    return Number(product.price - flexDiscountAmount)
-  case DISCOUNT_TYPE_PERCENT_OFF:
-    return Number(product.price - (flexDiscountAmount / 100) * product.price)
-  case DISCOUNT_TYPE_FIXED_PRICE:
-    return Number(flexDiscountAmount)
-  default:
-    return Number(product.price)
-  }
-}
-
 export const intCheckFeatureFlag = (
   flag: string,
   uniqueID: string | number,
@@ -233,64 +199,4 @@ export const intCheckFeatureFlag = (
 
 export const checkFeatureFlag = (flag: string, uniqueID: string | number) => {
   return intCheckFeatureFlag(flag, uniqueID, document, SETTINGS)
-}
-
-/**
- * This is a comparison method used to sort an array of Course Runs
- * from earliest start date to latest start date.
- * @param {BaseCourseRun} courseRunA The first Course Run to compare.
- * @param {BaseCourseRun} courseRunB The second Course Run to compare.
- */
-export const compareCourseRunStartDates = (
-  courseRunA: BaseCourseRun,
-  courseRunB: BaseCourseRun
-) => {
-  if (moment(courseRunA.start_date).isBefore(courseRunB.start_date)) {
-    return -1
-  }
-  if (moment(courseRunA.start_date).isAfter(courseRunB.start_date)) {
-    return 1
-  }
-  // CourseRunA and CourseRunB share the same start date.
-  return 0
-}
-
-/**
- * Returns the text to be displayed on a course catalog card's tag.
- * This text will either be "Start Anytime" or "Start Date: <most recent, future, start date for the course>".
- * If the course run with the earliest start date, and associated with the course,
- * has a start date that is in the future, return 'Starts: <earliest course run start date>'.
- * If the course run with the earliest start date, and associated with the course,
- * has a start date in the past and is self paced, return 'Start Anytime'.
- * If the course run with the earliest start date, and associated with the course,
- * has a start date in the past and is NOT self paced, return 'Started: <earliest course run start date>'.
- * @param {CourseDetailWithRuns|BaseCourseRun} course The course being evaluated, or an individual course run to display the start text for.
- */
-
-export const getStartDateText = (
-  courseware: BaseCourseRun | CourseDetailWithRuns
-) => {
-  if (courseware.courseruns && courseware.courseruns.length === 0) {
-    return ""
-  }
-
-  const courseRun = courseware.courseruns ?
-    courseware.courseruns.sort(compareCourseRunStartDates)[0] :
-    courseware
-
-  if (!courseRun.start_date) {
-    return ""
-  }
-
-  if (moment(courseRun.start_date).isAfter(moment())) {
-    return `Starts: ${formatPrettyDate(parseDateString(courseRun.start_date))}`
-  } else {
-    if (courseRun.is_self_paced || courseRun.is_archived) {
-      return "Start Anytime"
-    } else {
-      return `Started: ${formatPrettyDate(
-        parseDateString(courseRun.start_date)
-      )}`
-    }
-  }
 }

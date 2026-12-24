@@ -15,7 +15,7 @@ from django.urls import reverse
 from django.views.decorators.cache import never_cache
 from rest_framework.pagination import LimitOffsetPagination
 
-from main.utils import learn_redirect
+from main.utils import get_learn_base_url, learn_redirect
 
 
 def get_base_context(request):  # noqa: ARG001
@@ -46,6 +46,14 @@ def dashboard(request, **kwargs):  # noqa: ARG001
     MITx Online dashboard.
     """
     return learn_redirect(request, settings.MIT_LEARN_DASHBOARD_URL)
+
+
+def catalog(request, **kwargs):  # noqa: ARG001
+    """
+    Permanently redirect to MITx on MIT Learn, which replaced the legacy MITx
+    Online catalog.
+    """
+    return learn_redirect(request, f"{get_learn_base_url()}/c/unit/mitx")
 
 
 @never_cache

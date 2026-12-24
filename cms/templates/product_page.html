@@ -26,7 +26,7 @@
           <nav aria-label="breadcrumb">
             <ol class="breadcrumb">
               <li class="breadcrumb-item">
-                  <a href="/catalog">
+                  <a href="/catalog/">
                       <img alt="breadcrumb-arrow" src="/static/images/breadcrumb-arrow.svg"/>Catalog
                   </a>
               </li>
@@ -53,7 +53,7 @@
               <nav aria-label="breadcrumb">
                 <ol class="breadcrumb">
                   <li class="breadcrumb-item">
-                    <a href="/catalog">
+                    <a href="/catalog/">
                       <img alt="breadcrumb-arrow" src="/static/images/breadcrumb-arrow.svg"/>Catalog
                     </a>
                   </li>
@@ -179,18 +179,6 @@
               {% endif %}
             </div>
 
-            <div class="stats-row product-info-box-body">
-              {% if page.is_course_page %}
-              <input id="courseId" type="hidden" value="{{page.course.readable_id}}" />
-              {% endif %}
-
-              {% if page.is_program_page %}
-              <input id="programId" type="hidden" value="{{page.program.readable_id}}" />
-              {% endif %}
-              <input id="userId" type="hidden" value="{{ user.id }}" />
-
-              <div class="w-100" id="productDetailEnrollment"></div>
-            </div>
         </div>
 
         {% if instructors %}

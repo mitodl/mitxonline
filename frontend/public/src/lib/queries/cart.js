@@ -93,18 +93,6 @@ export const orderReceiptQuery = (orderId: number) => ({
   }
 })
 
-export const applyCartMutation = (productId: string) => ({
-  url:  `/api/checkout/add_to_cart/`,
-  body: {
-    product_id: productId
-  },
-  options: {
-    ...getCsrfOptions(),
-    method: "POST"
-  },
-  update: {}
-})
-
 export const cartItemsCountQuery = () => ({
   queryKey:  "cartItemsCount",
   url:       `/api/checkout/basket_items_count/`,

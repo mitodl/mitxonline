@@ -22,14 +22,15 @@ const AnonymousMenu = ({ mobileView }: Props) => {
   return (
     <ul>
       <li>
-        <MixedLink
+        {/* A full page load, so the server can redirect to MIT Learn */}
+        <a
           id="catalog"
-          dest={routes.catalog}
+          href={routes.catalog}
           className="top-nav-link"
           aria-label="Catalog"
         >
           {makeNavLink("Catalog")}
-        </MixedLink>
+        </a>
       </li>
       <li>
         <MixedLink
