@@ -6,6 +6,7 @@ from pytest_lazy_fixtures import lf
 from rest_framework import status
 
 from authentication.api_gateway.views import AccountActionStartView
+from openedx.models import OpenEdxUser
 from users.factories import UserFactory
 
 pytestmark = [
@@ -18,11 +19,12 @@ pytestmark = [
     "next_url", ["/dashboard", "http://openedx.odl.local/courses/abc"]
 )
 @pytest.mark.parametrize("query", ["", "&skip_onboarding=0", "&skip_onboarding=1"])
-def test_custom_login_view_redirects_to_next(settings, client, next_url, query):
+def test_custom_login_view_redirects_to_next(mocker, settings, client, next_url, query):
     """
     GatewayLoginView sends every signed-in user straight to `next`, including
     one who never saw the removed onboarding pages and has no enrollments
     """
+    mock_create_user = mocker.patch("authentication.api_gateway.views.create_user")
     settings.ALLOWED_REDIRECT_HOSTS.append("openedx.odl.local")
     client.force_login(UserFactory.create())
 
@@ -32,6 +34,50 @@ def test_custom_login_view_redirects_to_next(settings, client, next_url, query):
 
     assert response.status_code == 302
     assert response.url == next_url
+    # The user already has an Open edX account
+    mock_create_user.assert_not_called()
+
+
+@pytest.mark.parametrize("openedx_user", [None, "no_username", "not_synced"])
+@pytest.mark.parametrize("edx_fails", [True, False])
+def test_custom_login_view_creates_missing_edx_user(
+    mocker, client, openedx_user, edx_fails
+):
+    """
+    A user with no Open edX account gets one before the redirect, so that
+    signing in to Open edX from here works. A failure to create it does not
+    block the login.
+    """
+    mock_create_user = mocker.patch(
+        "authentication.api_gateway.views.create_user",
+        side_effect=Exception("edX is down") if edx_fails else None,
+    )
+    user = UserFactory.create()
+    user.openedx_users.all().delete()
+    if openedx_user:
+        OpenEdxUser.objects.create(
+            user=user,
+            edx_username=None if openedx_user == "no_username" else "a-username",
+            has_been_synced=False,
+        )
+    client.force_login(user)
+
+    response = client.get(f"{reverse('gateway-login')}?{urlencode({'next': '/a'})}")
+
+    mock_create_user.assert_called_once_with(user)
+    assert response.status_code == 302
+    assert response.url == "/a"
+
+
+def test_custom_login_view_anonymous(mocker, client):
+    """An anonymous request is redirected without touching Open edX"""
+    mock_create_user = mocker.patch("authentication.api_gateway.views.create_user")
+
+    response = client.get(f"{reverse('gateway-login')}?{urlencode({'next': '/a'})}")
+
+    mock_create_user.assert_not_called()
+    assert response.status_code == 302
+    assert response.url == "/a"
 
 
 @pytest.mark.parametrize(

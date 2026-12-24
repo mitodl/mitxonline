@@ -24,6 +24,7 @@ from main.utils import (
     keycloak_realm_url,
 )
 from main.versioning import NoVersioning
+from openedx.api import create_user
 
 User = get_user_model()
 
@@ -66,6 +67,14 @@ class GatewayLoginView(View):
         """
         GET endpoint for logging a user in.
         """
+        user = request.user
+        if user.is_authenticated and not user.openedx_user_exists:
+            # Signing in to Open edX from here needs an account there. One is
+            # otherwise only created at the first enrollment or basket.
+            try:
+                create_user(user)
+            except Exception:
+                log.exception("Failed to create edX user for user: %s", user.id)
         return redirect(get_redirect_url(request))
 
 
