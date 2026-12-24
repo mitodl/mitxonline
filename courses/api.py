@@ -2700,7 +2700,10 @@ def generate_program_certificates_on_completion(user, programs):
     learner has an active enrollment in gets generate_program_certificate.
 
     Each program is handled on its own, so one failure doesn't stop the rest:
-    this runs from transaction.on_commit() callbacks inside grade sync.
+    this runs from transaction.on_commit() callbacks inside grade sync. An
+    enrollment created here is rolled back if its certificate fails to save. It
+    is kept when the program can't issue one yet (no live certificate page):
+    the nightly job issues it later.
 
     Args:
         user (User): a Django user.
@@ -2714,10 +2717,22 @@ def generate_program_certificates_on_completion(user, programs):
     for program in programs:
         try:
             with transaction.atomic():
-                enroll_in_completed_program(user, program)
-                if program.enrollments.filter(user=user, active=True).exists():
-                    results.append(generate_program_certificate(user, program))
-        except Exception:  # noqa: PERF203
+                status = enroll_in_completed_program(user, program)
+                if not program.enrollments.filter(user=user, active=True).exists():
+                    continue
+                certificate, created, skip_reason = (
+                    generate_program_certificate_with_result(user, program)
+                )
+                if (
+                    status == ProgramCompletionEnrollmentStatus.ELIGIBLE
+                    and skip_reason == ProgramCertificateSkipReason.SAVE_FAILED
+                ):
+                    # Roll the new enrollment back with the failed certificate
+                    # write: left behind, it would make the next check skip
+                    # this learner as already enrolled.
+                    raise RuntimeError(skip_reason)  # noqa: TRY301
+                results.append((certificate, created))
+        except Exception:
             log.exception(
                 "Failed to process program completion for user=%s program=%s",
                 user.id,

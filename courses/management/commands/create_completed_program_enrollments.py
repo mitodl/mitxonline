@@ -29,7 +29,9 @@ when the program is outside --program.
 
 A learner and program pair that fails is rolled back, reported as failed, and
 makes the command exit with an error once the rest have been processed. Run it
-again to retry.
+again to retry. The exception is a failed pair that a later pair's certificate
+then enrolled without a certificate (the program has no live certificate
+page): it is reported as such, and a rerun skips it as already enrolled.
 """
 
 from collections import Counter
@@ -72,6 +74,9 @@ RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE = (
     f"{RESULT_ENROLLED_BY_CASCADE}, no certificate yet"
 )
 RESULT_ERROR = "failed"
+RESULT_ERROR_THEN_ENROLLED = (
+    f"{RESULT_ERROR}, then {RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE}"
+)
 
 
 def _passed_courses(user=None):
@@ -260,7 +265,7 @@ class Command(BaseCommand):
             first_result == RESULT_ERROR
             and cascade_result != RESULT_ENROLLED_BY_CASCADE
         ):
-            return first_result
+            return RESULT_ERROR_THEN_ENROLLED
         return cascade_result
 
     @staticmethod
@@ -281,12 +286,23 @@ class Command(BaseCommand):
         if not counts:
             self.stdout.write("  nothing to check")
 
+        problems = []
         failed = counts[RESULT_ERROR]
         if failed:
-            raise CommandError(
-                f"{failed} learner and program pair{'s' if failed > 1 else ''} "  # noqa: EM102
+            problems.append(
+                f"{failed} learner and program pair{'s' if failed > 1 else ''} "
                 "failed and were rolled back. Run the command again to retry."
             )
+        retained = counts[RESULT_ERROR_THEN_ENROLLED]
+        if retained:
+            # The cascade keeps an enrollment whose program has no live
+            # certificate page; the nightly job issues the certificate later.
+            problems.append(
+                f"{retained} failed and were then enrolled with no certificate. "
+                "A rerun skips them as already enrolled."
+            )
+        if problems:
+            raise CommandError(" ".join(problems))
 
     def _fetch_users(self, values):
         users = []

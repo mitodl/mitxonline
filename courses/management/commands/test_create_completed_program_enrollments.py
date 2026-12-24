@@ -30,6 +30,7 @@ from courses.management.commands.create_completed_program_enrollments import (
     RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE,
     RESULT_ENROLLED_CERTIFIED,
     RESULT_ENROLLED_HAS_CERTIFICATE,
+    RESULT_ERROR_THEN_ENROLLED,
     RESULT_WOULD_ENROLL,
 )
 from courses.models import (
@@ -489,7 +490,7 @@ def test_failed_pair_stays_failed_when_the_cascade_issues_no_certificate(mocker)
     )
     out = StringIO()
 
-    with pytest.raises(CommandError, match="1 learner and program pair failed"):
+    with pytest.raises(CommandError, match="A rerun skips them as already enrolled"):
         call_command(
             COMMAND,
             "--program",
@@ -501,7 +502,8 @@ def test_failed_pair_stays_failed_when_the_cascade_issues_no_certificate(mocker)
         )
 
     assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
-    assert "1  failed" in out.getvalue()
+    assert f"1  {RESULT_ERROR_THEN_ENROLLED}" in out.getvalue()
+    assert "Run the command again to retry" not in out.getvalue()
 
 
 def test_repeated_user_is_processed_once():

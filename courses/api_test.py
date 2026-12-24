@@ -51,6 +51,7 @@ from courses.api import (
     VERIFIABLE_CREDENTIAL_STATUS_DISABLED_NO_CRITERIA,
     VERIFIABLE_CREDENTIAL_STATUS_ENABLED,
     VERIFIABLE_CREDENTIAL_STATUS_NO_CRITERIA,
+    ProgramCertificateResult,
     ProgramCertificateSkipReason,
     ProgramCompletionEnrollmentStatus,
     _export_compliance_check_skipped,
@@ -7497,3 +7498,20 @@ def test_generate_program_certificates_on_completion_isolates_failures(user, moc
         user=user, program=failing_program
     ).exists()
     log_mock.exception.assert_called_once()
+
+
+def test_generate_program_certificates_on_completion_rolls_back_unsaved_certificate(
+    user, mocker
+):
+    """A new enrollment is rolled back when its certificate fails to save."""
+    program = _completed_program(user)
+    mocker.patch(
+        "courses.api.generate_program_certificate_with_result",
+        return_value=ProgramCertificateResult(
+            None, created=False, skip_reason=ProgramCertificateSkipReason.SAVE_FAILED
+        ),
+    )
+    mocker.patch("courses.api.log")
+
+    assert generate_program_certificates_on_completion(user, [program]) == []
+    assert not ProgramEnrollment.all_objects.filter(user=user, program=program).exists()
