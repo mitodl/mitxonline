@@ -7,23 +7,11 @@ from authentication.api_gateway.views import (
     AccountActionStartView,
     GatewayLoginView,
     OpenedxAndApiGatewayLogoutView,
-    RegisterDetailsView,
-    RegisterExtraDetailsView,
     SwitchSessionView,
     logout_complete,
 )
 
 urlpatterns = [
-    path(
-        "api/profile/details/",
-        RegisterDetailsView.as_view(),
-        name="profile-details-api",
-    ),
-    path(
-        "api/profile/extra/",
-        RegisterExtraDetailsView.as_view(),
-        name="profile-extra-api",
-    ),
     path("login/", GatewayLoginView.as_view(), name="gateway-login"),
     # Gateway session reset for hand-offs from MIT Learn.  The APISIX route for
     # this path expires the gateway session cookie; this view drops Django's and

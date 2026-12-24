@@ -16,15 +16,12 @@ from django.core.serializers import serialize
 from django.http import HttpRequest, HttpResponsePermanentRedirect, HttpResponseRedirect
 from django.utils.cache import add_never_cache_headers
 from mitol.common.utils.urls import remove_password_from_url
-from rest_framework import status
 
 from main.constants import USER_MSG_COOKIE_MAX_AGE, USER_MSG_COOKIE_NAME
 from main.settings import TIME_ZONE
 
 if TYPE_CHECKING:
     from decimal import Decimal
-
-    from rest_framework.response import Response
 
 
 def get_learn_base_url() -> str:
@@ -198,10 +195,6 @@ def redirect_with_user_message(
         max_age=USER_MSG_COOKIE_MAX_AGE,
     )
     return resp
-
-
-def is_success_response(resp: Response) -> bool:
-    return status.HTTP_200_OK <= resp.status_code < status.HTTP_300_MULTIPLE_CHOICES
 
 
 T = TypeVar("T")

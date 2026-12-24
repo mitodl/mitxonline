@@ -11,95 +11,23 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.views import View
 from django.views.generic.base import RedirectView
 from drf_spectacular.utils import extend_schema
-from rest_framework import status
-from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.decorators import (
     api_view,
     permission_classes,
     renderer_classes,
     versioning_class,
 )
-from rest_framework.permissions import IsAuthenticated
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
-from rest_framework.views import APIView
 
-from authentication.api_gateway.serializers import (
-    RegisterDetailsSerializer,
-    RegisterExtraDetailsSerializer,
-)
-from main.constants import (
-    USER_MSG_COOKIE_MAX_AGE,
-    USER_MSG_COOKIE_NAME,
-    USER_MSG_TYPE_PROFILE_CREATED,
-)
 from main.utils import (
-    encode_json_cookie_value,
-    is_success_response,
     keycloak_realm_url,
 )
 from main.versioning import NoVersioning
-from users.models import UserProfile
 
 User = get_user_model()
 
 log = logging.getLogger()
-
-
-class ProfileDetailsAPIView(APIView):
-    """API view for profile update endpoints"""
-
-    serializer_class = None
-    authentication_classes = (SessionAuthentication, TokenAuthentication)
-    permission_classes = [IsAuthenticated]
-    versioning_class = NoVersioning
-
-    def get_serializer_cls(self):  # pragma: no cover
-        """Return the serializer cls"""
-        if self.serializer_class is None:
-            raise NotImplementedError("get_serializer_cls must be implemented")  # noqa: EM101
-        return self.serializer_class
-
-    @extend_schema(exclude=True)
-    def post(self, request):
-        """Processes a request"""
-        serializer_cls = self.get_serializer_cls()
-        serializer = serializer_cls(
-            data=request.data,
-            context={"request": request},
-        )
-
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-
-class RegisterDetailsView(ProfileDetailsAPIView):
-    """Email registration details view"""
-
-    serializer_class = RegisterDetailsSerializer
-
-    @extend_schema(exclude=True)
-    def post(self, request):
-        resp = super().post(request)
-        if is_success_response(resp):
-            resp.set_cookie(
-                key=USER_MSG_COOKIE_NAME,
-                value=encode_json_cookie_value(
-                    {
-                        "type": USER_MSG_TYPE_PROFILE_CREATED,
-                    }
-                ),
-                max_age=USER_MSG_COOKIE_MAX_AGE,
-            )
-        return resp
-
-
-class RegisterExtraDetailsView(ProfileDetailsAPIView):
-    """Extra profile details view"""
-
-    serializer_class = RegisterExtraDetailsSerializer
 
 
 def get_redirect_url(request, default="/dashboard"):
@@ -138,20 +66,7 @@ class GatewayLoginView(View):
         """
         GET endpoint for logging a user in.
         """
-        redirect_url = get_redirect_url(request)
-        user = request.user
-        if (
-            not user.is_anonymous
-            and not user.should_skip_onboarding
-            and request.GET.get("skip_onboarding", "0") == "0"
-        ):
-            params = urlencode({"next": redirect_url})
-            redirect_url = f"{settings.MITXONLINE_NEW_USER_LOGIN_URL}?{params}"
-
-            profile, _ = UserProfile.objects.get_or_create(user=user)
-            profile.completed_onboarding = True
-            profile.save()
-        return redirect(redirect_url)
+        return redirect(get_redirect_url(request))
 
 
 class SwitchSessionView(RedirectView):

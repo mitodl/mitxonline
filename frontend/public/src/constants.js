@@ -100,7 +100,6 @@ export const USER_MSG_TYPE_ENROLL_COMPLIANCE_DECLINED =
 export const USER_MSG_TYPE_PROFILE_INCOMPLETE = "profile-incomplete"
 export const USER_MSG_TYPE_ENROLL_DUPLICATED = "enroll-duplicated"
 export const USER_MSG_TYPE_COMPLETED_AUTH = "completed-auth"
-export const USER_MSG_TYPE_PROFILE_CREATED = "profile-created"
 export const USER_MSG_TYPE_COURSE_NON_UPGRADABLE = "course-non-upgradable"
 
 export const USER_MSG_TYPE_PAYMENT_DECLINED = "payment-declined"
@@ -131,8 +130,6 @@ export const VIEW_PROFILE_PAGE_TITLE = "Profile Information"
 
 export const REGISTER_EMAIL_PAGE_TITLE = "Register"
 export const REGISTER_CONFIRM_PAGE_TITLE = REGISTER_EMAIL_PAGE_TITLE
-export const REGISTER_DETAILS_PAGE_TITLE = REGISTER_EMAIL_PAGE_TITLE
-export const REGISTER_EXTRA_DETAILS_PAGE_TITLE = REGISTER_EMAIL_PAGE_TITLE
 
 export const REGISTER_ERROR_PAGE_TITLE = "Registration Error"
 export const REGISTER_DENIED_PAGE_TITLE = REGISTER_ERROR_PAGE_TITLE

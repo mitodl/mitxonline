@@ -376,11 +376,6 @@ B2B_USER_LATEST_SESSION_CACHE_TIMEOUT = get_int(
     description="Seconds to keep the auth time of a user's most recent APISIX session, used to skip org reconciliation for older sessions",
 )
 
-MITXONLINE_NEW_USER_LOGIN_URL = get_string(
-    name="MITXONLINE_NEW_USER_LOGIN_URL",
-    default="http://mitxonline.odl.local:8013/create-profile",
-    description="URL to redirect new users to after login",
-)
 LOGIN_REDIRECT_URL = "/"
 LOGIN_URL = "gateway-login"
 LOGOUT_REDIRECT_URL = get_string(
