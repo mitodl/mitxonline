@@ -6,6 +6,11 @@ import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
 
+from courses.api import (
+    ProgramCertificateResult,
+    ProgramCertificateSkipReason,
+    generate_program_certificate_with_result,
+)
 from courses.constants import (
     ENROLL_CHANGE_STATUS_UNENROLLED,
     PROGRAM_ENROLLMENT_UPGRADE_MODE,
@@ -15,6 +20,7 @@ from courses.factories import (
     CourseRunCertificateFactory,
     CourseRunEnrollmentFactory,
     CourseRunFactory,
+    ProgramCertificateFactory,
     ProgramEnrollmentFactory,
     ProgramFactory,
 )
@@ -281,3 +287,91 @@ def test_parent_program_completed_by_a_required_programs_certificate(mocker):
     assert (
         f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_BY_CASCADE}" in output
     )
+
+
+@pytest.mark.parametrize("filter_by", ["user", "program"])
+def test_required_program_certificate_holder_is_found(filter_by):
+    """
+    A learner whose only progress is a certificate for a required program, such
+    as one imported from edX.org, is still found by either filter alone.
+    """
+    child, _ = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    ProgramCertificateFactory.create(user=user, program=child)
+    args = (
+        ("--user", user.email)
+        if filter_by == "user"
+        else ("--program", parent.readable_id)
+    )
+
+    output = _run(*args)
+
+    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+    assert f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_CERTIFIED}" in output
+
+
+@pytest.mark.parametrize(
+    "certificate_outcome",
+    [
+        RuntimeError("boom"),
+        ProgramCertificateResult(
+            None, created=False, skip_reason=ProgramCertificateSkipReason.SAVE_FAILED
+        ),
+    ],
+)
+def test_failed_certificate_rolls_back_the_enrollment(mocker, certificate_outcome):
+    """
+    When the certificate can't be written, the enrollment is rolled back so a
+    rerun retries the learner, the other learners are still processed, and the
+    command exits with an error.
+    """
+    program, (course,) = _program()
+    failing_user, user = sorted(UserFactory.create_batch(2), key=lambda u: u.id)
+    for learner in (failing_user, user):
+        _pass_course(learner, course)
+    real_generate = generate_program_certificate_with_result
+
+    def _generate(user_, program_):
+        if user_ != failing_user:
+            return real_generate(user_, program_)
+        if isinstance(certificate_outcome, Exception):
+            raise certificate_outcome
+        return certificate_outcome
+
+    mocker.patch(
+        "courses.management.commands.create_completed_program_enrollments"
+        ".generate_program_certificate_with_result",
+        side_effect=_generate,
+    )
+    out = StringIO()
+
+    with pytest.raises(CommandError, match="1 learner and program pair failed"):
+        call_command(COMMAND, "--program", program.readable_id, stdout=out, stderr=out)
+
+    assert not ProgramEnrollment.all_objects.filter(user=failing_user).exists()
+    assert ProgramEnrollment.objects.filter(user=user, program=program).exists()
+    assert f"{failing_user.email} | {program.readable_id}: failed" in out.getvalue()
+    assert "1  failed" in out.getvalue()
+
+
+def test_cascade_enrollment_outside_the_program_filter_is_reported(mocker):
+    """An enrollment the certificate cascade makes in a program outside --program is reported."""
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    mocker.patch(
+        "courses.signals.transaction.on_commit",
+        side_effect=lambda callback, **_: callback(),
+    )
+
+    output = _run("--program", child.readable_id)
+
+    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+    assert (
+        f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_BY_CASCADE}" in output
+    )
+    assert f"1  {RESULT_ENROLLED_BY_CASCADE}" in output

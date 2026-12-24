@@ -21,16 +21,24 @@ one is required.
 
 Issuing a certificate also checks the programs that require that program, as
 it does in normal operation, so a learner can be enrolled in a program outside
---program. --dry-run can't see those: it reports such a program as not complete.
+--program. Those enrollments are reported too. --dry-run can't predict them: it
+reports a program that would complete this way as not complete, or not at all
+when the program is outside --program.
+
+A learner and program pair that fails is rolled back, reported as failed, and
+makes the command exit with an error once the rest have been processed. Run it
+again to retry.
 """
 
 from collections import Counter
 
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
 from mitol.common.utils.datetime import now_in_utc
 
 from courses.api import (
+    ProgramCertificateSkipReason,
     ProgramCompletionEnrollmentStatus,
     enroll_in_completed_program,
     generate_program_certificate_with_result,
@@ -43,6 +51,7 @@ from courses.models import (
     CourseRunCertificate,
     CourseRunGrade,
     Program,
+    ProgramCertificate,
     ProgramEnrollment,
 )
 from openedx.constants import EDX_ENROLLMENT_VERIFIED_MODE
@@ -79,22 +88,35 @@ def _passed_courses(user=None):
 
 
 def _candidate_programs(user):
-    """Return the live programs the user has progress in, with the programs that require them."""
+    """
+    Return the live programs the user has progress in, with the programs that
+    require them. Progress is a passed course, or an unrevoked certificate for
+    a required program (e.g. one imported from edX.org with no course records).
+    """
     direct_programs = list(
         Program.objects.filter(
             all_requirements__course__in=_passed_courses(user)
         ).distinct()
     )
-    return [
+    certified_programs = list(
+        Program.objects.filter(
+            id__in=ProgramCertificate.all_objects.filter(
+                user=user, is_revoked=False
+            ).values("program_id")
+        )
+    )
+    programs = [
         *(program for program in direct_programs if program.live),
-        *get_live_programs_requiring(direct_programs),
+        *get_live_programs_requiring([*direct_programs, *certified_programs]),
     ]
+    return list({program.id: program for program in programs}.values())
 
 
 def _candidate_users(program):
     """
-    Return the users who have passed a course of the program, or of a program
-    nested in it, ordered by id.
+    Return the users who have passed a course of the program or of a program
+    nested in it, or hold an unrevoked certificate for a nested program,
+    ordered by id.
     """
     courses = program.courses_qset_recursive.values("id")
     certificate_users = CourseRunCertificate.all_objects.filter(
@@ -105,9 +127,14 @@ def _candidate_users(program):
         .exclude(course_run__enrollment_modes__mode_slug=EDX_ENROLLMENT_VERIFIED_MODE)
         .values("user_id")
     )
+    nested_program_ids = Program.expand_nested_program_ids([program.id]) - {program.id}
+    program_certificate_users = ProgramCertificate.all_objects.filter(
+        is_revoked=False, program_id__in=nested_program_ids
+    ).values("user_id")
     return (
         User.objects.filter(id__in=certificate_users)
         | User.objects.filter(id__in=grade_users)
+        | User.objects.filter(id__in=program_certificate_users)
     ).order_by("id")
 
 
@@ -156,8 +183,13 @@ class Command(BaseCommand):
         started = now_in_utc()
         counts = Counter()
         deferred = []
+        reported = set()
+        certified_user_ids = set()
         for user, program in self._pairs(users, programs):
+            reported.add((user.id, program.id))
             result = self._process(user, program, dry_run=dry_run)
+            if result == RESULT_ENROLLED_CERTIFIED:
+                certified_user_ids.add(user.id)
             if not dry_run and result in (
                 ProgramCompletionEnrollmentStatus.NOT_COMPLETE,
                 ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS,
@@ -180,12 +212,45 @@ class Command(BaseCommand):
                 RESULT_ENROLLED_BY_CASCADE if enrolled_by_this_run else result,
             )
 
+        self._report_cascaded(counts, reported, certified_user_ids, started)
+        self._summarize(counts, dry_run=dry_run)
+
+    def _report_cascaded(self, counts, reported, certified_user_ids, started):
+        """
+        Report the enrollments this run's certificates caused in programs the
+        run never looked at, e.g. the parent of a --program.
+        """
+        cascaded = (
+            ProgramEnrollment.all_objects.filter(
+                user_id__in=certified_user_ids, created_on__gte=started
+            )
+            .select_related("user", "program")
+            .order_by("user_id", "program_id")
+        )
+        for enrollment in cascaded:
+            if (enrollment.user_id, enrollment.program_id) not in reported:
+                self._report(
+                    counts,
+                    enrollment.user,
+                    enrollment.program,
+                    RESULT_ENROLLED_BY_CASCADE,
+                )
+
+    def _summarize(self, counts, *, dry_run):
+        """Print the counts, and fail the command if any pair failed."""
         self.stdout.write("")
         self.stdout.write("Dry run, nothing was changed:" if dry_run else "Done:")
         for result, count in sorted(counts.items()):
             self.stdout.write(f"  {count}  {result}")
         if not counts:
             self.stdout.write("  nothing to check")
+
+        failed = counts[RESULT_ERROR]
+        if failed:
+            raise CommandError(
+                f"{failed} learner and program pair{'s' if failed > 1 else ''} "  # noqa: EM102
+                "failed and were rolled back. Run the command again to retry."
+            )
 
     def _fetch_users(self, values):
         users = []
@@ -234,21 +299,32 @@ class Command(BaseCommand):
             return status
 
         try:
-            status = enroll_in_completed_program(user, program)
-            if status != ProgramCompletionEnrollmentStatus.ELIGIBLE:
-                return status
-            certificate, created, skip_reason = (
-                generate_program_certificate_with_result(user, program)
-            )
+            # One transaction for both writes: if the certificate can't be
+            # written the enrollment is rolled back too, so a rerun retries the
+            # learner instead of skipping them as already enrolled.
+            with transaction.atomic():
+                status = enroll_in_completed_program(user, program)
+                if status != ProgramCompletionEnrollmentStatus.ELIGIBLE:
+                    return status
+                certificate, created, skip_reason = (
+                    generate_program_certificate_with_result(user, program)
+                )
+                if skip_reason == ProgramCertificateSkipReason.SAVE_FAILED:
+                    raise RuntimeError(skip_reason)  # noqa: TRY301
         except Exception as exc:  # noqa: BLE001
             self.stderr.write(
-                f"{user.email} | {program.readable_id}: {type(exc).__name__}: {exc}"
+                f"{user.email} | {program.readable_id}: {RESULT_ERROR}: "
+                f"{type(exc).__name__}: {exc}"
             )
             return RESULT_ERROR
         if certificate is None:
+            # e.g. no live certificate page yet: the enrollment stands and the
+            # nightly job issues the certificate later.
             return f"{RESULT_ENROLLED_NO_CERTIFICATE}: {skip_reason}"
         return RESULT_ENROLLED_CERTIFIED if created else RESULT_ENROLLED_HAS_CERTIFICATE
 
     def _report(self, counts, user, program, result):
         counts[str(result)] += 1
-        self.stdout.write(f"{user.email} | {program.readable_id}: {result}")
+        if result != RESULT_ERROR:
+            # A failure's line, with its error, was already written to stderr.
+            self.stdout.write(f"{user.email} | {program.readable_id}: {result}")
