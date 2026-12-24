@@ -6,7 +6,9 @@ from datetime import timedelta
 
 import pytest
 from django.core.cache.backends.locmem import LocMemCache
+from django.db import connection
 from django.db.models import Q
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from faker import Faker
 from mitol.common.utils import now_in_utc
@@ -17,12 +19,14 @@ from compliance.api import ExportComplianceResult
 from compliance.exceptions import ExportComplianceDataError, ExportComplianceError
 from courses.conftest import B2BCourses, UserWithEnrollmentsAndCerts
 from courses.constants import (
+    ENROLL_CHANGE_STATUS_REFUNDED,
     ENROLL_CHANGE_STATUS_UNENROLLED,
 )
 from courses.factories import (
     CourseRunCertificateFactory,
     CourseRunEnrollmentFactory,
     CourseRunFactory,
+    CourseRunGradeFactory,
     ProgramCertificateFactory,
     ProgramEnrollmentFactory,
     ProgramFactory,
@@ -38,9 +42,10 @@ from courses.models import (
 from courses.serializers.v3.programs import SimpleProgramSerializer
 from courses.test_utils import maybe_serialize_course_cert, maybe_serialize_program_cert
 from courses.throttles import EnrollmentEligibilityThrottle
-from ecommerce.factories import OrderFactory
+from ecommerce.factories import OrderFactory, ProductFactory
 from ecommerce.models import OrderStatus
 from main.test_utils import drf_datetime
+from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE
 from openedx.exceptions import EdxApiCourseOutlineError
 from users.factories import UserFactory
 
@@ -158,8 +163,13 @@ def test_user_enrollments_detail(
         if enrollment.b2b_contract
         else None,
         "enrollment_mode": enrollment.enrollment_mode,
-        "certificate": maybe_serialize_course_cert(enrollment.run, enrollment.user),
+        "certificate": maybe_serialize_course_cert(
+            enrollment.run, enrollment.user, with_issue_date=True
+        ),
         "has_course_staff_role": False,
+        "enrolled_on": drf_datetime(enrollment.created_on),
+        "active": True,
+        "change_status": None,
     }
 
 
@@ -238,8 +248,13 @@ def test_user_enrollments_list(
             if enrollment.b2b_contract
             else None,
             "enrollment_mode": enrollment.enrollment_mode,
-            "certificate": maybe_serialize_course_cert(enrollment.run, enrollment.user),
+            "certificate": maybe_serialize_course_cert(
+                enrollment.run, enrollment.user, with_issue_date=True
+            ),
             "has_course_staff_role": False,
+            "enrolled_on": drf_datetime(enrollment.created_on),
+            "active": True,
+            "change_status": None,
         }
         for enrollment in user_with_enrollments_and_certificates.run_enrollments
         for upgrade_product in [
@@ -358,8 +373,13 @@ def test_user_enrollments_list_filter_exclude_b2b(
             "b2b_contract_id": None,
             "b2b_organization_id": None,
             "enrollment_mode": enrollment.enrollment_mode,
-            "certificate": maybe_serialize_course_cert(enrollment.run, enrollment.user),
+            "certificate": maybe_serialize_course_cert(
+                enrollment.run, enrollment.user, with_issue_date=True
+            ),
             "has_course_staff_role": False,
+            "enrolled_on": drf_datetime(enrollment.created_on),
+            "active": True,
+            "change_status": None,
         }
         for enrollment in user_with_enrollments_and_certificates.run_enrollments
         for upgrade_product in [
@@ -441,8 +461,13 @@ def test_user_enrollments_list_filter_exclude_b2b(
             if enrollment.b2b_contract
             else None,
             "enrollment_mode": enrollment.enrollment_mode,
-            "certificate": maybe_serialize_course_cert(enrollment.run, enrollment.user),
+            "certificate": maybe_serialize_course_cert(
+                enrollment.run, enrollment.user, with_issue_date=True
+            ),
             "has_course_staff_role": False,
+            "enrolled_on": drf_datetime(enrollment.created_on),
+            "active": True,
+            "change_status": None,
         }
         for enrollment in user_with_enrollments_and_certificates.run_enrollments
         for upgrade_product in [
@@ -462,6 +487,38 @@ def test_user_enrollments_list_query_count_guard(
     with django_assert_max_num_queries(20):
         resp = user_drf_client.get(reverse("v3:user_enrollments_api-list"))
     assert resp.status_code == status.HTTP_200_OK
+
+
+def test_user_enrollments_include_inactive_query_count_is_flat(user_drf_client, user):
+    """
+    More inactive rows, each with a certificate, grade and upgrade product, add
+    no queries.
+    """
+    url = reverse("v3:user_enrollments_api-list")
+    params = {"include_inactive": "true"}
+
+    def add_inactive_enrollment():
+        enrollment = CourseRunEnrollmentFactory.create(
+            user=user, active=False, change_status=ENROLL_CHANGE_STATUS_UNENROLLED
+        )
+        CourseRunCertificateFactory.create(
+            user=user, course_run=enrollment.run, past_issue_date=True
+        )
+        CourseRunGradeFactory.create(user=user, course_run=enrollment.run)
+        return ProductFactory.create(purchasable_object=enrollment.run).id
+
+    product_ids = [add_inactive_enrollment()]
+    # The first request also fills one-time caches (sites, content types).
+    user_drf_client.get(url, params)
+    with CaptureQueriesContext(connection) as one_row:
+        user_drf_client.get(url, params)
+
+    product_ids += [add_inactive_enrollment(), add_inactive_enrollment()]
+    with CaptureQueriesContext(connection) as three_rows:
+        resp = user_drf_client.get(url, params)
+
+    assert [row["run"]["upgrade_product_id"] for row in resp.json()] == product_ids
+    assert len(three_rows) == len(one_row)
 
 
 @pytest.mark.parametrize(
@@ -565,7 +622,7 @@ def test_program_enrollments(
                 instance=program_enrollment.program
             ).data,
             "certificate": maybe_serialize_program_cert(
-                program_enrollment.program, user
+                program_enrollment.program, user, with_issue_date=True
             ),
             "enrollment_mode": program_enrollment.enrollment_mode,
             "track": None,
@@ -617,6 +674,142 @@ def test_user_enrollments_future_course_cert(user_drf_client, user):
     assert list_resp.status_code == status.HTTP_200_OK
     enrollment_data = next(e for e in list_resp.json() if e["id"] == enrollment.id)
     assert enrollment_data["certificate"] is None
+
+
+def test_user_enrollments_certificate_issue_date(user_drf_client, user):
+    """A course certificate in the enrollment payload says when it was issued"""
+    enrollment = CourseRunEnrollmentFactory.create(user=user)
+    certificate = CourseRunCertificateFactory.create(
+        user=user, course_run=enrollment.run, past_issue_date=True
+    )
+
+    resp = user_drf_client.get(reverse("v3:user_enrollments_api-list"))
+
+    assert resp.status_code == status.HTTP_200_OK
+    [result] = resp.json()
+    assert result["certificate"]["issue_date"] == drf_datetime(certificate.issue_date)
+
+
+def test_program_enrollments_certificate_issue_date(user_drf_client, user):
+    """A program certificate in the enrollment payload says when it was issued"""
+    program = ProgramFactory.create(live=True)
+    ProgramEnrollmentFactory.create(user=user, program=program)
+    certificate = ProgramCertificateFactory.create(
+        user=user, program=program, past_issue_date=True
+    )
+
+    resp = user_drf_client.get(reverse("v3:user_program_enrollments_api-list"))
+
+    assert resp.status_code == status.HTTP_200_OK
+    result = next(e for e in resp.json() if e["program"]["id"] == program.id)
+    assert result["certificate"]["issue_date"] == drf_datetime(certificate.issue_date)
+
+
+def test_user_enrollments_list_include_inactive(user_drf_client, user):
+    """include_inactive=true also lists the user's inactive enrollments"""
+    active = CourseRunEnrollmentFactory.create(user=user)
+    inactive = CourseRunEnrollmentFactory.create(
+        user=user, active=False, change_status=ENROLL_CHANGE_STATUS_UNENROLLED
+    )
+    cert = CourseRunCertificateFactory.create(
+        user=user, course_run=inactive.run, past_issue_date=True
+    )
+
+    resp = user_drf_client.get(
+        reverse("v3:user_enrollments_api-list"), {"include_inactive": "true"}
+    )
+
+    assert resp.status_code == status.HTTP_200_OK
+    rows = {row["id"]: row for row in resp.json()}
+    assert list(rows) == [active.id, inactive.id]
+    assert rows[inactive.id]["active"] is False
+    assert rows[inactive.id]["change_status"] == ENROLL_CHANGE_STATUS_UNENROLLED
+    assert rows[inactive.id]["enrolled_on"] == drf_datetime(inactive.created_on)
+    assert rows[inactive.id]["certificate"]["issue_date"] == drf_datetime(
+        cert.issue_date
+    )
+
+
+@pytest.mark.parametrize(
+    "params", [{}, {"include_inactive": "false"}, {"include_inactive": "0"}]
+)
+def test_user_enrollments_list_include_inactive_false(user_drf_client, user, params):
+    """A false or missing include_inactive keeps the active-only list"""
+    active = CourseRunEnrollmentFactory.create(user=user)
+    CourseRunEnrollmentFactory.create(
+        user=user, active=False, change_status=ENROLL_CHANGE_STATUS_UNENROLLED
+    )
+
+    resp = user_drf_client.get(reverse("v3:user_enrollments_api-list"), params)
+
+    assert resp.status_code == status.HTTP_200_OK
+    assert [row["id"] for row in resp.json()] == [active.id]
+
+
+@pytest.mark.parametrize("value", ["maybe", ""])
+def test_user_enrollments_list_include_inactive_invalid(user_drf_client, user, value):
+    """A value that is not a boolean is a 400, not a silent default"""
+    CourseRunEnrollmentFactory.create(user=user)
+
+    resp = user_drf_client.get(
+        reverse("v3:user_enrollments_api-list"), {"include_inactive": value}
+    )
+
+    assert resp.status_code == status.HTTP_400_BAD_REQUEST
+    assert resp.json() == {"errors": {"include_inactive": ["Must be a valid boolean."]}}
+
+
+@pytest.mark.parametrize("method", ["get", "delete"])
+def test_user_enrollments_include_inactive_is_list_only(user_drf_client, user, method):
+    """include_inactive never lets retrieve or destroy reach an inactive enrollment"""
+    inactive = CourseRunEnrollmentFactory.create(
+        user=user, active=False, change_status=ENROLL_CHANGE_STATUS_UNENROLLED
+    )
+    url = reverse("v3:user_enrollments_api-detail", kwargs={"pk": inactive.id})
+
+    resp = getattr(user_drf_client, method)(f"{url}?include_inactive=true")
+
+    assert resp.status_code == status.HTTP_404_NOT_FOUND
+    inactive.refresh_from_db()
+    assert inactive.active is False
+    assert inactive.change_status == ENROLL_CHANGE_STATUS_UNENROLLED
+
+
+def test_user_enrollments_list_refunded_into_audit_is_active(user_drf_client, user):
+    """
+    An active enrollment marked "refunded" (a refund into audit) stays in the
+    default list and says so.
+    """
+    enrollment = CourseRunEnrollmentFactory.create(
+        user=user,
+        active=True,
+        enrollment_mode=EDX_ENROLLMENT_AUDIT_MODE,
+        change_status=ENROLL_CHANGE_STATUS_REFUNDED,
+    )
+
+    resp = user_drf_client.get(reverse("v3:user_enrollments_api-list"))
+
+    assert resp.status_code == status.HTTP_200_OK
+    [result] = resp.json()
+    assert result["id"] == enrollment.id
+    assert result["active"] is True
+    assert result["enrollment_mode"] == EDX_ENROLLMENT_AUDIT_MODE
+    assert result["change_status"] == ENROLL_CHANGE_STATUS_REFUNDED
+
+
+def test_user_enrollments_list_include_inactive_is_per_user(user_drf_client, user):
+    """Another user's inactive enrollment never appears"""
+    own = CourseRunEnrollmentFactory.create(user=user)
+    CourseRunEnrollmentFactory.create(
+        active=False, change_status=ENROLL_CHANGE_STATUS_UNENROLLED
+    )
+
+    resp = user_drf_client.get(
+        reverse("v3:user_enrollments_api-list"), {"include_inactive": "true"}
+    )
+
+    assert resp.status_code == status.HTTP_200_OK
+    assert [row["id"] for row in resp.json()] == [own.id]
 
 
 def test_create_program_enrollment(user_drf_client, user):

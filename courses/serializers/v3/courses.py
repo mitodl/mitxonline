@@ -94,6 +94,12 @@ class CourseRunEnrollmentSerializer(BaseCourseRunEnrollmentSerializer):
     b2b_organization_id = serializers.SerializerMethodField(read_only=True)
     b2b_contract_id = serializers.SerializerMethodField(read_only=True)
     has_course_staff_role = serializers.SerializerMethodField(read_only=True)
+    # Re-enrolling reactivates the same row, so created_on doesn't move.
+    enrolled_on = serializers.DateTimeField(
+        source="created_on",
+        read_only=True,
+        help_text="When MITx Online first recorded this enrollment. Re-enrolling keeps this date.",
+    )
 
     @extend_schema_field(serializers.BooleanField())
     def get_has_course_staff_role(self, enrollment):
@@ -162,7 +168,21 @@ class CourseRunEnrollmentSerializer(BaseCourseRunEnrollmentSerializer):
             "b2b_contract_id",
             "certificate",
             "has_course_staff_role",
+            "enrolled_on",
+            "active",
+            "change_status",
         ]
+        read_only_fields = ["active", "change_status"]
+        extra_kwargs = {
+            "change_status": {
+                "help_text": (
+                    "The last change to this enrollment, or null. A refund on a run "
+                    "with a free audit track, or a deferral, keeps it active, in "
+                    "audit, with that status. Re-enrolling resets it to null, so "
+                    "use active to tell whether the enrollment still counts."
+                )
+            }
+        }
 
 
 @extend_schema_serializer(component_name="CourseOutlineModuleCounts")

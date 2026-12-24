@@ -96,6 +96,9 @@ class TestCourseRunEnrollmentSerializerV3:
             "b2b_organization_id",
             "b2b_contract_id",
             "has_course_staff_role",
+            "enrolled_on",
+            "active",
+            "change_status",
         }
 
         assert set(serialized_data.keys()) == expected_fields
