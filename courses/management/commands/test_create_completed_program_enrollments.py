@@ -458,3 +458,85 @@ def test_cascade_enrollment_without_certificate_is_reported_as_such(mocker):
         f"{user.email} | {parent.readable_id}: "
         f"{RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE}" in output
     )
+
+
+def test_failed_pair_stays_failed_when_the_cascade_issues_no_certificate(mocker):
+    """
+    A failed pair that a later cascade enrolls without a certificate is still a
+    failure: the command exits with an error.
+    """
+    parent = ProgramFactory.create()
+    child, (course,) = _program()
+    parent.add_program_requirement(child)
+    parent.page.certificate_page.delete()
+    user = UserFactory.create()
+    _pass_course(user, course)
+    real_enroll = enroll_in_completed_program
+
+    def _enroll(user_, program_):
+        if program_ == parent:
+            raise RuntimeError
+        return real_enroll(user_, program_)
+
+    mocker.patch(
+        "courses.management.commands.create_completed_program_enrollments"
+        ".enroll_in_completed_program",
+        side_effect=_enroll,
+    )
+    mocker.patch(
+        "courses.signals.transaction.on_commit",
+        side_effect=lambda callback, **_: callback(),
+    )
+    out = StringIO()
+
+    with pytest.raises(CommandError, match="1 learner and program pair failed"):
+        call_command(
+            COMMAND,
+            "--program",
+            parent.readable_id,
+            "--program",
+            child.readable_id,
+            stdout=out,
+            stderr=out,
+        )
+
+    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+    assert "1  failed" in out.getvalue()
+
+
+def test_repeated_user_is_processed_once():
+    """The same learner given twice, by email and by id, is checked once."""
+    program, (course,) = _program()
+    user = UserFactory.create()
+    _pass_course(user, course)
+
+    output = _run(
+        "--user", user.email, "--user", str(user.id), "--program", program.readable_id
+    )
+
+    assert output.count(f"{user.email} | {program.readable_id}:") == 1
+    assert f"1  {RESULT_ENROLLED_CERTIFIED}" in output
+
+
+def test_cascade_enrollment_with_revoked_certificate_is_not_reported_as_certified(
+    mocker,
+):
+    """A revoked certificate doesn't count as the cascade having issued one."""
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    ProgramCertificateFactory.create(user=user, program=parent, is_revoked=True)
+    mocker.patch(
+        "courses.signals.transaction.on_commit",
+        side_effect=lambda callback, **_: callback(),
+    )
+
+    output = _run("--program", child.readable_id)
+
+    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+    assert (
+        f"{user.email} | {parent.readable_id}: "
+        f"{RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE}" in output
+    )

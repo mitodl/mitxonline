@@ -211,15 +211,12 @@ class Command(BaseCommand):
                 continue
             self._report(counts, user, program, result)
 
-        for user, program, result in deferred:
-            enrolled_by_this_run = ProgramEnrollment.all_objects.filter(
-                user=user, program=program, created_on__gte=started
-            ).exists()
+        for user, program, first_result in deferred:
             self._report(
                 counts,
                 user,
                 program,
-                self._cascade_result(user, program) if enrolled_by_this_run else result,
+                self._deferred_result(user, program, first_result, started),
             )
 
         self._report_cascaded(counts, reported, certified_user_ids, started)
@@ -246,10 +243,32 @@ class Command(BaseCommand):
                     self._cascade_result(enrollment.user, enrollment.program),
                 )
 
+    def _deferred_result(self, user, program, first_result, started):
+        """
+        Return what to report for a pair set aside during the run: the cascade
+        outcome if this run's certificates enrolled the learner since.
+        """
+        enrolled_by_this_run = ProgramEnrollment.all_objects.filter(
+            user=user, program=program, created_on__gte=started
+        ).exists()
+        if not enrolled_by_this_run:
+            return first_result
+        cascade_result = self._cascade_result(user, program)
+        # A failed pair is only recovered if the cascade gave the learner the
+        # certificate as well as the enrollment.
+        if (
+            first_result == RESULT_ERROR
+            and cascade_result != RESULT_ENROLLED_BY_CASCADE
+        ):
+            return first_result
+        return cascade_result
+
     @staticmethod
     def _cascade_result(user, program):
         """Say whether a cascade enrollment came with its certificate."""
-        if ProgramCertificate.all_objects.filter(user=user, program=program).exists():
+        if ProgramCertificate.all_objects.filter(
+            user=user, program=program, is_revoked=False
+        ).exists():
             return RESULT_ENROLLED_BY_CASCADE
         return RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE
 
@@ -278,7 +297,9 @@ class Command(BaseCommand):
                 raise CommandError(  # noqa: B904
                     f"Could not find a user with id, email or username {value}."  # noqa: EM102
                 )
-        return users
+        # In the order given, without repeats (the same learner can be named
+        # by id, email and username).
+        return list({user.id: user for user in users}.values())
 
     def _fetch_programs(self, readable_ids):
         found = {
