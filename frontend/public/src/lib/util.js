@@ -108,10 +108,6 @@ export function* incrementer(): Generator<number, *, *> {
   }
 }
 
-// Example return values: "January 1, 2019", "December 31, 2019"
-export const formatPrettyDate = (momentDate: Moment) =>
-  momentDate.format("MMMM D, YYYY")
-
 export const formatPrettyDateTimeAmPmTz = (monthDate: Moment) =>
   monthDate.tz(moment.tz.guess()).format("LLL z")
 

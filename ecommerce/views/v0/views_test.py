@@ -2719,7 +2719,7 @@ def test_program_product_purchasing(user, user_drf_client):
     ).exists()
 
 
-def test_receipt_by_run_redirects(user, client):
+def test_receipt_by_run_redirects(settings, user, client):
     """Test that a fulfilled PaidCourseRun redirects to the correct receipt URL."""
     client.force_login(user)
     course_run = CourseRunFactory.create()
@@ -2731,10 +2731,10 @@ def test_receipt_by_run_redirects(user, client):
     )
 
     assert resp.status_code == 302
-    assert resp["Location"] == f"/orders/receipt/{order.id}/"
+    assert resp["Location"] == f"{settings.MIT_LEARN_BASE_URL}/receipt/{order.id}"
 
 
-def test_receipt_by_run_redirects_on_non_api_route(user, client):
+def test_receipt_by_run_redirects_on_non_api_route(settings, user, client):
     """Test non-API route redirects for a fulfilled PaidCourseRun."""
     client.force_login(user)
     course_run = CourseRunFactory.create()
@@ -2746,7 +2746,7 @@ def test_receipt_by_run_redirects_on_non_api_route(user, client):
     )
 
     assert resp.status_code == 302
-    assert resp["Location"] == f"/orders/receipt/{order.id}/"
+    assert resp["Location"] == f"{settings.MIT_LEARN_BASE_URL}/receipt/{order.id}"
 
 
 def test_receipt_by_run_not_found(user, client):
@@ -2774,7 +2774,7 @@ def test_receipt_by_run_unauthenticated(client):
     assert unquote(next_values[0]) == next_path
 
 
-def test_receipt_by_run_uses_latest_paid_record(user, client):
+def test_receipt_by_run_uses_latest_paid_record(settings, user, client):
     """Test receipt-by-run picks the latest fulfilled PaidCourseRun."""
     client.force_login(user)
     course_run = CourseRunFactory.create()
@@ -2788,10 +2788,10 @@ def test_receipt_by_run_uses_latest_paid_record(user, client):
     )
 
     assert resp.status_code == 302
-    assert resp["Location"] == f"/orders/receipt/{newer_order.id}/"
+    assert resp["Location"] == f"{settings.MIT_LEARN_BASE_URL}/receipt/{newer_order.id}"
 
 
-def test_receipt_by_program_redirects(user, client):
+def test_receipt_by_program_redirects(settings, user, client):
     """Test that a fulfilled PaidProgram redirects to the correct receipt URL."""
     client.force_login(user)
     program = ProgramFactory.create()
@@ -2803,10 +2803,10 @@ def test_receipt_by_program_redirects(user, client):
     )
 
     assert resp.status_code == 302
-    assert resp["Location"] == f"/orders/receipt/{order.id}/"
+    assert resp["Location"] == f"{settings.MIT_LEARN_BASE_URL}/receipt/{order.id}"
 
 
-def test_receipt_by_program_redirects_on_non_api_route(user, client):
+def test_receipt_by_program_redirects_on_non_api_route(settings, user, client):
     """Test non-API route redirects for a fulfilled PaidProgram."""
     client.force_login(user)
     program = ProgramFactory.create()
@@ -2818,7 +2818,7 @@ def test_receipt_by_program_redirects_on_non_api_route(user, client):
     )
 
     assert resp.status_code == 302
-    assert resp["Location"] == f"/orders/receipt/{order.id}/"
+    assert resp["Location"] == f"{settings.MIT_LEARN_BASE_URL}/receipt/{order.id}"
 
 
 def test_receipt_by_program_not_found(user, client):
@@ -2846,7 +2846,7 @@ def test_receipt_by_program_unauthenticated(client):
     assert unquote(next_values[0]) == next_path
 
 
-def test_receipt_by_program_uses_latest_paid_record(user, client):
+def test_receipt_by_program_uses_latest_paid_record(settings, user, client):
     """Test receipt-by-program picks the latest fulfilled PaidProgram."""
     client.force_login(user)
     program = ProgramFactory.create()
@@ -2860,7 +2860,7 @@ def test_receipt_by_program_uses_latest_paid_record(user, client):
     )
 
     assert resp.status_code == 302
-    assert resp["Location"] == f"/orders/receipt/{newer_order.id}/"
+    assert resp["Location"] == f"{settings.MIT_LEARN_BASE_URL}/receipt/{newer_order.id}"
 
 
 def test_refund_request_success(user, user_drf_client):

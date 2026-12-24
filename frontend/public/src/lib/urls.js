@@ -13,7 +13,6 @@ export const routes = {
   create_profile_extra: "/create-profile-extra/",
   accountSettings:      "/account-settings/",
   logout:               "/logout/",
-  orderHistory:         "/orders/history",
   catalog:              "/catalog/",
   apiGatewayLogin:      "/login/",
 
@@ -27,8 +26,6 @@ export const routes = {
   cart: include("/cart/", {
     begin: ""
   }),
-
-  orderReceipt: "/orders/receipt/:orderId",
 
   informationLinks: include("", {
     termsOfService:

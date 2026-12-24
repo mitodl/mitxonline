@@ -56,6 +56,14 @@ def catalog(request, **kwargs):  # noqa: ARG001
     return learn_redirect(request, f"{get_learn_base_url()}/c/unit/mitx")
 
 
+def order_receipt(request, order_id, **kwargs):  # noqa: ARG001
+    """
+    Permanently redirect to the MIT Learn receipt page, which replaced the
+    legacy MITx Online one.
+    """
+    return learn_redirect(request, f"{get_learn_base_url()}/receipt/{order_id}")
+
+
 @never_cache
 def refine(request, **kwargs):  # noqa: ARG001
     """
