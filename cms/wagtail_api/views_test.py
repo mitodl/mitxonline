@@ -632,3 +632,63 @@ def test_keyed_request_returns_latest_saved_draft(keyed_client):
     )
     item = next(i for i in resp.json()["items"] if i["id"] == page.id)
     assert item["description"] == "latest draft"
+
+
+# --- API key access to test-mode program pages ---
+
+
+def _program_ids(client):
+    resp = client.get(reverse("wagtailapi:pages:listing"), {"type": "cms.programpage"})
+    assert resp.status_code == 200
+    return {item["id"] for item in resp.json()["items"]}
+
+
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("in_catalog", [True, False])
+@pytest.mark.parametrize("ingest", [True, False])
+@pytest.mark.parametrize("keyed", [True, False])
+def test_program_pages_test_mode_visibility(  # noqa: PLR0913
+    anon_client, keyed_client, keyed, ingest, in_catalog, live
+):
+    """Only a keyed request sees unpublished/uncatalogued program pages, and only with ingest on."""
+    page = ProgramPageFactory.create(
+        include_in_learn_catalog=in_catalog,
+        ingest_content_files_for_ai=ingest,
+        live=live,
+    )
+    client = keyed_client if keyed else anon_client
+    expected = (live and in_catalog) or (keyed and ingest)
+    assert (page.id in _program_ids(client)) is expected
+
+
+@pytest.mark.parametrize("keyed", [True, False])
+def test_program_pages_test_mode_skips_the_b2b_filter_only_for_keyed(
+    anon_client, keyed_client, keyed
+):
+    """A keyed request sees a b2b_only test-mode program page; without the key it stays hidden."""
+    test_mode = ProgramPageFactory.create(
+        live=False, ingest_content_files_for_ai=True, program__b2b_only=True
+    )
+    plain = ProgramPageFactory.create(
+        live=True, include_in_learn_catalog=True, program__b2b_only=True
+    )
+    ids = _program_ids(keyed_client if keyed else anon_client)
+    assert (test_mode.id in ids) is keyed
+    assert plain.id not in ids  # b2b_only without the test-mode flag stays hidden
+
+
+def test_program_test_mode_flag_does_not_expose_course_pages(keyed_client):
+    """A keyed program request never returns course pages, whatever their flag"""
+    course = CoursePageFactory.create(live=False, ingest_content_files_for_ai=True)
+    assert course.id not in _program_ids(keyed_client)
+
+
+def test_program_page_exposes_ingest_content_files_for_ai(keyed_client):
+    """The flag is returned on the program page so Learn can read it"""
+    page = ProgramPageFactory.create(live=False, ingest_content_files_for_ai=True)
+    resp = keyed_client.get(
+        reverse("wagtailapi:pages:listing"),
+        {"type": "cms.programpage", "fields": "ingest_content_files_for_ai"},
+    )
+    item = next(i for i in resp.json()["items"] if i["id"] == page.id)
+    assert item["ingest_content_files_for_ai"] is True
