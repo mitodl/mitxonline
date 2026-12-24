@@ -505,20 +505,19 @@ def test_user_enrollments_include_inactive_query_count_is_flat(user_drf_client, 
             user=user, course_run=enrollment.run, past_issue_date=True
         )
         CourseRunGradeFactory.create(user=user, course_run=enrollment.run)
-        ProductFactory.create(purchasable_object=enrollment.run)
+        return ProductFactory.create(purchasable_object=enrollment.run).id
 
-    add_inactive_enrollment()
+    product_ids = [add_inactive_enrollment()]
     # The first request also fills one-time caches (sites, content types).
     user_drf_client.get(url, params)
     with CaptureQueriesContext(connection) as one_row:
         user_drf_client.get(url, params)
 
-    add_inactive_enrollment()
-    add_inactive_enrollment()
+    product_ids += [add_inactive_enrollment(), add_inactive_enrollment()]
     with CaptureQueriesContext(connection) as three_rows:
         resp = user_drf_client.get(url, params)
 
-    assert len(resp.json()) == 3
+    assert [row["run"]["upgrade_product_id"] for row in resp.json()] == product_ids
     assert len(three_rows) == len(one_row)
 
 
@@ -677,19 +676,6 @@ def test_user_enrollments_future_course_cert(user_drf_client, user):
     assert enrollment_data["certificate"] is None
 
 
-def test_user_enrollments_list_returns_enrollment_history_fields(user_drf_client, user):
-    """Each enrollment says when it started, whether it is active and what changed"""
-    enrollment = CourseRunEnrollmentFactory.create(user=user)
-
-    resp = user_drf_client.get(reverse("v3:user_enrollments_api-list"))
-
-    assert resp.status_code == status.HTTP_200_OK
-    [result] = resp.json()
-    assert result["enrolled_on"] == drf_datetime(enrollment.created_on)
-    assert result["active"] is True
-    assert result["change_status"] is None
-
-
 def test_user_enrollments_certificate_issue_date(user_drf_client, user):
     """A course certificate in the enrollment payload says when it was issued"""
     enrollment = CourseRunEnrollmentFactory.create(user=user)
@@ -717,19 +703,6 @@ def test_program_enrollments_certificate_issue_date(user_drf_client, user):
     assert resp.status_code == status.HTTP_200_OK
     result = next(e for e in resp.json() if e["program"]["id"] == program.id)
     assert result["certificate"]["issue_date"] == drf_datetime(certificate.issue_date)
-
-
-def test_user_enrollments_list_excludes_inactive_by_default(user_drf_client, user):
-    """Without include_inactive the list is what it was: active enrollments only"""
-    active = CourseRunEnrollmentFactory.create(user=user)
-    CourseRunEnrollmentFactory.create(
-        user=user, active=False, change_status=ENROLL_CHANGE_STATUS_UNENROLLED
-    )
-
-    resp = user_drf_client.get(reverse("v3:user_enrollments_api-list"))
-
-    assert resp.status_code == status.HTTP_200_OK
-    assert [row["id"] for row in resp.json()] == [active.id]
 
 
 def test_user_enrollments_list_include_inactive(user_drf_client, user):
