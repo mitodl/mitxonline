@@ -6,10 +6,8 @@ from pytest_lazy_fixtures import lf
 from rest_framework import status
 
 from authentication.api_gateway.views import AccountActionStartView
-from courses.factories import CourseRunEnrollmentFactory
-from users.api import User
+from openedx.models import OpenEdxUser
 from users.factories import UserFactory
-from users.models import MALE, UserProfile
 
 pytestmark = [
     pytest.mark.django_db,
@@ -17,146 +15,69 @@ pytestmark = [
 ]
 
 
-def test_post_user_profile_detail(mocker, valid_address_dict, client, user):
-    """Test that user can save profile details"""
-    client.force_login(user)
-    data = {
-        "name": "John Doe",
-        "username": "johndoe",
-        "legal_address": valid_address_dict,
-        "user_profile": {},
-    }
-    mock_create_edx_user = mocker.patch("openedx.api.create_edx_user")
-    mock_create_edx_auth_token = mocker.patch("openedx.api.create_edx_auth_token")
-    resp = client.post(
-        reverse("profile-details-api"), data, content_type="application/json"
-    )
-
-    assert resp.status_code == status.HTTP_200_OK
-    # Checks that user's name in database is also updated
-    assert User.objects.get(pk=user.pk).name == data["name"]
-    assert mock_create_edx_user.called is True
-    assert mock_create_edx_auth_token.called is True
-
-    data = {
-        "name": "John Doe",
-        "user_profile": {},
-    }
-    resp = client.post(
-        reverse("profile-details-api"), data, content_type="application/json"
-    )
-    assert resp.status_code == status.HTTP_400_BAD_REQUEST
-
-
-def test_post_user_extra_detail(client, user):
-    """Test that user can save profile extra details"""
-    client.force_login(user)
-    data = {
-        "gender": MALE,
-        "birth_year": "1990",
-        "company": "TechCorp",
-        "job_title": "Engineer",
-        "industry": "Technology",
-        "job_function": "Development",
-        "years_experience": "5",
-        "company_size": 999,
-        "leadership_level": "Mid-level",
-        "highest_education": "Bachelor's degree",
-    }
-    resp = client.post(
-        reverse("profile-extra-api"), data, content_type="application/json"
-    )
-
-    assert resp.status_code == status.HTTP_200_OK
-    user_profile = UserProfile.objects.get(user=user)
-    assert user_profile.company == "TechCorp"
-    assert user_profile.job_title == "Engineer"
-
-    data = {
-        "gender": "",
-        "birth_year": "not-a-year",
-        "company": "",
-    }
-    resp = client.post(
-        reverse("profile-extra-api"), data, content_type="application/json"
-    )
-    assert resp.status_code == status.HTTP_400_BAD_REQUEST
-
-
-def test_custom_login_view_authenticated_user_with_onboarding(settings, client):
-    """Test GatewayLoginView for an authenticated user with incomplete onboarding"""
-    settings.MITXONLINE_NEW_USER_LOGIN_URL = "/create-profile"
-
-    user = UserFactory.create()
-
-    client.force_login(user)
-
-    qs = {"next": "/dashboard"}
-    response = client.get(f"{reverse('gateway-login')}?{urlencode(qs)}")
-
-    user.refresh_from_db()
-
-    assert response.status_code == 302
-    assert response.url == "/create-profile?next=%2Fdashboard"
-    assert user.user_profile.completed_onboarding is True
-
-
-def test_custom_login_view_with_no_user_profile(settings, client):
-    """A user with no UserProfile row at all (e.g. one created by the
-    historical migrate_edx_data bulk_create bug) must not crash logging in -
-    the view must create the missing UserProfile rather than accessing
-    user.user_profile directly
-    """
-    settings.MITXONLINE_NEW_USER_LOGIN_URL = "/create-profile"
-
-    user = UserFactory.create()
-    UserProfile.objects.filter(user=user).delete()
-
-    client.force_login(user)
-
-    qs = {"next": "/dashboard"}
-    response = client.get(f"{reverse('gateway-login')}?{urlencode(qs)}")
-
-    assert response.status_code == 302
-    assert response.url == "/create-profile?next=%2Fdashboard"
-    assert UserProfile.objects.get(user=user).completed_onboarding is True
-
-
 @pytest.mark.parametrize(
     "next_url", ["/dashboard", "http://openedx.odl.local/courses/abc"]
 )
-def test_custom_login_view_authenticated_user_with_enrollments(
-    settings, client, next_url
-):
-    """Test GatewayLoginView for an authenticated user with incomplete onboarding"""
-    settings.MITXONLINE_NEW_USER_LOGIN_URL = "/create-profile"
+@pytest.mark.parametrize("query", ["", "&skip_onboarding=0", "&skip_onboarding=1"])
+def test_custom_login_view_redirects_to_next(mocker, settings, client, next_url, query):
+    """
+    GatewayLoginView sends every signed-in user straight to `next`, including
+    one who never saw the removed onboarding pages and has no enrollments
+    """
+    mock_create_user = mocker.patch("authentication.api_gateway.views.create_user")
     settings.ALLOWED_REDIRECT_HOSTS.append("openedx.odl.local")
+    client.force_login(UserFactory.create())
 
-    user = UserFactory.create()
-    CourseRunEnrollmentFactory.create(user=user)
-
-    client.force_login(user)
-
-    assert user.user_profile.completed_onboarding is False
-
-    qs = {"next": next_url}
-    response = client.get(f"{reverse('gateway-login')}?{urlencode(qs)}")
+    response = client.get(
+        f"{reverse('gateway-login')}?{urlencode({'next': next_url})}{query}"
+    )
 
     assert response.status_code == 302
     assert response.url == next_url
-    assert user.user_profile.completed_onboarding is False
+    # The user already has an Open edX account
+    mock_create_user.assert_not_called()
 
 
-def test_custom_login_view_authenticated_user_with_completed_onboarding(client):
-    """Test that user who has completed onboarding is redirected to next url"""
+@pytest.mark.parametrize("openedx_user", [None, "no_username", "not_synced"])
+@pytest.mark.parametrize("edx_fails", [True, False])
+def test_custom_login_view_creates_missing_edx_user(
+    mocker, client, openedx_user, edx_fails
+):
+    """
+    A user with no Open edX account gets one before the redirect, so that
+    signing in to Open edX from here works. A failure to create it does not
+    block the login.
+    """
+    mock_create_user = mocker.patch(
+        "authentication.api_gateway.views.create_user",
+        side_effect=Exception("edX is down") if edx_fails else None,
+    )
+    user = UserFactory.create()
+    user.openedx_users.all().delete()
+    if openedx_user:
+        OpenEdxUser.objects.create(
+            user=user,
+            edx_username=None if openedx_user == "no_username" else "a-username",
+            has_been_synced=False,
+        )
+    client.force_login(user)
 
-    client.force_login(UserFactory.create(user_profile__completed_onboarding=True))
+    response = client.get(f"{reverse('gateway-login')}?{urlencode({'next': '/a'})}")
 
-    qs = {"next": "/dashboard"}
-    response = client.get(f"{reverse('gateway-login')}?{urlencode(qs)}")
-
+    mock_create_user.assert_called_once_with(user)
     assert response.status_code == 302
-    assert response.url == "/dashboard"
+    assert response.url == "/a"
+
+
+def test_custom_login_view_anonymous(mocker, client):
+    """An anonymous request is redirected without touching Open edX"""
+    mock_create_user = mocker.patch("authentication.api_gateway.views.create_user")
+
+    response = client.get(f"{reverse('gateway-login')}?{urlencode({'next': '/a'})}")
+
+    mock_create_user.assert_not_called()
+    assert response.status_code == 302
+    assert response.url == "/a"
 
 
 @pytest.mark.parametrize(

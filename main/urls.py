@@ -67,8 +67,8 @@ urlpatterns = [
     ),
     re_path(r"^staff-dashboard/.*", refine, name="staff-dashboard"),
     path("create-account/", create_account_redirect, name="signup"),
-    path("create-profile/", index, name="profile-details"),
-    path("create-profile-extra/", index, name="profile-details-extra"),
+    # Old onboarding URLs; MIT Learn now collects what enrollment needs.
+    re_path(r"^create-profile(?:-extra)?/", dashboard, name="profile-details"),
     path("profile/", index, name="view-profile"),
     path("profile/edit/", index, name="edit-profile"),
     re_path(r"^account-settings/", index, name="account-settings"),

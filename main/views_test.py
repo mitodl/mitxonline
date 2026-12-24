@@ -73,6 +73,27 @@ def test_dashboard_redirect_preserves_query_params(settings):
     assert response.url == f"{settings.MIT_LEARN_DASHBOARD_URL}?a=1&b=2"
 
 
+@pytest.mark.parametrize("signed_in", [True, False])
+@pytest.mark.parametrize(
+    ("path", "query"),
+    [
+        ("/create-profile/", ""),
+        ("/create-profile/", "?next=%2Fa"),
+        ("/create-profile-extra/", ""),
+    ],
+)
+def test_onboarding_pages_redirect_to_learn(settings, user, signed_in, path, query):
+    """The removed onboarding pages permanently redirect to the MIT Learn dashboard."""
+    client = Client()
+    if signed_in:
+        client.force_login(user)
+
+    response = client.get(f"{path}{query}", follow=False)
+
+    assert response.status_code == 301
+    assert response.url == f"{settings.MIT_LEARN_DASHBOARD_URL}{query}"
+
+
 @pytest.mark.parametrize(
     ("path", "query"),
     [
