@@ -18,6 +18,7 @@ from cms.factories import (
     SignatoryPageFactory,
 )
 from cms.signature_images import SignatureImageMoveError, move_signature_image
+from courses.models import VerifiableCredential
 
 pytestmark = [
     pytest.mark.django_db,
@@ -39,6 +40,15 @@ def media_root(settings, tmp_path):
 def _file_name(image):
     """Return the image's stored path"""
     return get_image_model().objects.get(pk=image.pk).file.name
+
+
+def _signature_files():
+    """Return every file stored under signatures/"""
+    return [
+        name
+        for folder in default_storage.listdir("signatures")[0]
+        for name in default_storage.listdir(f"signatures/{folder}")[1]
+    ]
 
 
 def _run(*args):
@@ -113,7 +123,7 @@ def test_replacing_signature_file_moves_it(django_capture_on_commit_callbacks):
         form.save()
 
     _assert_moved(image, "original_images/new.png")
-    assert _file_name(image) == "signatures/new.png"
+    assert _file_name(image).endswith("/new.png")
     assert not default_storage.exists(first_name)
 
 
@@ -193,6 +203,61 @@ def test_feature_images_are_skipped(
     assert default_storage.exists(old_name)
 
 
+def test_credential_images_are_skipped():
+    """An image an issued credential links to should stay, even with no revision left"""
+    image = SignatoryPageFactory.create().signature_image
+    VerifiableCredential.objects.create(
+        credential_data={
+            "credentialSubject": {
+                "achievement": {
+                    "image": {"id": f"https://bucket.example.com/{image.file.name}"}
+                }
+            }
+        }
+    )
+    assert "Moved 0, skipped 1" in _run("--commit")
+    assert default_storage.exists(image.file.name)
+
+
+def test_stale_save_keeps_moved_path():
+    """An edit that loaded the image before the move should not restore the old path"""
+    image = SignatoryPageFactory.create().signature_image
+    stale = get_image_model().objects.get(pk=image.pk)
+    move_signature_image(image)
+
+    stale.title = "New title"
+    stale.save()
+
+    saved = get_image_model().objects.get(pk=image.pk)
+    assert saved.title == "New title"
+    assert saved.file.name == image.file.name
+
+
+def test_losing_a_concurrent_move_keeps_the_winners_file(mocker):
+    """Two moves of one image should never share a file, even if S3 says a name is free"""
+    image = SignatoryPageFactory.create().signature_image
+    stale = get_image_model().objects.get(pk=image.pk)
+    # S3 overwrites an existing key when the name check ran before the other upload
+    storage = image.file.storage
+    names = []
+
+    def save(name, content, max_length=None):
+        names.append(name)
+        return real_save(name, content)
+
+    real_save = storage.save
+    mocker.patch.object(storage, "save", side_effect=save)
+    content = image.file.read()
+    move_signature_image(image)
+    # The losing move read the file before the winner deleted it
+    real_save(stale.file.name, SimpleUploadedFile("old", content))
+    with pytest.raises(SignatureImageMoveError, match="was replaced"):
+        move_signature_image(stale)
+
+    assert len(set(names)) == 2
+    assert default_storage.exists(_file_name(image))
+
+
 def test_command_continues_after_failure():
     """A missing file should be reported without stopping the other moves"""
     broken, good = (
@@ -224,7 +289,7 @@ def test_bad_copy_keeps_original(mocker):
 
     assert _file_name(image) == old_name
     assert default_storage.exists(old_name)
-    assert default_storage.listdir("signatures")[1] == []
+    assert _signature_files() == []
 
 
 def test_concurrent_replacement_wins():
@@ -238,4 +303,4 @@ def test_concurrent_replacement_wins():
 
     assert _file_name(image) == "original_images/x.png"
     assert default_storage.exists(old_name)
-    assert default_storage.listdir("signatures")[1] == []
+    assert _signature_files() == []

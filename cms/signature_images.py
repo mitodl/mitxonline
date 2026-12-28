@@ -11,13 +11,16 @@ because certificates are public; Fastly marks that path noindex.
 """
 
 import logging
+from uuid import uuid4
 
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
+from django.utils.encoding import filepath_to_uri
 from wagtail.images.models import Image
 from wagtail.models import Revision
 
 from cms.models import CoursePage, ProgramPage, SignatoryPage
+from courses.models import VerifiableCredential
 
 log = logging.getLogger(__name__)
 
@@ -42,9 +45,11 @@ def get_signature_images():
 
 def is_feature_image(image):
     """
-    Return True if a course or program page uses the image, now or in any revision.
+    Return True if a course or program page uses the image, now or in any revision,
+    or an issued credential links to it.
 
     Past use counts because credentials issued at the time still link to the file.
+    They are checked directly too, since old revisions can be purged.
     """
     page_models = (CoursePage, ProgramPage)
     return (
@@ -53,7 +58,20 @@ def is_feature_image(image):
             content_type__in=ContentType.objects.get_for_models(*page_models).values(),
             content__feature_image=image.pk,
         ).exists()
+        or VerifiableCredential.objects.filter(
+            credential_data__credentialSubject__achievement__image__id__icontains=(
+                f"/{filepath_to_uri(image.file.name)}"
+            )
+        ).exists()
     )
+
+
+def _set_file_name(image, name):
+    """Point the instance at another stored file, dropping any open handle to the old one."""
+    if hasattr(image.file, "_file"):
+        image.file.close()
+        del image.file.file
+    image.file.name = name
 
 
 def move_signature_image(image):
@@ -75,8 +93,13 @@ def move_signature_image(image):
     with storage.open(old_name) as old_file:
         content = old_file.read()
         old_file.seek(0)
+        # S3 checks for a free name separately from uploading, so concurrent moves
+        # could share a plain name, and the one that loses would delete the other's
+        # file. A unique folder means each move only ever deletes its own copy.
         new_name = storage.save(
-            SIGNATURE_PREFIX + image.filename, old_file, max_length=max_length
+            f"{SIGNATURE_PREFIX}{uuid4().hex}/{image.filename}",
+            old_file,
+            max_length=max_length,
         )
 
     try:
@@ -96,11 +119,8 @@ def move_signature_image(image):
         storage.delete(new_name)
         raise
 
-    # Callers may still save this instance, which would write the old path back.
-    if hasattr(image.file, "_file"):
-        image.file.close()
-        del image.file.file
-    image.file.name = new_name
+    # Callers may go on using this instance.
+    _set_file_name(image, new_name)
 
     try:
         storage.delete(old_name)
@@ -120,3 +140,26 @@ def protect_signature_image(image):
         )
         return
     move_signature_image(image)
+
+
+def keep_moved_path(image):
+    """
+    Before a save, replace a stale public path with the one the image was moved to.
+
+    An edit that loaded the image before a move would otherwise write back the path
+    of a deleted file. A newly uploaded file isn't committed yet, and is left alone.
+    """
+    if (
+        not image.pk
+        or not image.file
+        or not image.file._committed  # noqa: SLF001
+        or image.file.name.startswith(SIGNATURE_PREFIX)
+    ):
+        return
+    current = (
+        Image.objects.filter(pk=image.pk, file__startswith=SIGNATURE_PREFIX)
+        .values_list("file", flat=True)
+        .first()
+    )
+    if current:
+        _set_file_name(image, current)

@@ -2,7 +2,7 @@ import logging
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models.signals import post_save
+from django.db.models.signals import post_save, pre_save
 from wagtail.images.models import Image
 from wagtail.signals import page_published
 
@@ -12,7 +12,11 @@ from cms.models import (
     ProgramPage,
     SignatoryPage,
 )
-from cms.signature_images import get_signature_images, protect_signature_image
+from cms.signature_images import (
+    get_signature_images,
+    keep_moved_path,
+    protect_signature_image,
+)
 from flexiblepricing.utils import ensure_flexprice_form_fields
 
 logger = logging.getLogger("cms.signalreceiver")
@@ -96,6 +100,13 @@ def protect_signature_on_image_save(
     transaction.on_commit(lambda: protect_signature_image(instance), robust=True)
 
 
+def keep_moved_signature_path(sender, instance, raw=False, **kwargs):  # noqa: ARG001, FBT002
+    """Stop an edit that began before a move from restoring the deleted file's path."""
+    if not raw:
+        keep_moved_path(instance)
+
+
+pre_save.connect(keep_moved_signature_path, sender=Image)
 post_save.connect(protect_signature_on_signatory_save, sender=SignatoryPage)
 post_save.connect(protect_signature_on_image_save, sender=Image)
 page_published.connect(flex_pricing_field_check)
