@@ -1,13 +1,16 @@
 """Tests for moving signature images out of the public S3 prefix"""
 
 import json
+import threading
+import time
+from contextlib import nullcontext
 from io import StringIO
 
 import pytest
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import CommandError, call_command
-from django.db import connection
+from django.db import connection, transaction
 from django.test.utils import CaptureQueriesContext
 from wagtail.images import get_image_model
 from wagtail.images.forms import get_image_form
@@ -257,6 +260,66 @@ def test_stale_save_keeps_moved_path():
     saved = get_image_model().objects.get(pk=image.pk)
     assert saved.title == "New title"
     assert saved.file.name == image.file.name
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("in_transaction", [True, False])
+def test_edit_during_an_uncommitted_move_keeps_moved_path(mocker, in_transaction):
+    """An edit saved between a move's update and its commit should wait for the move"""
+    image = ImageFactory.create()
+    stale = get_image_model().objects.get(pk=image.pk)
+    updated, may_commit = threading.Event(), threading.Event()
+    errors = []
+
+    def pause_before_commit():
+        updated.set()
+        may_commit.wait(10)
+
+    # Clearing renditions is the last step before the move commits
+    renditions = mocker.patch.object(get_image_model(), "renditions")
+    renditions.all.return_value.delete.side_effect = pause_before_commit
+
+    def run(func):
+        try:
+            func()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            connection.close()
+
+    def edit():
+        stale.title = "Edited"
+        with transaction.atomic() if in_transaction else nullcontext():
+            stale.save()
+
+    def edit_is_waiting():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            )
+            return cursor.fetchone()[0] > 0
+
+    move_thread = threading.Thread(
+        target=run, args=(lambda: move_signature_image(image),)
+    )
+    edit_thread = threading.Thread(target=run, args=(edit,))
+    move_thread.start()
+    assert updated.wait(10)
+    edit_thread.start()
+    deadline = time.monotonic() + 10
+    while not (waiting := edit_is_waiting()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    may_commit.set()
+    move_thread.join(10)
+    edit_thread.join(10)
+
+    assert errors == []
+    assert waiting
+    saved = get_image_model().objects.get(pk=image.pk)
+    assert saved.title == "Edited"
+    assert saved.file.name.startswith("signatures/")
+    assert default_storage.exists(saved.file.name)
 
 
 def test_losing_a_concurrent_move_keeps_the_winners_file(mocker):

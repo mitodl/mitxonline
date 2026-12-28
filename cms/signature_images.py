@@ -159,13 +159,16 @@ def keep_moved_path(image):
         or image.file.name.startswith(SIGNATURE_PREFIX)
     ):
         return
-    row = Image.objects.filter(pk=image.pk)
-    if transaction.get_connection().in_atomic_block:
-        # Wagtail saves edits in a transaction. Holding the row until it ends makes
-        # this wait for a move that hasn't committed, and a later move wait for the
-        # save. Match on the pk only: a filter on the path would be checked against
-        # the row as it was before the move, and skip the wait.
-        row = row.select_for_update()
-    current = row.values_list("file", flat=True).first()
+    # Lock the row, so this waits for a move that hasn't committed. Wagtail saves
+    # edits in a transaction, which keeps the lock until the save commits, so a later
+    # move waits too. Match on the pk only: a filter on the path would be checked
+    # against the row as it was before the move, and skip the wait.
+    with transaction.atomic():
+        current = (
+            Image.objects.select_for_update()
+            .filter(pk=image.pk)
+            .values_list("file", flat=True)
+            .first()
+        )
     if current and current.startswith(SIGNATURE_PREFIX):
         _set_file_name(image, current)
