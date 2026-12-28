@@ -21,7 +21,6 @@ import PrivateRoute from "../components/PrivateRoute"
 
 import LoginSso from "./pages/login/LoginSso"
 import EditProfilePage from "./pages/profile/EditProfilePage"
-import AccountSettingsPage from "./pages/settings/AccountSettingsPage"
 import CartPage from "./pages/checkout/CartPage"
 import OrderHistory from "./pages/checkout/OrderHistory"
 import OrderReceiptPage from "./pages/checkout/OrderReceiptPage"
@@ -136,10 +135,6 @@ export class App extends React.Component<Props, void> {
             <Route
               path={urljoin(match.url, String(routes.apiGatewayLogin))}
               component={LoginSso}
-            />
-            <PrivateRoute
-              path={urljoin(match.url, String(routes.accountSettings))}
-              component={AccountSettingsPage}
             />
             <PrivateRoute
               path={urljoin(match.url, String(routes.profile))}

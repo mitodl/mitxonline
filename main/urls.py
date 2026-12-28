@@ -26,6 +26,7 @@ from wagtail.documents import urls as wagtaildocs_urls
 from cms.views import instructor_page
 from cms.wagtail_api.urls import api_router as wagtail_api_router
 from main.views import (
+    account_settings,
     catalog,
     cms_signin_redirect_to_site_signin,
     create_account_redirect,
@@ -71,7 +72,7 @@ urlpatterns = [
     path("create-profile-extra/", index, name="profile-details-extra"),
     path("profile/", index, name="view-profile"),
     path("profile/edit/", index, name="edit-profile"),
-    re_path(r"^account-settings/", index, name="account-settings"),
+    re_path(r"^account-settings/", account_settings, name="account-settings"),
     re_path(r"^cart/.*", index, name="cart"),
     re_path(r"^orders/history/.*", index, name="order-history"),
     re_path(r"^orders/receipt/.*", index, name="order-receipt"),
