@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [2026.12.28.1] - 2026-12-28
+
+### Changes
+
+- **chore: send /account-settings/ to MIT Learn and remove the legacy page** (#4475) by asad.ali@arbisoft.com
+- **Update dependency sqlparse to v0.6.1 [SECURITY]** (#4470) by 29139614+renovate[bot]@users.noreply.github.com
+- **Add enrollment history to the v3 enrollments API and fix its N+1 on upgrade products** (#4461) by zamanafzal@gmail.com
+- **chore: remove the legacy catalog page and product page enroll section** (#4472) by asad.ali@arbisoft.com
+- **Update dependency axios to v1.21.0 [SECURITY]** (#4471) by 29139614+renovate[bot]@users.noreply.github.com
+- **Pin dependencies** (#3544) by 29139614+renovate[bot]@users.noreply.github.com
+- **Share course run unenroll logic across v1, v2 and v3 enrollment views** (#4458) by collinp@mit.edu
+- **Update dependency papaparse to v5.7.2 [SECURITY]** (#4460) by 29139614+renovate[bot]@users.noreply.github.com
+- **Update dependency moment to v2.31.0 [SECURITY]** (#4423) by 29139614+renovate[bot]@users.noreply.github.com
+- **Regenerate Keycloak dataclasses for 26.8.4** (#4462) by 34372316+arslanashraf7@users.noreply.github.com
+- **Refunds sheet and other enrollment commands exclude compliance check** (#4427) by annagav@users.noreply.github.com
+- **Match local and CI images to ol-infrastructure** (#4443) by tmacey@mit.edu
+- **Update deepdiff to 9, user-util to 2 and dj-database-url to 3** (#4435) by tmacey@mit.edu
+- **Stop the compliance Sentry test matching 02139 inside timestamps** (#4434) by tmacey@mit.edu
+- **Remove the CI step that starts Celery** (#4442) by tmacey@mit.edu
+- **Update dependency astral-sh/uv to v0.13.14** (#4417) by 29139614+renovate[bot]@users.noreply.github.com
+- **Group routine Renovate updates and hold majors for approval** (#4445) by tmacey@mit.edu
+
 ## [2026.12.17.1] - 2026-12-17
 
 ### Changes
