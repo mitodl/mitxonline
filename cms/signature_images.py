@@ -61,7 +61,7 @@ def is_feature_image(image):
         ).exists()
         or VerifiableCredential.objects.filter(
             credential_data__credentialSubject__achievement__image__id__regex=(
-                rf"/{re.escape(filepath_to_uri(image.file.name))}(\?|$)"
+                rf"/{re.escape(filepath_to_uri(image.file.name))}([?#]|$)"
             )
         ).exists()
     )
@@ -108,7 +108,9 @@ def move_signature_image(image):
             if new_file.read() != content:
                 msg = f"The copy at {new_name} does not match {old_name}"
                 raise SignatureImageMoveError(msg)  # noqa: TRY301
-        with transaction.atomic():
+        # durable: fail if a caller has a transaction open, since the old file would
+        # then be deleted before the new path is committed.
+        with transaction.atomic(durable=True):
             # Matching on the old name keeps a concurrent edit or move from being undone.
             if not Image.objects.filter(pk=image.pk, file=old_name).update(
                 file=new_name
