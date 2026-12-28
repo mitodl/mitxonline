@@ -1,11 +1,14 @@
 """Tests for moving signature images out of the public S3 prefix"""
 
+import json
 from io import StringIO
 
 import pytest
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import CommandError, call_command
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from wagtail.images import get_image_model
 from wagtail.images.forms import get_image_form
 from wagtail.images.tests.utils import get_test_image_file
@@ -219,6 +222,26 @@ def test_credential_images_are_skipped():
     assert default_storage.exists(image.file.name)
 
 
+@pytest.mark.parametrize(
+    "achievement",
+    [
+        {},
+        {"image": None},
+        {"image": "https://bucket.example.com/{name}"},
+        {"image": {"id": "https://bucket.example.com/{name}.png"}},
+        {"image": {"id": "https://bucket.example.com/other/x{name}"}},
+    ],
+)
+def test_unrelated_credentials_do_not_block_a_move(achievement):
+    """Credentials with no image, another shape, or a similar path should not match"""
+    image = SignatoryPageFactory.create().signature_image
+    achievement = json.loads(json.dumps(achievement).replace("{name}", image.file.name))
+    VerifiableCredential.objects.create(
+        credential_data={"credentialSubject": {"achievement": achievement}}
+    )
+    assert "Moved 1, skipped 0" in _run("--commit")
+
+
 def test_stale_save_keeps_moved_path():
     """An edit that loaded the image before the move should not restore the old path"""
     image = SignatoryPageFactory.create().signature_image
@@ -226,7 +249,10 @@ def test_stale_save_keeps_moved_path():
     move_signature_image(image)
 
     stale.title = "New title"
-    stale.save()
+    with CaptureQueriesContext(connection) as queries:
+        stale.save()
+    # The lock is what makes this hold when the move hasn't committed yet
+    assert any("FOR UPDATE" in query["sql"] for query in queries)
 
     saved = get_image_model().objects.get(pk=image.pk)
     assert saved.title == "New title"

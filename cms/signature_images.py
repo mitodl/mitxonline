@@ -11,6 +11,7 @@ because certificates are public; Fastly marks that path noindex.
 """
 
 import logging
+import re
 from uuid import uuid4
 
 from django.contrib.contenttypes.models import ContentType
@@ -59,8 +60,8 @@ def is_feature_image(image):
             content__feature_image=image.pk,
         ).exists()
         or VerifiableCredential.objects.filter(
-            credential_data__credentialSubject__achievement__image__id__icontains=(
-                f"/{filepath_to_uri(image.file.name)}"
+            credential_data__credentialSubject__achievement__image__id__regex=(
+                rf"/{re.escape(filepath_to_uri(image.file.name))}(\?|$)"
             )
         ).exists()
     )
@@ -156,10 +157,13 @@ def keep_moved_path(image):
         or image.file.name.startswith(SIGNATURE_PREFIX)
     ):
         return
-    current = (
-        Image.objects.filter(pk=image.pk, file__startswith=SIGNATURE_PREFIX)
-        .values_list("file", flat=True)
-        .first()
-    )
-    if current:
+    row = Image.objects.filter(pk=image.pk)
+    if transaction.get_connection().in_atomic_block:
+        # Wagtail saves edits in a transaction. Holding the row until it ends makes
+        # this wait for a move that hasn't committed, and a later move wait for the
+        # save. Match on the pk only: a filter on the path would be checked against
+        # the row as it was before the move, and skip the wait.
+        row = row.select_for_update()
+    current = row.values_list("file", flat=True).first()
+    if current and current.startswith(SIGNATURE_PREFIX):
         _set_file_name(image, current)

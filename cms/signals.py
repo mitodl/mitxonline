@@ -101,9 +101,15 @@ def protect_signature_on_image_save(
     transaction.on_commit(lambda: protect_signature_image(instance), robust=True)
 
 
-def keep_moved_signature_path(sender, instance, raw=False, **kwargs):  # noqa: ARG001, FBT002
+def keep_moved_signature_path(
+    sender,  # noqa: ARG001
+    instance,
+    raw=False,  # noqa: FBT002
+    update_fields=None,
+    **kwargs,  # noqa: ARG001
+):
     """Stop an edit that began before a move from restoring the deleted file's path."""
-    if not raw:
+    if not raw and (update_fields is None or "file" in update_fields):
         keep_moved_path(instance)
 
 
