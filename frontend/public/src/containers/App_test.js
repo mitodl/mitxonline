@@ -187,7 +187,7 @@ describe("Top-level App", () => {
     assert.isFalse(inner.find("Header").exists())
   })
 
-  it("renders header on the create profile page", async () => {
+  it("renders header on the profile page", async () => {
     helper.handleRequestStub.returns(anonymousUser)
     renderPage = helper.configureMountRenderer(
       App,
@@ -196,7 +196,7 @@ describe("Top-level App", () => {
       {
         match:    { url: routes.root },
         location: {
-          pathname: routes.create_profile
+          pathname: routes.profile
         }
       }
     )
