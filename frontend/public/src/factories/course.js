@@ -7,14 +7,10 @@ import { incrementer } from "./util"
 import type { LearnerRecordUser } from "../flow/authTypes"
 
 import type {
-  Certificate,
   CourseRun,
   CourseRunDetail,
-  CourseRunEnrollment,
   CourseDetail,
-  CourseDetailWithRuns,
   Department,
-  ProgramEnrollment,
   Program,
   PartnerSchool,
   LearnerRecord,
@@ -27,11 +23,8 @@ import type {
 import { CoursePage } from "../flow/cmsTypes"
 
 const genCourseRunId = incrementer()
-const genEnrollmentId = incrementer()
 const genCoursewareId = incrementer()
 const genRunTagNumber = incrementer()
-const genProductId = incrementer()
-const genProgramId = incrementer()
 const genPartnerSchoolId = incrementer()
 const genProgramRequirementId = incrementer()
 
@@ -68,21 +61,6 @@ export const makeCourseRun = (): CourseRun => {
     live:             true
   }
 }
-
-export const makeCourseRunWithProduct = (): CourseRun => ({
-  ...makeCourseRun(),
-  upgrade_deadline: moment().add(4, "M").format(),
-  is_upgradable:    true,
-  products:         [
-    {
-      description:            casual.text,
-      id:                     genProductId.next().value,
-      is_active:              true,
-      price:                  casual.integer(1, 200),
-      product_flexible_price: null
-    }
-  ]
-})
 
 const genCourseId = incrementer()
 const makeCourseDetail = (): CourseDetail => ({
@@ -209,89 +187,12 @@ const makeDEDPSampleRequirementsTree = (
   return rn
 }
 
-export const makeCourseDetailWithRuns = (): CourseDetailWithRuns => {
-  return {
-    ...makeCourseDetail(),
-    courseruns: [makeCourseRun()]
-  }
-}
-
-export const makeCourseDetailNoRuns = (): CourseDetail => {
-  return {
-    ...makeCourseDetail(),
-    courseruns: []
-  }
-}
-
 export const makeCourseRunDetail = (): CourseRunDetail => {
   return {
     ...makeCourseRun(),
     course: makeCourseDetail()
   }
 }
-
-export const makeCourseRunDetailWithProduct = (): CourseRunDetail => {
-  return {
-    ...makeCourseRunWithProduct(),
-    course: makeCourseDetail()
-  }
-}
-
-const genEnrollmentMode = () => {
-  const modes = ["audit", "verified"]
-
-  return modes[Math.random() * modes.length]
-}
-
-export const makeCourseRunEnrollment = (): CourseRunEnrollment => ({
-  // $FlowFixMe
-  id:                      genEnrollmentId.next().value,
-  run:                     makeCourseRunDetail(),
-  edx_emails_subscription: true,
-  enrollment_mode:         genEnrollmentMode()
-})
-
-export const makeProgram = (): Program => ({
-  id:          genProgramId.next().value,
-  title:       casual.text,
-  readable_id: casual.word,
-  courses:     [makeCourseDetailWithRuns()],
-  page:        {
-    financial_assistance_form_url: casual.url,
-    feature_image_src:             casual.url,
-    live:                          true
-  },
-  departments: [makeDepartment()],
-  live:        true
-})
-
-export const makeProgramWithReqTree = (): Program => {
-  const program = makeProgram()
-
-  // for the reqtree stuff to work, the program needs 6 more courses
-  for (let i = 0; i < 6; i++) {
-    program.courses.push(makeCourseDetailWithRuns())
-  }
-
-  program.req_tree = [
-    makeDEDPSampleRequirementsTree(program, program.courses, false, true, true)
-  ]
-
-  return program
-}
-
-export const makeCertificate = (): Certificate => ({
-  link: `/certificate/program/${casual.uuid}`,
-  uuid: casual.uuid
-})
-
-export const makeProgramEnrollment = (
-  cert: boolean = false
-): ProgramEnrollment => ({
-  program:     makeProgram(),
-  enrollments: makeCourseRunEnrollment(),
-  certificate: cert ? makeCertificate() : undefined
-})
 
 export const makeLearnerRecordCertificate = (): LearnerRecordCertificate => ({
   uuid: casual.uuid,

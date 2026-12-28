@@ -23,9 +23,6 @@ export const assertIsJust = (m: Maybe, val: any) => {
 export const findFormikFieldByName = (wrapper: any, name: string) =>
   wrapper.find("Field").filterWhere(node => node.prop("name") === name)
 
-export const getDisabledProp = (inner: any, name: string) =>
-  inner.find(`${name}`).at(0).prop("disabled")
-
 /**
  * This is here to support testing components that are wrapped with a
  * context consumer, e.g.:
