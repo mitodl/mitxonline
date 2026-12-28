@@ -87,7 +87,7 @@ export type LearnerRecordGrade = {
   grade_percent: number
 }
 
-export type LearnerRecordCertificate = Certficate
+export type LearnerRecordCertificate = Certificate
 
 export type LearnerRecordCourse = {
   title: string,

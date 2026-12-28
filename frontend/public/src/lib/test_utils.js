@@ -46,6 +46,4 @@ export const getComponentWithContext = (
   return { inner, outer }
 }
 
-export const shouldIf = (tf: boolean) => (tf ? "should" : "should not")
-
 export const isIf = (tf: boolean) => (tf ? "is" : "is not")

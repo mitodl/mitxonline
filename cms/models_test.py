@@ -238,6 +238,34 @@ def test_course_page_context_edx_access(  # noqa: PLR0913
     patched_get_relevant_run_qset.assert_called_once_with(course=course_page.course)
 
 
+@pytest.mark.usefixtures("fully_configured_wagtail")
+@pytest.mark.parametrize("page_factory", [CoursePageFactory, ProgramPageFactory])
+def test_product_page_shows_about_and_instructor_without_clicks(page_factory):
+    """
+    The product page has no script for expanding text or opening dialogs, so the
+    About text must be visible in full and the instructor card must not be a control.
+    """
+    page = page_factory.create(about="<p>First part.</p><p>Second part.</p>")
+    instructor = InstructorPageFactory.create(
+        instructor_name="Ada Tester",
+        instructor_bio_short="<p>Short bio.</p>",
+        feature_image=None,
+    )
+    InstructorPageLink.objects.create(page=page, linked_instructor_page=instructor)
+    request = RequestFactory().get("/")
+    request.user = AnonymousUser()
+
+    response = page.serve(request)
+    response.render()
+    content = response.content.decode()
+
+    assert "<p>First part.</p><p>Second part.</p>" in content
+    assert '<div class="name">Ada Tester</div>' in content
+    assert "Short bio." in content
+    assert "Show More" not in content
+    assert "data-instructor-id" not in content
+
+
 def generate_flexible_pricing_response(mocker, request_user, flexible_pricing_form):
     """
     Generates a fully realized request for the Flexible Pricing tests.
