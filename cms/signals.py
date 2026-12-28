@@ -80,7 +80,8 @@ def protect_signature_on_signatory_save(sender, instance, raw=False, **kwargs): 
     """Move a signatory's signature image out of the public S3 prefix; draft saves count too."""
     if raw or not instance.signature_image_id:
         return
-    # robust: a storage failure is logged and must not fail the editor's save.
+    # robust (Django 4.2+): a storage failure is logged, not raised, so it can't
+    # fail the editor's save.
     transaction.on_commit(
         lambda: protect_signature_image(instance.signature_image), robust=True
     )
