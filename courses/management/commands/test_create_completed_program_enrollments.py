@@ -9,7 +9,6 @@ from django.core.management.base import CommandError
 from courses.api import (
     ProgramCertificateResult,
     ProgramCertificateSkipReason,
-    enroll_in_completed_program,
     generate_program_certificate_with_result,
 )
 from courses.constants import (
@@ -30,7 +29,7 @@ from courses.management.commands.create_completed_program_enrollments import (
     RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE,
     RESULT_ENROLLED_CERTIFIED,
     RESULT_ENROLLED_HAS_CERTIFICATE,
-    RESULT_ERROR_THEN_ENROLLED,
+    RESULT_ENROLLED_NO_CERTIFICATE,
     RESULT_WOULD_ENROLL,
 )
 from courses.models import (
@@ -316,39 +315,34 @@ def test_required_program_certificate_holder_is_found(filter_by):
     assert f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_CERTIFIED}" in output
 
 
-@pytest.mark.parametrize(
-    "certificate_outcome",
-    [
-        RuntimeError("boom"),
-        ProgramCertificateResult(
-            None, created=False, skip_reason=ProgramCertificateSkipReason.SAVE_FAILED
-        ),
-    ],
-)
-def test_failed_certificate_rolls_back_the_enrollment(mocker, certificate_outcome):
-    """
-    When the certificate can't be written, the enrollment is rolled back so a
-    rerun retries the learner, the other learners are still processed, and the
-    command exits with an error.
-    """
-    program, (course,) = _program()
-    failing_user, user = sorted(UserFactory.create_batch(2), key=lambda u: u.id)
-    for learner in (failing_user, user):
-        _pass_course(learner, course)
+def _patch_certificate_generation(mocker, failing_user, outcome):
+    """Make certificate generation raise or return the outcome for one learner."""
     real_generate = generate_program_certificate_with_result
 
     def _generate(user_, program_):
         if user_ != failing_user:
             return real_generate(user_, program_)
-        if isinstance(certificate_outcome, Exception):
-            raise certificate_outcome
-        return certificate_outcome
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
     mocker.patch(
         "courses.management.commands.create_completed_program_enrollments"
         ".generate_program_certificate_with_result",
         side_effect=_generate,
     )
+
+
+def test_pair_that_raises_is_rolled_back(mocker):
+    """
+    A pair that raises leaves no enrollment behind, the other learners are
+    still processed, and the command exits with an error.
+    """
+    program, (course,) = _program()
+    failing_user, user = sorted(UserFactory.create_batch(2), key=lambda u: u.id)
+    for learner in (failing_user, user):
+        _pass_course(learner, course)
+    _patch_certificate_generation(mocker, failing_user, RuntimeError("boom"))
     out = StringIO()
 
     with pytest.raises(CommandError, match="1 learner and program pair failed"):
@@ -358,6 +352,31 @@ def test_failed_certificate_rolls_back_the_enrollment(mocker, certificate_outcom
     assert ProgramEnrollment.objects.filter(user=user, program=program).exists()
     assert f"{failing_user.email} | {program.readable_id}: failed" in out.getvalue()
     assert "1  failed" in out.getvalue()
+
+
+def test_enrollment_is_kept_when_the_certificate_fails_to_save(mocker):
+    """
+    A certificate that can't be saved leaves the enrollment in place, where the
+    nightly certificate job finds it, and doesn't fail the command.
+    """
+    program, (course,) = _program()
+    user = UserFactory.create()
+    _pass_course(user, course)
+    _patch_certificate_generation(
+        mocker,
+        user,
+        ProgramCertificateResult(
+            None, created=False, skip_reason=ProgramCertificateSkipReason.SAVE_FAILED
+        ),
+    )
+
+    output = _run("--program", program.readable_id)
+
+    assert ProgramEnrollment.objects.filter(user=user, program=program).exists()
+    assert (
+        f"{user.email} | {program.readable_id}: {RESULT_ENROLLED_NO_CERTIFICATE}: "
+        f"{ProgramCertificateSkipReason.SAVE_FAILED}" in output
+    )
 
 
 def test_cascade_enrollment_outside_the_program_filter_is_reported(mocker):
@@ -402,28 +421,16 @@ def test_user_with_parent_and_child_program_certificates():
     )
 
 
-def test_failed_pair_enrolled_by_a_later_cascade_is_not_a_failure(mocker):
+def test_requiring_program_is_processed_after_the_program_it_requires(mocker):
     """
-    A pair that fails, and that a later pair's certificate then enrolls through
-    the cascade, is reported as enrolled and doesn't fail the command.
+    With the requiring program named first, the required program is still
+    processed first, so the cascade enrollment is reported once, as such.
     """
     parent = ProgramFactory.create()
     child, (course,) = _program()
     parent.add_program_requirement(child)
     user = UserFactory.create()
     _pass_course(user, course)
-    real_enroll = enroll_in_completed_program
-
-    def _enroll(user_, program_):
-        if program_ == parent:
-            raise RuntimeError
-        return real_enroll(user_, program_)
-
-    mocker.patch(
-        "courses.management.commands.create_completed_program_enrollments"
-        ".enroll_in_completed_program",
-        side_effect=_enroll,
-    )
     mocker.patch(
         "courses.signals.transaction.on_commit",
         side_effect=lambda callback, **_: callback(),
@@ -431,11 +438,13 @@ def test_failed_pair_enrolled_by_a_later_cascade_is_not_a_failure(mocker):
 
     output = _run("--program", parent.readable_id, "--program", child.readable_id)
 
-    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+    assert output.index(f"| {child.readable_id}:") < output.index(
+        f"| {parent.readable_id}:"
+    )
+    assert output.count(f"{user.email} | {parent.readable_id}:") == 1
     assert (
         f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_BY_CASCADE}" in output
     )
-    assert "1  failed" not in output
 
 
 def test_cascade_enrollment_without_certificate_is_reported_as_such(mocker):
@@ -459,51 +468,6 @@ def test_cascade_enrollment_without_certificate_is_reported_as_such(mocker):
         f"{user.email} | {parent.readable_id}: "
         f"{RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE}" in output
     )
-
-
-def test_failed_pair_stays_failed_when_the_cascade_issues_no_certificate(mocker):
-    """
-    A failed pair that a later cascade enrolls without a certificate is still a
-    failure: the command exits with an error.
-    """
-    parent = ProgramFactory.create()
-    child, (course,) = _program()
-    parent.add_program_requirement(child)
-    parent.page.certificate_page.delete()
-    user = UserFactory.create()
-    _pass_course(user, course)
-    real_enroll = enroll_in_completed_program
-
-    def _enroll(user_, program_):
-        if program_ == parent:
-            raise RuntimeError
-        return real_enroll(user_, program_)
-
-    mocker.patch(
-        "courses.management.commands.create_completed_program_enrollments"
-        ".enroll_in_completed_program",
-        side_effect=_enroll,
-    )
-    mocker.patch(
-        "courses.signals.transaction.on_commit",
-        side_effect=lambda callback, **_: callback(),
-    )
-    out = StringIO()
-
-    with pytest.raises(CommandError, match="A rerun skips them as already enrolled"):
-        call_command(
-            COMMAND,
-            "--program",
-            parent.readable_id,
-            "--program",
-            child.readable_id,
-            stdout=out,
-            stderr=out,
-        )
-
-    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
-    assert f"1  {RESULT_ERROR_THEN_ENROLLED}" in out.getvalue()
-    assert "Run the command again to retry" not in out.getvalue()
 
 
 def test_repeated_user_is_processed_once():

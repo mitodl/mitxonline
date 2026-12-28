@@ -21,17 +21,17 @@ one is required.
 
 Issuing a certificate also checks the programs that require that program, as
 it does in normal operation, so a learner can be enrolled in a program outside
---program. Those enrollments are reported too, and say so when the certificate
-wasn't issued with them (the nightly job issues it once it can be). --dry-run
-can't predict them: it
+--program. Those enrollments are reported too. Required programs are processed
+before the programs that require them, so this has already happened by the
+time the requiring program is reached. --dry-run can't predict these: it
 reports a program that would complete this way as not complete, or not at all
 when the program is outside --program.
 
-A learner and program pair that fails is rolled back, reported as failed, and
+An enrollment is kept when its certificate isn't issued (no live certificate
+page, or the write failed): the nightly certificate job issues it later. A
+learner and program pair that raises is rolled back, reported as failed, and
 makes the command exit with an error once the rest have been processed. Run it
-again to retry. The exception is a failed pair that a later pair's certificate
-then enrolled without a certificate: it is reported as such, a rerun skips it
-as already enrolled, and the nightly certificate job issues its certificate.
+again to retry.
 """
 
 from collections import Counter
@@ -42,7 +42,6 @@ from django.db import transaction
 from mitol.common.utils.datetime import now_in_utc
 
 from courses.api import (
-    ProgramCertificateSkipReason,
     ProgramCompletionEnrollmentStatus,
     enroll_in_completed_program,
     generate_program_certificate_with_result,
@@ -74,9 +73,17 @@ RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE = (
     f"{RESULT_ENROLLED_BY_CASCADE}, no certificate yet"
 )
 RESULT_ERROR = "failed"
-RESULT_ERROR_THEN_ENROLLED = (
-    f"{RESULT_ERROR}, then {RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE}"
-)
+
+
+def _required_first(programs):
+    """
+    Order the programs so each comes after the programs it requires. A program
+    nests strictly more programs than any program nested in it.
+    """
+    return sorted(
+        programs,
+        key=lambda program: len(Program.expand_nested_program_ids([program.id])),
+    )
 
 
 def _passed_courses(user=None):
@@ -122,7 +129,7 @@ def _candidate_programs(user):
         *(program for program in certified_programs if program.live),
         *get_live_programs_requiring([*direct_programs, *certified_programs]),
     ]
-    return list({program.id: program for program in programs}.values())
+    return _required_first({program.id: program for program in programs}.values())
 
 
 def _candidate_users(program):
@@ -195,39 +202,29 @@ class Command(BaseCommand):
 
         started = now_in_utc()
         counts = Counter()
-        deferred = []
-        reported = set()
+        seen = set()
         certified_user_ids = set()
         for user, program in self._pairs(users, programs):
-            reported.add((user.id, program.id))
+            seen.add((user.id, program.id))
             result = self._process(user, program, dry_run=dry_run)
             if result == RESULT_ENROLLED_CERTIFIED:
                 certified_user_ids.add(user.id)
-            if not dry_run and result in (
-                ProgramCompletionEnrollmentStatus.NOT_COMPLETE,
-                ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS,
-                RESULT_ERROR,
+            elif (
+                result == ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS
+                and user.id in certified_user_ids
+                and ProgramEnrollment.all_objects.filter(
+                    user=user, program=program, created_on__gte=started
+                ).exists()
             ):
-                # Issuing a required program's certificate, earlier or later in
-                # this run, can enroll the learner in this program, even after
-                # this pair failed. Decide what to report once everything has
-                # been processed.
-                deferred.append((user, program, result))
-                continue
+                # A certificate this run issued for a required program has
+                # already enrolled the learner here.
+                result = self._cascade_result(user, program)
             self._report(counts, user, program, result)
 
-        for user, program, first_result in deferred:
-            self._report(
-                counts,
-                user,
-                program,
-                self._deferred_result(user, program, first_result, started),
-            )
-
-        self._report_cascaded(counts, reported, certified_user_ids, started)
+        self._report_cascaded(counts, seen, certified_user_ids, started)
         self._summarize(counts, dry_run=dry_run)
 
-    def _report_cascaded(self, counts, reported, certified_user_ids, started):
+    def _report_cascaded(self, counts, seen, certified_user_ids, started):
         """
         Report the enrollments this run's certificates caused in programs the
         run never looked at, e.g. the parent of a --program.
@@ -240,33 +237,13 @@ class Command(BaseCommand):
             .order_by("user_id", "program_id")
         )
         for enrollment in cascaded:
-            if (enrollment.user_id, enrollment.program_id) not in reported:
+            if (enrollment.user_id, enrollment.program_id) not in seen:
                 self._report(
                     counts,
                     enrollment.user,
                     enrollment.program,
                     self._cascade_result(enrollment.user, enrollment.program),
                 )
-
-    def _deferred_result(self, user, program, first_result, started):
-        """
-        Return what to report for a pair set aside during the run: the cascade
-        outcome if this run's certificates enrolled the learner since.
-        """
-        enrolled_by_this_run = ProgramEnrollment.all_objects.filter(
-            user=user, program=program, created_on__gte=started
-        ).exists()
-        if not enrolled_by_this_run:
-            return first_result
-        cascade_result = self._cascade_result(user, program)
-        # A failed pair is only recovered if the cascade gave the learner the
-        # certificate as well as the enrollment.
-        if (
-            first_result == RESULT_ERROR
-            and cascade_result != RESULT_ENROLLED_BY_CASCADE
-        ):
-            return RESULT_ERROR_THEN_ENROLLED
-        return cascade_result
 
     @staticmethod
     def _cascade_result(user, program):
@@ -286,24 +263,12 @@ class Command(BaseCommand):
         if not counts:
             self.stdout.write("  nothing to check")
 
-        problems = []
         failed = counts[RESULT_ERROR]
         if failed:
-            problems.append(
-                f"{failed} learner and program pair{'s' if failed > 1 else ''} "
+            raise CommandError(
+                f"{failed} learner and program pair{'s' if failed > 1 else ''} "  # noqa: EM102
                 "failed and were rolled back. Run the command again to retry."
             )
-        retained = counts[RESULT_ERROR_THEN_ENROLLED]
-        if retained:
-            # The cascade keeps an enrollment it couldn't issue a certificate
-            # for, so the nightly job, which scans enrollments, can.
-            problems.append(
-                f"{retained} failed and were then enrolled with no certificate. "
-                "A rerun skips them as already enrolled; the nightly "
-                "certificate job issues the certificate."
-            )
-        if problems:
-            raise CommandError(" ".join(problems))
 
     def _fetch_users(self, values):
         users = []
@@ -328,8 +293,11 @@ class Command(BaseCommand):
             raise CommandError(
                 f"Could not find programs with readable_id: {', '.join(sorted(missing))}."  # noqa: EM102
             )
-        # In the order given, without repeats.
-        return [found[readable_id] for readable_id in dict.fromkeys(readable_ids)]
+        # In the order given, without repeats, except that a program comes
+        # after the programs it requires.
+        return _required_first(
+            found[readable_id] for readable_id in dict.fromkeys(readable_ids)
+        )
 
     def _pairs(self, users, programs):
         """Yield each (user, program) to check, from whichever filters were given."""
@@ -358,9 +326,7 @@ class Command(BaseCommand):
             return status
 
         try:
-            # One transaction for both writes: if the certificate can't be
-            # written the enrollment is rolled back too, so a rerun retries the
-            # learner instead of skipping them as already enrolled.
+            # One transaction, so a pair that raises leaves nothing behind.
             with transaction.atomic():
                 status = enroll_in_completed_program(user, program)
                 if status != ProgramCompletionEnrollmentStatus.ELIGIBLE:
@@ -368,8 +334,6 @@ class Command(BaseCommand):
                 certificate, created, skip_reason = (
                     generate_program_certificate_with_result(user, program)
                 )
-                if skip_reason == ProgramCertificateSkipReason.SAVE_FAILED:
-                    raise RuntimeError(skip_reason)  # noqa: TRY301
         except Exception as exc:  # noqa: BLE001
             self.stderr.write(
                 f"{user.email} | {program.readable_id}: {RESULT_ERROR}: "
@@ -377,8 +341,8 @@ class Command(BaseCommand):
             )
             return RESULT_ERROR
         if certificate is None:
-            # e.g. no live certificate page yet: the enrollment stands and the
-            # nightly job issues the certificate later.
+            # No live certificate page yet, or the write failed: the enrollment
+            # stands and the nightly job issues the certificate later.
             return f"{RESULT_ENROLLED_NO_CERTIFICATE}: {skip_reason}"
         return RESULT_ENROLLED_CERTIFIED if created else RESULT_ENROLLED_HAS_CERTIFICATE
 

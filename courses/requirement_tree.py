@@ -1,7 +1,7 @@
 """Validation and evaluation of a program's requirement tree."""
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 
 from mitol.common.utils.queryset import is_prefetched
@@ -258,15 +258,15 @@ def validate_requirement_tree(  # noqa: C901
     return errors
 
 
-def programs_requiring(program_id: int) -> dict[int, str]:
+def program_ids_requiring(program_ids: Iterable[int]) -> set[int]:
     """
-    Return the title, by id, of every program whose saved tree requires the
-    given program, directly or through other required programs.
+    Return the id of every program whose saved tree requires any of the given
+    programs, directly or through other required programs.
 
-    Costs one query per level of required programs, plus one for the titles.
+    Costs one query per level of required programs.
     """
     found = set()
-    frontier = {program_id}
+    frontier = set(program_ids)
     while frontier:
         frontier = (
             set(
@@ -278,7 +278,21 @@ def programs_requiring(program_id: int) -> dict[int, str]:
             - found
         )
         found |= frontier
-    return dict(Program.objects.filter(id__in=found).values_list("id", "title"))
+    return found
+
+
+def programs_requiring(program_id: int) -> dict[int, str]:
+    """
+    Return the title, by id, of every program whose saved tree requires the
+    given program, directly or through other required programs.
+
+    Costs one query per level of required programs, plus one for the titles.
+    """
+    return dict(
+        Program.objects.filter(id__in=program_ids_requiring([program_id])).values_list(
+            "id", "title"
+        )
+    )
 
 
 def _requirement_nodes(program: Program) -> list[ProgramRequirement]:
