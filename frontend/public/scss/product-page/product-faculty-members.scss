@@ -43,18 +43,11 @@
         margin: 0;
         display: flow-root;
 
-        button {
+        .name {
           font-size: 16px;
           font-weight: 700;
           line-height: normal;
-          border: 0;
-          background-color: white;
           padding: 0 0 8px 0;
-          text-align: left;
-
-          &:hover {
-          color: $brand-button-bg;
-          }
         }
 
         .title {

@@ -3,7 +3,6 @@
 
 {% load static wagtail_img_src feature_img_src %}
 {% load wagtailcore_tags wagtailembeds_tags wagtailmetadata_tags %}
-{% load expand %}
 {% load videojs %}
 {% load course_list %}
 
@@ -100,7 +99,7 @@
               </nav>
           <div class="scroll-spy-content">
             {% if page.about %}<section class="about-this-class about-richtext-container" id="about-this-class">
-              {{ page.about | richtext | expand }}
+              {{ page.about | richtext }}
             </section>{% endif %}
 
             {% if page.is_program_page %}
@@ -138,12 +137,10 @@
                   {% for member in instructors %}
                     <li class="member-card-container">
                       <div class="member-card highlight-card">
-                        <img tabindex="0" src="{% feature_img_src member.feature_image %}" alt="Featured image for {{ member.instructor_name }}" data-instructor-id="{{ member.id }}">
+                        <img src="{% feature_img_src member.feature_image %}" alt="Featured image for {{ member.instructor_name }}">
                         <div class="member-info">
                           <div role="heading" aria-level="3">
-                            <button id="instructor-name-{{ member.id }}" data-instructor-id="{{ member.id }}" class="name instructor-name" role="button" tabindex="0">
-                              {{ member.instructor_name }}
-                            </button>
+                            <div class="name">{{ member.instructor_name }}</div>
                             {% if member.instructor_title %}<div class="title">{{ member.instructor_title }}</div>{% endif %}
                           </div>
                           <div class="description">{{ member.instructor_bio_short|safe }}</div>
@@ -180,51 +177,6 @@
             </div>
 
         </div>
-
-        {% if instructors %}
-        {% for member in instructors %}
-        <div class="modal instructor-modal" tabindex="-1" id="instructor-modal-{{ member.id }}" data-keyboard="true">
-          <div class="modal-dialog modal-dialog-centered">
-            <div class="modal-content">
-              <div class="modal-header">
-                <h5 class="modal-title">{{ member.instructor_name }}</h5>
-                <button type="button" class="close" data-close-instructor-id="{{ member.id }}" aria-label="Close">
-                  <span aria-hidden="true">
-                      <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none">
-<path fill-rule="evenodd" clip-rule="evenodd" d="M5 4.1239L8.94245 0.181446C9.18438 -0.0604821 9.57662 -0.0604821 9.81855 0.181446C10.0605 0.423375 10.0605 0.815619 9.81855 1.05755L5.8761 5L9.81855 8.94245C10.0605 9.18438 10.0605 9.57662 9.81855 9.81855C9.57662 10.0605 9.18438 10.0605 8.94245 9.81855L5 5.8761L1.05755 9.81855C0.815619 10.0605 0.423375 10.0605 0.181446 9.81855C-0.0604821 9.57662 -0.0604821 9.18438 0.181446 8.94245L4.1239 5L0.181446 1.05755C-0.0604821 0.815619 -0.0604821 0.423375 0.181446 0.181446C0.423375 -0.0604821 0.815619 -0.0604821 1.05755 0.181446L5 4.1239Z" fill="#03152D"/>
-</svg>
-                  </span>
-                </button>
-              </div>
-              <div class="modal-body">
-                <div class="row d-flex">
-                  <div class="col col-instructor-photo">
-                    <img class="img-thumbnail" src="{% feature_img_src member.feature_image %}" alt="Photo for {{member.instructor_name}}" />
-                  </div>
-                  <div class="col col-instructor-title flex-grow-1">
-                    <h2>{{member.instructor_name}}</h2>
-                    {% if member.instructor_title %}<h3>{{member.instructor_title}}</h3>{% endif %}
-
-                    <p>{{member.instructor_bio_short|safe}}</p>
-                  </div>
-                </div>
-                <div class="row row-instructor-body">
-                  <div class="col">
-                    {% if member.instructor_bio_long %}
-                      {{ member.instructor_bio_long|safe }}
-                    {% endif %}
-                    {% if not member.instructor_bio_long %}
-                      {{ member.instructor_bio_short|safe}}
-                    {% endif %}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-        {% endfor %}
-        {% endif %}
-
       </div>
       </div>
     </section>
