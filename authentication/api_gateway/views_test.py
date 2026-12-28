@@ -14,16 +14,33 @@ pytestmark = [
 ]
 
 
+AUTHORIZE_URL = "/oauth2/authorize/?client_id=abc&response_type=code"
+
+
+def _user_without_edx_account(openedx_user=None):
+    """Create a user with no Open edX account, or one that is incomplete"""
+    user = UserFactory.create()
+    user.openedx_users.all().delete()
+    if openedx_user:
+        OpenEdxUser.objects.create(
+            user=user,
+            edx_username=None if openedx_user == "no_username" else "a-username",
+            has_been_synced=False,
+        )
+    return user
+
+
 @pytest.mark.parametrize(
-    "next_url", ["/dashboard", "http://openedx.odl.local/courses/abc"]
+    "next_url",
+    ["/dashboard", "http://openedx.odl.local/courses/abc", AUTHORIZE_URL],
 )
 @pytest.mark.parametrize("query", ["", "&skip_onboarding=0", "&skip_onboarding=1"])
 def test_custom_login_view_redirects_to_next(mocker, settings, client, next_url, query):
     """
-    GatewayLoginView sends every signed-in user straight to `next`, including
-    one who never saw the removed onboarding pages and has no enrollments
+    GatewayLoginView sends every signed-in user straight to `next`, and leaves
+    Open edX alone for a user who already has an account there
     """
-    mock_create_user = mocker.patch("authentication.api_gateway.views.create_user")
+    mock_create = mocker.patch("authentication.api_gateway.views.create_edx_user")
     settings.ALLOWED_REDIRECT_HOSTS.append("openedx.odl.local")
     client.force_login(UserFactory.create())
 
@@ -33,8 +50,7 @@ def test_custom_login_view_redirects_to_next(mocker, settings, client, next_url,
 
     assert response.status_code == 302
     assert response.url == next_url
-    # The user already has an Open edX account
-    mock_create_user.assert_not_called()
+    mock_create.assert_not_called()
 
 
 @pytest.mark.parametrize("openedx_user", [None, "no_username", "not_synced"])
@@ -43,40 +59,52 @@ def test_custom_login_view_creates_missing_edx_user(
     mocker, client, openedx_user, edx_fails
 ):
     """
-    A user with no Open edX account gets one before the redirect, so that
-    signing in to Open edX from here works. A failure to create it does not
-    block the login.
+    A user who is signing in to Open edX and has no account there gets one
+    before the redirect. A failure to create it does not block the login.
     """
-    mock_create_user = mocker.patch(
-        "authentication.api_gateway.views.create_user",
+    mock_create = mocker.patch(
+        "authentication.api_gateway.views.create_edx_user",
         side_effect=Exception("edX is down") if edx_fails else None,
     )
-    user = UserFactory.create()
-    user.openedx_users.all().delete()
-    if openedx_user:
-        OpenEdxUser.objects.create(
-            user=user,
-            edx_username=None if openedx_user == "no_username" else "a-username",
-            has_been_synced=False,
-        )
+    user = _user_without_edx_account(openedx_user)
     client.force_login(user)
 
-    response = client.get(f"{reverse('gateway-login')}?{urlencode({'next': '/a'})}")
+    response = client.get(
+        f"{reverse('gateway-login')}?{urlencode({'next': AUTHORIZE_URL})}"
+    )
 
-    mock_create_user.assert_called_once_with(user)
+    mock_create.assert_called_once_with(user)
     assert response.status_code == 302
-    assert response.url == "/a"
+    assert response.url == AUTHORIZE_URL
 
 
-def test_custom_login_view_anonymous(mocker, client):
-    """An anonymous request is redirected without touching Open edX"""
-    mock_create_user = mocker.patch("authentication.api_gateway.views.create_user")
+@pytest.mark.parametrize(
+    ("method", "signed_in", "next_url"),
+    [
+        # Any login that is not an Open edX sign-in must not wait on Open edX
+        ("get", True, "/dashboard"),
+        ("get", True, "/cms/"),
+        ("get", True, "/dashboard?next=/oauth2/authorize/"),
+        # A prefetch or link check
+        ("head", True, AUTHORIZE_URL),
+        ("get", False, AUTHORIZE_URL),
+    ],
+)
+def test_custom_login_view_leaves_edx_alone(
+    mocker, client, method, signed_in, next_url
+):
+    """Only a GET by a signed-in user on the way to Open edX creates an account"""
+    mock_create = mocker.patch("authentication.api_gateway.views.create_edx_user")
+    if signed_in:
+        client.force_login(_user_without_edx_account())
 
-    response = client.get(f"{reverse('gateway-login')}?{urlencode({'next': '/a'})}")
+    response = getattr(client, method)(
+        f"{reverse('gateway-login')}?{urlencode({'next': next_url})}"
+    )
 
-    mock_create_user.assert_not_called()
+    mock_create.assert_not_called()
     assert response.status_code == 302
-    assert response.url == "/a"
+    assert response.url == next_url
 
 
 @pytest.mark.parametrize(

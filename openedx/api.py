@@ -371,7 +371,11 @@ def _create_edx_user_request(open_edx_user, user, access_token):  # noqa: C901, 
 
             user_data = _build_user_data(user, current_username, access_token)
 
-            resp = req_session.post(edx_url(OPENEDX_REGISTER_USER_PATH), data=user_data)
+            resp = req_session.post(
+                edx_url(OPENEDX_REGISTER_USER_PATH),
+                data=user_data,
+                timeout=settings.EDX_API_CLIENT_TIMEOUT,
+            )
 
             if resp.status_code == status.HTTP_200_OK:
                 open_edx_user.has_been_synced = True
