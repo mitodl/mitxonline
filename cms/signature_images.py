@@ -80,7 +80,7 @@ def move_signature_image(image):
     Move the image's file under SIGNATURE_PREFIX and drop its renditions.
 
     The old file is deleted last, once the copy is verified and the new path is
-    committed, because deletes from the production bucket are permanent. Call
+    committed, because a deleted file may not be recoverable. Call
     this outside a transaction.
 
     Raises:
@@ -134,6 +134,11 @@ def move_signature_image(image):
 
 def protect_signature_image(image):
     """Move a signature image to SIGNATURE_PREFIX unless it's there or can't be moved."""
+    # The caller may have loaded the image before another save moved it.
+    try:
+        image.refresh_from_db(fields=["file"])
+    except Image.DoesNotExist:
+        return
     if image.file.name.startswith(SIGNATURE_PREFIX):
         return
     if is_feature_image(image):

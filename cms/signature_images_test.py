@@ -95,6 +95,26 @@ def test_saving_signatory_moves_image(django_capture_on_commit_callbacks):
     )
 
 
+def test_stale_instance_does_not_move_again(django_capture_on_commit_callbacks):
+    """A signatory holding the image as it was before a move should save cleanly"""
+    image = ImageFactory.create()
+    stale_image = get_image_model().objects.get(pk=image.pk)
+    with django_capture_on_commit_callbacks(execute=True):
+        signatory = SignatoryPageFactory.create(signature_image=image)
+    moved_name = _file_name(image)
+
+    signatory.signature_image = stale_image
+    with django_capture_on_commit_callbacks() as callbacks:
+        signatory.save()
+    # Run outside the capture: a robust callback would only log a failure.
+    for callback in callbacks:
+        callback()
+
+    assert _file_name(image) == moved_name
+    assert stale_image.file.name == moved_name
+    assert _signature_files() == [moved_name.rsplit("/", 1)[-1]]
+
+
 def test_draft_signature_moves_image(django_capture_on_commit_callbacks):
     """An image that only a draft uses should move too"""
     signatory = SignatoryPageFactory.create()
