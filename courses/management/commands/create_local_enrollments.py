@@ -23,7 +23,7 @@ class Command(BaseCommand):
             "--runs",
             nargs="*",
             type=str,
-            help="list of courseware_ids e.g. --runs course-v1:edX+E2E-101+course course-v1:edX+DemoX+Demo_Course",
+            help="list of courseware_ids e.g. --runs course-v1:edX+E2E-101+course course-v1:OpenedX+DemoX+DemoCourse",
             required=True,
         )
 

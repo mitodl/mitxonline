@@ -74,7 +74,7 @@ def assert_courseware_seeded():
     )
 
     for readable_id, run_id, department in [
-        ("course-v1:edX+DemoX", "course-v1:edX+DemoX+Demo_Course", "Science"),
+        ("course-v1:OpenedX+DemoX", "course-v1:OpenedX+DemoX+DemoCourse", "Science"),
         ("course-v1:edX+E2E-101", "course-v1:edX+E2E-101+course", "Math"),
     ]:
         course = Course.objects.get(readable_id=readable_id)
@@ -92,7 +92,7 @@ def assert_courseware_seeded():
         assert [product.price for product in run.products.all()] == [999]
 
     assert [course.readable_id for course in program.required_courses] == [
-        "course-v1:edX+DemoX"
+        "course-v1:OpenedX+DemoX"
     ]
 
 
@@ -116,7 +116,7 @@ def test_seed_again_creates_nothing():
 
     assert counts() == seeded
     assert f"Program {PROGRAM_ID} exists" in output
-    assert "Course course-v1:edX+DemoX exists" in output
+    assert "Course course-v1:OpenedX+DemoX exists" in output
     assert "Course course-v1:edX+E2E-101 exists" in output
     assert "Created user" not in output
 
