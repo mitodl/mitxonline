@@ -30,6 +30,7 @@ from courses.signals import (
 )
 from ecommerce.api import _get_verified_program_course_run_product_and_discount
 from ecommerce.exceptions import VerifiedProgramNoEnrollmentError
+from main import features
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
 
 pytestmark = pytest.mark.django_db
@@ -143,11 +144,12 @@ def test_generate_program_certificate_not_called(
 
 
 @pytest.fixture
-def completion_hooks(mocker):
+def completion_hooks(mocker, settings):
     """
-    Run on_commit callbacks at once, and stub out the calls certificate
-    issuance makes to other services.
+    Turn on enrollment at program completion, run on_commit callbacks at once,
+    and stub out the calls certificate issuance makes to other services.
     """
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = True
     mocker.patch(
         "courses.signals.transaction.on_commit",
         side_effect=lambda callback, **_: callback(),
@@ -195,6 +197,28 @@ def test_last_course_certificate_creates_audit_enrollment_and_certificate(
     assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
     assert _has_program_certificate(user, program)
     completion_hooks.assert_not_called()
+
+
+@pytest.mark.usefixtures("completion_hooks")
+def test_completion_enrollment_is_off_without_the_feature_flag(settings):
+    """
+    With the flag off, completing a program creates no enrollment or
+    certificate for a learner who isn't enrolled in it, and still certifies a
+    learner who is.
+    """
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = False
+    course = CourseFactory.create()
+    program = ProgramFactory.create()
+    program.add_requirement(course)
+    unenrolled, enrolled = UserFactory.create_batch(2)
+    ProgramEnrollmentFactory.create(user=enrolled, program=program)
+
+    for user in (unenrolled, enrolled):
+        _earn_course_certificate(user, course)
+
+    assert not ProgramEnrollment.all_objects.filter(user=unenrolled).exists()
+    assert not _has_program_certificate(unenrolled, program)
+    assert _has_program_certificate(enrolled, program)
 
 
 def test_shared_course_enrolls_only_in_completed_program(completion_hooks):
