@@ -64,6 +64,14 @@ def account_settings(request, **kwargs):  # noqa: ARG001
     return learn_redirect(request, f"{settings.MIT_LEARN_DASHBOARD_URL}/settings")
 
 
+def profile(request, **kwargs):  # noqa: ARG001
+    """
+    Permanently redirect to the MIT Learn profile, which replaced the legacy
+    MITx Online profile page.
+    """
+    return learn_redirect(request, settings.MIT_LEARN_PROFILE_URL)
+
+
 @never_cache
 def refine(request, **kwargs):  # noqa: ARG001
     """
