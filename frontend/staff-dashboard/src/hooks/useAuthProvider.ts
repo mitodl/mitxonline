@@ -35,9 +35,10 @@ export function useAuthProvider(): AuthProvider {
       }
 
       // The API answers 403 both to an expired session and to a signed-in user
-      // who isn't allowed, so ask which one this is.
+      // who isn't allowed, so ask which one this is. users/me answers anonymous
+      // visitors with a 200, so a failed check doesn't mean the session expired.
       const profile = await http.get('v0/users/me').catch(() => null);
-      if (profile && !profile.data.is_authenticated) {
+      if (profile?.data?.is_authenticated === false) {
         // Redirecting would discard an unsaved form, so sign in on another tab.
         notification.warning({
           key: "session-expired",
