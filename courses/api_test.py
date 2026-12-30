@@ -7503,12 +7503,13 @@ def test_generate_program_certificates_on_completion_isolates_failures(
 
 
 def test_generate_program_certificates_on_completion_keeps_enrollment_without_certificate(
-    user, mocker
+    user, mocker, settings
 ):
     """
     An enrollment whose certificate fails to save is kept: the nightly
     certificate job only finds enrolled learners, so it can issue it later.
     """
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = True
     program = _completed_program(user)
     mocker.patch(
         "courses.api.ProgramCertificate.all_objects.get_or_create",
