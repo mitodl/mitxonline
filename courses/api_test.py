@@ -7472,8 +7472,11 @@ def test_enroll_in_completed_program_keeps_concurrently_created_enrollment(
     assert enrollment.enrollment_mode == PROGRAM_ENROLLMENT_UPGRADE_MODE
 
 
-def test_generate_program_certificates_on_completion_isolates_failures(user, mocker):
+def test_generate_program_certificates_on_completion_isolates_failures(
+    user, mocker, settings
+):
     """A program that raises is logged and skipped; the others are still processed."""
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = True
     mocker.patch("hubspot_sync.task_helpers.sync_hubspot_user")
     mocker.patch("courses.api.create_verifiable_credential")
     failing_program = _completed_program(user)

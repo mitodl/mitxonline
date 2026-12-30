@@ -2702,7 +2702,8 @@ def generate_program_certificates_on_completion(user, programs):
     Issue program certificates for programs the learner may have just completed.
 
     A learner who completed a program without enrolling in it first gets an
-    audit enrollment (enroll_in_completed_program). Then every program the
+    audit enrollment (enroll_in_completed_program), when the
+    PROGRAM_COMPLETION_ENROLLMENT feature flag is on. Then every program the
     learner has an active enrollment in gets generate_program_certificate.
 
     Each program is handled on its own, so one failure doesn't stop the rest:
@@ -2720,11 +2721,13 @@ def generate_program_certificates_on_completion(user, programs):
         list of (ProgramCertificate or None, bool): generate_program_certificate's
         result for each program the learner is actively enrolled in.
     """
+    enroll_on_completion = is_enabled(features.PROGRAM_COMPLETION_ENROLLMENT)
     results = []
     for program in programs:
         try:
             with transaction.atomic():
-                enroll_in_completed_program(user, program)
+                if enroll_on_completion:
+                    enroll_in_completed_program(user, program)
                 if program.enrollments.filter(user=user, active=True).exists():
                     results.append(generate_program_certificate(user, program))
         except Exception:  # noqa: PERF203
