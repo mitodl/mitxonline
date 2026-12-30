@@ -9,7 +9,9 @@ from django.core.management.base import CommandError
 from courses.api import (
     ProgramCertificateResult,
     ProgramCertificateSkipReason,
+    enroll_in_completed_program,
     generate_program_certificate_with_result,
+    get_program_completion_enrollment_status,
 )
 from courses.constants import (
     ENROLL_CHANGE_STATUS_UNENROLLED,
@@ -20,19 +22,27 @@ from courses.factories import (
     CourseRunCertificateFactory,
     CourseRunEnrollmentFactory,
     CourseRunFactory,
+    CourseRunGradeFactory,
     ProgramCertificateFactory,
     ProgramEnrollmentFactory,
     ProgramFactory,
 )
 from courses.management.commands.create_completed_program_enrollments import (
+    RESULT_CERTIFIED_BY_CASCADE,
     RESULT_ENROLLED_BY_CASCADE,
     RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE,
     RESULT_ENROLLED_CERTIFIED,
     RESULT_ENROLLED_HAS_CERTIFICATE,
     RESULT_ENROLLED_NO_CERTIFICATE,
+    RESULT_ENROLLED_REVOKED,
+    RESULT_INACTIVE_USER,
     RESULT_WOULD_ENROLL,
+    RESULT_WOULD_ENROLL_HAS_CERTIFICATE,
+    RESULT_WOULD_ENROLL_NO_CERTIFICATE,
+    RESULT_WOULD_ENROLL_REVOKED,
 )
 from courses.models import (
+    EnrollmentMode,
     ProgramCertificate,
     ProgramEnrollment,
     ProgramEnrollmentAudit,
@@ -86,6 +96,22 @@ def _run(*args):
     out = StringIO()
     call_command(COMMAND, *args, stdout=out, stderr=out)
     return out.getvalue()
+
+
+def _run_cascades(mocker):
+    """
+    Run on_commit callbacks at once from here on, as they do for the command
+    when it isn't inside a test transaction.
+    """
+    mocker.patch(
+        "courses.signals.transaction.on_commit",
+        side_effect=lambda callback, **_: callback(),
+    )
+
+
+def _line(user, program, result):
+    """The whole line the command prints for a learner and program."""
+    return f"{user.email} | {program.readable_id}: {result}"
 
 
 def _state():
@@ -281,12 +307,7 @@ def test_parent_program_completed_by_a_required_programs_certificate(mocker):
     parent.add_program_requirement(child)
     user = UserFactory.create()
     _pass_course(user, course)
-    # From here on, run on_commit callbacks at once, as the command does when
-    # it isn't inside a test transaction.
-    mocker.patch(
-        "courses.signals.transaction.on_commit",
-        side_effect=lambda callback, **_: callback(),
-    )
+    _run_cascades(mocker)
 
     output = _run("--program", parent.readable_id, "--program", child.readable_id)
 
@@ -294,9 +315,7 @@ def test_parent_program_completed_by_a_required_programs_certificate(mocker):
         assert ProgramEnrollment.objects.filter(user=user, program=program).exists()
         assert ProgramCertificate.objects.filter(user=user, program=program).exists()
     assert f"{user.email} | {child.readable_id}: {RESULT_ENROLLED_CERTIFIED}" in output
-    assert (
-        f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_BY_CASCADE}" in output
-    )
+    assert _line(user, parent, RESULT_ENROLLED_BY_CASCADE) in output.splitlines()
 
 
 @pytest.mark.parametrize("filter_by", ["user", "program"])
@@ -393,18 +412,13 @@ def test_cascade_enrollment_outside_the_program_filter_is_reported(mocker):
     parent.add_program_requirement(child)
     user = UserFactory.create()
     _pass_course(user, course)
-    mocker.patch(
-        "courses.signals.transaction.on_commit",
-        side_effect=lambda callback, **_: callback(),
-    )
+    _run_cascades(mocker)
 
     output = _run("--program", child.readable_id)
 
     assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
-    assert (
-        f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_BY_CASCADE}" in output
-    )
-    assert f"1  {RESULT_ENROLLED_BY_CASCADE}" in output
+    assert _line(user, parent, RESULT_ENROLLED_BY_CASCADE) in output.splitlines()
+    assert f"  1  {RESULT_ENROLLED_BY_CASCADE}" in output.splitlines()
 
 
 def test_user_with_parent_and_child_program_certificates():
@@ -438,10 +452,7 @@ def test_requiring_program_is_processed_after_the_program_it_requires(mocker):
     parent.add_program_requirement(child)
     user = UserFactory.create()
     _pass_course(user, course)
-    mocker.patch(
-        "courses.signals.transaction.on_commit",
-        side_effect=lambda callback, **_: callback(),
-    )
+    _run_cascades(mocker)
 
     output = _run("--program", parent.readable_id, "--program", child.readable_id)
 
@@ -449,9 +460,7 @@ def test_requiring_program_is_processed_after_the_program_it_requires(mocker):
         f"| {parent.readable_id}:"
     )
     assert output.count(f"{user.email} | {parent.readable_id}:") == 1
-    assert (
-        f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_BY_CASCADE}" in output
-    )
+    assert _line(user, parent, RESULT_ENROLLED_BY_CASCADE) in output.splitlines()
 
 
 @pytest.mark.parametrize("filter_by", ["user", "program"])
@@ -468,10 +477,7 @@ def test_requiring_program_is_enrolled_directly_without_the_feature_flag(
     parent.add_program_requirement(child)
     user = UserFactory.create()
     _pass_course(user, course)
-    mocker.patch(
-        "courses.signals.transaction.on_commit",
-        side_effect=lambda callback, **_: callback(),
-    )
+    _run_cascades(mocker)
     args = (
         ("--user", user.email)
         if filter_by == "user"
@@ -495,18 +501,15 @@ def test_cascade_enrollment_without_certificate_is_reported_as_such(mocker):
     parent.page.certificate_page.delete()
     user = UserFactory.create()
     _pass_course(user, course)
-    mocker.patch(
-        "courses.signals.transaction.on_commit",
-        side_effect=lambda callback, **_: callback(),
-    )
+    _run_cascades(mocker)
 
     output = _run("--program", child.readable_id)
 
     assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
     assert not ProgramCertificate.all_objects.filter(program=parent).exists()
     assert (
-        f"{user.email} | {parent.readable_id}: "
-        f"{RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE}" in output
+        _line(user, parent, RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE)
+        in output.splitlines()
     )
 
 
@@ -534,15 +537,237 @@ def test_cascade_enrollment_with_revoked_certificate_is_not_reported_as_certifie
     user = UserFactory.create()
     _pass_course(user, course)
     ProgramCertificateFactory.create(user=user, program=parent, is_revoked=True)
-    mocker.patch(
-        "courses.signals.transaction.on_commit",
-        side_effect=lambda callback, **_: callback(),
-    )
+    _run_cascades(mocker)
 
     output = _run("--program", child.readable_id)
 
     assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
     assert (
-        f"{user.email} | {parent.readable_id}: "
-        f"{RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE}" in output
+        _line(user, parent, RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE)
+        in output.splitlines()
     )
+
+
+def test_failed_cascade_is_reported(mocker):
+    """
+    A learner the cascade failed to enroll in a requiring program is reported
+    as failed, and the command exits with an error.
+    """
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    _run_cascades(mocker)
+    # Only the cascade looks this name up in courses.api
+    mocker.patch(
+        "courses.api.enroll_in_completed_program", side_effect=RuntimeError("boom")
+    )
+    out = StringIO()
+
+    with pytest.raises(CommandError, match="1 learner and program pair failed"):
+        call_command(COMMAND, "--program", child.readable_id, stdout=out, stderr=out)
+
+    lines = out.getvalue().splitlines()
+    assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in lines
+    (failure,) = [line for line in lines if f"| {parent.readable_id}:" in line]
+    assert failure.startswith(_line(user, parent, "failed: "))
+    assert failure.endswith(f"--program={parent.readable_id}")
+    assert "  1  failed" in lines
+
+
+def test_requiring_program_left_out_with_the_flag_off_is_not_a_failure(
+    mocker, settings
+):
+    """With the flag off the cascade enrolls no one, so there is nothing to report."""
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = False
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    _run_cascades(mocker)
+
+    output = _run("--program", child.readable_id)
+
+    assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in output.splitlines()
+    assert parent.readable_id not in output
+
+
+@pytest.mark.parametrize("parent_in_filter", [True, False])
+def test_certificate_issued_by_the_cascade_is_reported(mocker, parent_in_filter):
+    """A learner already enrolled in the requiring program can get its certificate."""
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    ProgramEnrollmentFactory.create(user=user, program=parent)
+    _run_cascades(mocker)
+    args = ["--program", child.readable_id]
+    if parent_in_filter:
+        args += ["--program", parent.readable_id]
+
+    output = _run(*args)
+
+    assert ProgramCertificate.objects.filter(user=user, program=parent).exists()
+    assert _line(user, parent, RESULT_CERTIFIED_BY_CASCADE) in output.splitlines()
+
+
+def test_earlier_enrollment_in_a_requiring_program_is_not_reported(mocker):
+    """A requiring program the learner already finished is not this run's doing."""
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    ProgramEnrollmentFactory.create(user=user, program=parent)
+    ProgramCertificateFactory.create(user=user, program=parent)
+    _run_cascades(mocker)
+
+    output = _run("--program", child.readable_id)
+
+    assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in output.splitlines()
+    assert parent.readable_id not in output
+
+
+@pytest.mark.parametrize(
+    ("certificate", "has_page", "previewed", "result"),
+    [
+        (None, True, RESULT_WOULD_ENROLL, RESULT_ENROLLED_CERTIFIED),
+        (
+            None,
+            False,
+            f"{RESULT_WOULD_ENROLL_NO_CERTIFICATE}: "
+            f"{ProgramCertificateSkipReason.NO_CERTIFICATE_PAGE}",
+            f"{RESULT_ENROLLED_NO_CERTIFICATE}: "
+            f"{ProgramCertificateSkipReason.NO_CERTIFICATE_PAGE}",
+        ),
+        (
+            {"is_revoked": False},
+            True,
+            RESULT_WOULD_ENROLL_HAS_CERTIFICATE,
+            RESULT_ENROLLED_HAS_CERTIFICATE,
+        ),
+        (
+            {"is_revoked": True},
+            True,
+            RESULT_WOULD_ENROLL_REVOKED,
+            RESULT_ENROLLED_REVOKED,
+        ),
+    ],
+)
+def test_dry_run_matches_the_real_run(certificate, has_page, previewed, result):
+    """--dry-run says what the real run then does about the certificate."""
+    program, (course,) = _program()
+    user = UserFactory.create()
+    _pass_course(user, course)
+    if certificate is not None:
+        ProgramCertificateFactory.create(user=user, program=program, **certificate)
+    if not has_page:
+        program.page.certificate_page.delete()
+
+    dry_run = _run("--program", program.readable_id, "--dry-run")
+    real_run = _run("--program", program.readable_id)
+
+    assert _line(user, program, previewed) in dry_run.splitlines()
+    assert _line(user, program, result) in real_run.splitlines()
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_error_is_logged_and_the_rest_are_processed(mocker, dry_run):
+    """One pair that raises is logged, and the others are still reported."""
+    program, (course,) = _program()
+    failing_user, user = sorted(UserFactory.create_batch(2), key=lambda u: u.id)
+    for learner in (failing_user, user):
+        _pass_course(learner, course)
+    module = "courses.management.commands.create_completed_program_enrollments"
+    name, real = (
+        (
+            "get_program_completion_enrollment_status",
+            get_program_completion_enrollment_status,
+        )
+        if dry_run
+        else ("enroll_in_completed_program", enroll_in_completed_program)
+    )
+
+    def _raise_for_one(user_, program_):
+        if user_ == failing_user:
+            raise RuntimeError("boom")  # noqa: EM101
+        return real(user_, program_)
+
+    mocker.patch(f"{module}.{name}", side_effect=_raise_for_one)
+    log_mock = mocker.patch(f"{module}.log")
+    out = StringIO()
+
+    with pytest.raises(CommandError, match="1 learner and program pair failed"):
+        call_command(
+            COMMAND,
+            "--program",
+            program.readable_id,
+            dry_run=dry_run,
+            stdout=out,
+            stderr=out,
+        )
+
+    lines = out.getvalue().splitlines()
+    assert _line(failing_user, program, "failed: RuntimeError: boom") in lines
+    expected = RESULT_WOULD_ENROLL if dry_run else RESULT_ENROLLED_CERTIFIED
+    assert _line(user, program, expected) in lines
+    log_mock.exception.assert_called_once()
+
+
+@pytest.mark.parametrize("filter_by", ["user", "program"])
+def test_deactivated_learner_is_skipped(filter_by):
+    """A deactivated learner, such as a retired one, gets nothing."""
+    program, (course,) = _program()
+    user = UserFactory.create(is_active=False)
+    _pass_course(user, course)
+    value = user.email if filter_by == "user" else program.readable_id
+
+    output = _run(f"--{filter_by}", value)
+
+    assert _line(user, program, RESULT_INACTIVE_USER) in output.splitlines()
+    assert not ProgramEnrollment.all_objects.exists()
+
+
+@pytest.mark.parametrize("filter_by", ["user", "program"])
+def test_learner_with_only_grades_in_a_required_program_is_found(filter_by):
+    """
+    A passing grade in an audit-only run counts, and so does a course that only
+    a required program contains.
+    """
+    audit_mode = EnrollmentMode.objects.get(mode_slug=EDX_ENROLLMENT_AUDIT_MODE)
+    child, (course,) = _program(enrollment_modes=[audit_mode])
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    run = CourseRunFactory.create(course=course, enrollment_modes=[audit_mode])
+    CourseRunEnrollmentFactory.create(user=user, run=run)
+    CourseRunGradeFactory.create(user=user, course_run=run, passed=True)
+    value = user.email if filter_by == "user" else parent.readable_id
+
+    output = _run(f"--{filter_by}", value)
+
+    assert _line(user, parent, RESULT_ENROLLED_CERTIFIED) in output.splitlines()
+
+
+def test_user_filter_processes_required_programs_first(mocker):
+    """
+    --user alone also takes a required program before the program requiring it,
+    even when the learner passed a course of each and the latter is older.
+    """
+    parent, (parent_course,) = _program()
+    child, (child_course,) = _program()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    for course in (parent_course, child_course):
+        _pass_course(user, course)
+    _run_cascades(mocker)
+
+    lines = _run("--user", user.email).splitlines()
+
+    assert lines[:2] == [
+        _line(user, child, RESULT_ENROLLED_CERTIFIED),
+        _line(user, parent, RESULT_ENROLLED_BY_CASCADE),
+    ]

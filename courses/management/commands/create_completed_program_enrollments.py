@@ -29,21 +29,29 @@ when the program is outside --program. This check only enrolls learners while
 the PROGRAM_COMPLETION_ENROLLMENT feature flag is on. With it off, name the
 requiring programs with --program too, or use --user alone, which covers them.
 
+The flag doesn't stop this command: running it is a decision to enroll the
+learners it finds. Deactivated learners are skipped.
+
 An enrollment is kept when its certificate isn't issued (no live certificate
 page, or the write failed): the nightly certificate job issues it later. A
 learner and program pair that raises is rolled back, reported as failed, and
 makes the command exit with an error once the rest have been processed. Run it
-again to retry.
+again to retry. A learner left out of a requiring program outside --program,
+because that check failed, is reported as failed too: retry that one with
+--program for the requiring program.
 """
 
+import logging
 from collections import Counter
 
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from mitol.common.utils.datetime import now_in_utc
+from mitol.olposthog.features import is_enabled
 
 from courses.api import (
+    ProgramCertificateSkipReason,
     ProgramCompletionEnrollmentStatus,
     enroll_in_completed_program,
     generate_program_certificate_with_result,
@@ -59,20 +67,32 @@ from courses.models import (
     ProgramCertificate,
     ProgramEnrollment,
 )
+from main import features
 from openedx.constants import EDX_ENROLLMENT_VERIFIED_MODE
 from users.api import fetch_user
 
+log = logging.getLogger(__name__)
 User = get_user_model()
 
+RESULT_INACTIVE_USER = "skipped, the learner's account is deactivated"
 RESULT_WOULD_ENROLL = "would get an enrollment and a certificate"
+RESULT_WOULD_ENROLL_HAS_CERTIFICATE = (
+    "would get an enrollment, already has a certificate"
+)
+RESULT_WOULD_ENROLL_REVOKED = "would get an enrollment, has a revoked certificate"
+RESULT_WOULD_ENROLL_NO_CERTIFICATE = "would get an enrollment, no certificate"
 RESULT_ENROLLED_CERTIFIED = "enrolled, certificate created"
 RESULT_ENROLLED_HAS_CERTIFICATE = "enrolled, already had a certificate"
+RESULT_ENROLLED_REVOKED = "enrolled, has a revoked certificate"
 RESULT_ENROLLED_NO_CERTIFICATE = "enrolled, no certificate"
 RESULT_ENROLLED_BY_CASCADE = (
     "enrolled after a required program's certificate was issued"
 )
 RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE = (
     f"{RESULT_ENROLLED_BY_CASCADE}, no certificate yet"
+)
+RESULT_CERTIFIED_BY_CASCADE = (
+    "already enrolled, certificate created after a required program's certificate"
 )
 RESULT_ERROR = "failed"
 
@@ -88,19 +108,21 @@ def _required_first(programs):
     )
 
 
-def _passed_courses(user=None):
+def _passing_records():
     """
-    Return the courses with an unrevoked certificate, or a passing grade in a
-    run that doesn't offer the verified mode - what can count toward a
-    program certificate - for the user, or for anyone.
+    Return what can count toward a program certificate: the unrevoked course
+    certificates, and the passing grades in runs without the verified mode.
     """
     certificates = CourseRunCertificate.all_objects.filter(is_revoked=False)
     grades = CourseRunGrade.objects.filter(passed=True).exclude(
         course_run__enrollment_modes__mode_slug=EDX_ENROLLMENT_VERIFIED_MODE
     )
-    if user is not None:
-        certificates = certificates.filter(user=user)
-        grades = grades.filter(user=user)
+    return certificates, grades
+
+
+def _passed_courses(user):
+    """Return the courses the user has passed (see _passing_records)."""
+    certificates, grades = (records.filter(user=user) for records in _passing_records())
     return Course.objects.filter(
         id__in=certificates.values("course_run__course_id")
     ) | Course.objects.filter(id__in=grades.values("course_run__course_id"))
@@ -141,13 +163,9 @@ def _candidate_users(program):
     ordered by id.
     """
     courses = program.courses_qset_recursive.values("id")
-    certificate_users = CourseRunCertificate.all_objects.filter(
-        is_revoked=False, course_run__course__in=courses
-    ).values("user_id")
-    grade_users = (
-        CourseRunGrade.objects.filter(passed=True, course_run__course__in=courses)
-        .exclude(course_run__enrollment_modes__mode_slug=EDX_ENROLLMENT_VERIFIED_MODE)
-        .values("user_id")
+    certificate_users, grade_users = (
+        records.filter(course_run__course__in=courses).values("user_id")
+        for records in _passing_records()
     )
     nested_program_ids = Program.expand_nested_program_ids([program.id]) - {program.id}
     program_certificate_users = ProgramCertificate.all_objects.filter(
@@ -205,56 +223,76 @@ class Command(BaseCommand):
         started = now_in_utc()
         counts = Counter()
         seen = set()
-        certified_user_ids = set()
+        certified = {}
         for user, program in self._pairs(users, programs):
             seen.add((user.id, program.id))
             result = self._process(user, program, dry_run=dry_run)
             if result == RESULT_ENROLLED_CERTIFIED:
-                certified_user_ids.add(user.id)
+                certified.setdefault(user, []).append(program)
             elif (
                 result == ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS
-                and user.id in certified_user_ids
-                and ProgramEnrollment.all_objects.filter(
-                    user=user, program=program, created_on__gte=started
-                ).exists()
+                and user in certified
             ):
-                # A certificate this run issued for a required program has
-                # already enrolled the learner here.
-                result = self._cascade_result(user, program)
+                # A certificate this run issued for a required program may have
+                # already enrolled or certified the learner here.
+                result = self._cascade_result(user, program, started) or result
             self._report(counts, user, program, result)
 
-        self._report_cascaded(counts, seen, certified_user_ids, started)
+        self._report_cascaded(counts, seen, certified, started)
         self._summarize(counts, dry_run=dry_run)
 
-    def _report_cascaded(self, counts, seen, certified_user_ids, started):
+    def _report_cascaded(self, counts, seen, certified, started):
         """
-        Report the enrollments this run's certificates caused in programs the
-        run never looked at, e.g. the parent of a --program.
+        Report what this run's certificates did in requiring programs the run
+        never looked at, e.g. the parent of a --program.
         """
-        cascaded = (
-            ProgramEnrollment.all_objects.filter(
-                user_id__in=certified_user_ids, created_on__gte=started
-            )
-            .select_related("user", "program")
-            .order_by("user_id", "program_id")
-        )
-        for enrollment in cascaded:
-            if (enrollment.user_id, enrollment.program_id) not in seen:
-                self._report(
-                    counts,
-                    enrollment.user,
-                    enrollment.program,
-                    self._cascade_result(enrollment.user, enrollment.program),
-                )
+        for user, certified_programs in certified.items():
+            for program in get_live_programs_requiring(certified_programs):
+                if (user.id, program.id) in seen:
+                    continue
+                result = self._cascade_result(user, program, started)
+                if result is None and self._cascade_failed(user, program):
+                    self.stderr.write(
+                        f"{user.email} | {program.readable_id}: {RESULT_ERROR}: "
+                        "completed, but not enrolled after a required program's "
+                        "certificate was issued. Retry with "
+                        f"--program={program.readable_id}"
+                    )
+                    result = RESULT_ERROR
+                if result is not None:
+                    self._report(counts, user, program, result)
 
     @staticmethod
-    def _cascade_result(user, program):
-        """Say whether a cascade enrollment came with its certificate."""
-        if ProgramCertificate.all_objects.filter(
+    def _cascade_result(user, program, started):
+        """
+        Say what this run's certificate for a required program did here, or
+        None if it changed nothing.
+        """
+        certificates = ProgramCertificate.all_objects.filter(
             user=user, program=program, is_revoked=False
+        )
+        if ProgramEnrollment.all_objects.filter(
+            user=user, program=program, created_on__gte=started
         ).exists():
-            return RESULT_ENROLLED_BY_CASCADE
-        return RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE
+            if certificates.exists():
+                return RESULT_ENROLLED_BY_CASCADE
+            return RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE
+        if certificates.filter(created_on__gte=started).exists():
+            return RESULT_CERTIFIED_BY_CASCADE
+        return None
+
+    @staticmethod
+    def _cascade_failed(user, program):
+        """
+        Say whether the learner should have been enrolled by the check a
+        required program's certificate triggers. It logs its errors instead of
+        raising them, so an eligible learner is the only sign of one.
+        """
+        return (
+            is_enabled(features.PROGRAM_COMPLETION_ENROLLMENT)
+            and get_program_completion_enrollment_status(user, program)
+            == ProgramCompletionEnrollmentStatus.ELIGIBLE
+        )
 
     def _summarize(self, counts, *, dry_run):
         """Print the counts, and fail the command if any pair failed."""
@@ -269,7 +307,8 @@ class Command(BaseCommand):
         if failed:
             raise CommandError(
                 f"{failed} learner and program pair{'s' if failed > 1 else ''} "  # noqa: EM102
-                "failed and were rolled back. Run the command again to retry."
+                "failed. Run the command again to retry, unless the pair's error "
+                "says how."
             )
 
     def _fetch_users(self, values):
@@ -321,32 +360,68 @@ class Command(BaseCommand):
 
     def _process(self, user, program, *, dry_run):
         """Check one learner and program, enrolling and certifying unless dry_run."""
-        if dry_run:
-            status = get_program_completion_enrollment_status(user, program)
-            if status == ProgramCompletionEnrollmentStatus.ELIGIBLE:
-                return RESULT_WOULD_ENROLL
-            return status
-
+        if not user.is_active:
+            return RESULT_INACTIVE_USER
         try:
             # One transaction, so a pair that raises leaves nothing behind.
             with transaction.atomic():
+                if dry_run:
+                    return self._preview(user, program)
                 status = enroll_in_completed_program(user, program)
                 if status != ProgramCompletionEnrollmentStatus.ELIGIBLE:
                     return status
-                certificate, created, skip_reason = (
+                return self._certificate_result(
                     generate_program_certificate_with_result(user, program)
                 )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
+            log.exception(
+                "Failed to backfill program enrollment for user=%s program=%s",
+                user.id,
+                program.readable_id,
+            )
             self.stderr.write(
                 f"{user.email} | {program.readable_id}: {RESULT_ERROR}: "
                 f"{type(exc).__name__}: {exc}"
             )
             return RESULT_ERROR
+
+    @staticmethod
+    def _certificate_result(certificate_result):
+        """Say what happened to the certificate of a learner just enrolled."""
+        certificate, created, skip_reason = certificate_result
         if certificate is None:
             # No live certificate page yet, or the write failed: the enrollment
             # stands and the nightly job issues the certificate later.
             return f"{RESULT_ENROLLED_NO_CERTIFICATE}: {skip_reason}"
-        return RESULT_ENROLLED_CERTIFIED if created else RESULT_ENROLLED_HAS_CERTIFICATE
+        if created:
+            return RESULT_ENROLLED_CERTIFIED
+        if certificate.is_revoked:
+            return RESULT_ENROLLED_REVOKED
+        return RESULT_ENROLLED_HAS_CERTIFICATE
+
+    @staticmethod
+    def _preview(user, program):
+        """Say what a real run would do for the learner and program."""
+        status = get_program_completion_enrollment_status(user, program)
+        if status != ProgramCompletionEnrollmentStatus.ELIGIBLE:
+            return status
+        # The same order as certificate generation: an existing certificate, then
+        # the certificate page.
+        certificate = ProgramCertificate.all_objects.filter(
+            user=user, program=program
+        ).first()
+        if certificate is not None:
+            return (
+                RESULT_WOULD_ENROLL_REVOKED
+                if certificate.is_revoked
+                else RESULT_WOULD_ENROLL_HAS_CERTIFICATE
+            )
+        if not program.get_certificate_page_revision():
+            return (
+                f"{RESULT_WOULD_ENROLL_NO_CERTIFICATE}: "
+                f"{ProgramCertificateSkipReason.NO_CERTIFICATE_PAGE}"
+            )
+        return RESULT_WOULD_ENROLL
 
     def _report(self, counts, user, program, result):
         counts[str(result)] += 1

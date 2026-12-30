@@ -7472,6 +7472,26 @@ def test_enroll_in_completed_program_keeps_concurrently_created_enrollment(
     assert enrollment.enrollment_mode == PROGRAM_ENROLLMENT_UPGRADE_MODE
 
 
+def test_enroll_in_completed_program_rechecks_under_the_lock(user, mocker):
+    """
+    A learner who stops qualifying while the call waits for the lock (e.g. a
+    course certificate is revoked) isn't enrolled.
+    """
+    program = _completed_program(user)
+    mocker.patch(
+        "courses.api._lock_user_for_program_certificates",
+        side_effect=lambda user_: CourseRunCertificate.objects.filter(
+            user=user_
+        ).update(is_revoked=True),
+    )
+
+    assert (
+        enroll_in_completed_program(user, program)
+        == ProgramCompletionEnrollmentStatus.NOT_COMPLETE
+    )
+    assert not ProgramEnrollment.all_objects.filter(user=user).exists()
+
+
 def test_generate_program_certificates_on_completion_isolates_failures(
     user, mocker, settings
 ):

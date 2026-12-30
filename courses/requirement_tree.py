@@ -263,7 +263,7 @@ def program_ids_requiring(program_ids: Iterable[int]) -> set[int]:
     Return the id of every program whose saved tree requires any of the given
     programs, directly or through other required programs.
 
-    Costs one query per level of required programs.
+    Costs one query per level of requiring programs, plus one that finds no more.
     """
     found = set()
     frontier = set(program_ids)
@@ -286,7 +286,7 @@ def programs_requiring(program_id: int) -> dict[int, str]:
     Return the title, by id, of every program whose saved tree requires the
     given program, directly or through other required programs.
 
-    Costs one query per level of required programs, plus one for the titles.
+    Costs one query more than program_ids_requiring, for the titles.
     """
     return dict(
         Program.objects.filter(id__in=program_ids_requiring([program_id])).values_list(
