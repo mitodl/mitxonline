@@ -1,6 +1,6 @@
 import { Form, Input, InputNumber, Select, DatePicker } from "antd";
-import dayjs from 'dayjs';
 
+import { DateFormItem, toApiDate, toInputDate } from "./dates";
 import { Products } from "./products";
 import { UserAssignments } from "./user-assignments";
 
@@ -11,13 +11,23 @@ interface IDiscountFormProps {
 export const DiscountForm = (props: IDiscountFormProps) => {
   const { formProps } = props;
 
-  if (formProps.initialValues !== undefined) {
-    formProps.initialValues.activation_date = dayjs(formProps.initialValues.activation_date).format("YYYY-MM-DD HH:mm:ss");
-    formProps.initialValues.expiration_date = dayjs(formProps.initialValues.expiration_date).format("YYYY-MM-DD HH:mm:ss");
-  }
+  const loaded = formProps.initialValues;
 
   return (<>
-    <Form {...formProps} layout="vertical">
+    <Form
+        {...formProps}
+        initialValues={loaded && {
+            ...loaded,
+            activation_date: toInputDate(loaded.activation_date),
+            expiration_date: toInputDate(loaded.expiration_date),
+        }}
+        onFinish={(values: any) => formProps.onFinish({
+            ...values,
+            activation_date: toApiDate(values.activation_date, loaded?.activation_date),
+            expiration_date: toApiDate(values.expiration_date, loaded?.expiration_date),
+        })}
+        layout="vertical"
+    >
         <Form.Item label="Discount Code" name="discount_code">
             <Input />
         </Form.Item>
@@ -55,13 +65,9 @@ export const DiscountForm = (props: IDiscountFormProps) => {
                 { label: 'legacy', value: 'legacy' }
             ]}></Select>
         </Form.Item>
-        <Form.Item label="Activation Date" name="activation_date">
-            <Input type="datetime-local" />
-        </Form.Item>
+        <DateFormItem label="Activation Date" name="activation_date" />
 
-        <Form.Item label="Expiration Date" name="expiration_date">
-            <Input type="datetime-local" />
-        </Form.Item>
+        <DateFormItem label="Expiration Date" name="expiration_date" />
     </Form>
 
     {formProps.initialValues ? <Products record={formProps.initialValues} isManagement={true}></Products> : null}
