@@ -1,4 +1,6 @@
+import { createElement } from "react";
 import { AuthProvider } from "@refinedev/core";
+import { notification } from "antd";
 import axios from "axios";
 
 import { mitxOnlineUrl } from "utils";
@@ -27,7 +29,34 @@ export function useAuthProvider(): AuthProvider {
       logOutOfMitxOnline();
       return { success: true };
     },
-    onError: async () => {
+    onError: async (error) => {
+      if (![401, 403].includes(error?.response?.status)) {
+        return {};
+      }
+
+      // The API answers 403 both to an expired session and to a signed-in user
+      // who isn't allowed, so ask which one this is.
+      const profile = await http.get('v0/users/me').catch(() => null);
+      if (profile && !profile.data.is_authenticated) {
+        // Redirecting would discard an unsaved form, so sign in on another tab.
+        notification.warning({
+          key: "session-expired",
+          duration: 0,
+          // Clear of the request's own error message, which would cover it.
+          placement: "top",
+          message: "Your session has expired",
+          description: createElement(
+            "a",
+            {
+              href: mitxOnlineUrl("/login/?next=/staff-dashboard/"),
+              target: "_blank",
+              rel: "noreferrer",
+              onClick: () => notification.destroy("session-expired"),
+            },
+            "Sign in again in a new tab, then come back and retry"
+          ),
+        });
+      }
       return {};
     },
     check: async () => {
