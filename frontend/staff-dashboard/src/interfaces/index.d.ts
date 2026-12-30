@@ -37,8 +37,8 @@ export interface IDiscount {
     redemption_type: string;
     max_redemptions: number;
     payment_type: string;
-    activation_date: Date;
-    expiration_date: Date;
+    activation_date: string | null;
+    expiration_date: string | null;
     is_bulk: boolean;
 }
 
@@ -49,8 +49,8 @@ export interface IBulkDiscount {
     redemption_type: string;
     max_redemptions: number;
     payment_type: string;
-    activates: Date;
-    expires: Date;
+    activates: string | null;
+    expires: string | null;
 }
 
 export interface IDiscountRedemption {

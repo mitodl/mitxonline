@@ -19,10 +19,14 @@ export const toApiDate = (input: ApiDate, loaded?: ApiDate) => {
 // A half-filled datetime-local input reads as empty, so without this check
 // saving would silently drop the date.
 const completeDateRule = {
-  validator: async (rule: any) => {
+  validator: async (rule: any, value?: string) => {
     const input = document.getElementById(rule.field) as HTMLInputElement | null;
     if (input?.validity.badInput) {
       throw new Error("Enter both the date and time, or clear the field.");
+    }
+    // Clocks going forward skip an hour, and Date moves a skipped time later.
+    if (value && dayjs(new Date(value)).format("YYYY-MM-DDTHH:mm") !== value.slice(0, 16)) {
+      throw new Error("This date and time doesn't exist in your timezone. Enter another one.");
     }
   },
 };
