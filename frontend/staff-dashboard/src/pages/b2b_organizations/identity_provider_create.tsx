@@ -41,8 +41,8 @@ export const IdentityProviderCreate: React.FC = () => {
     const protocol = Form.useWatch("protocol", form);
     const metadataSource = Form.useWatch("metadata_source", form);
     const [parsed, setParsed] = useState<Record<string, string> | null>(null);
-    const { mutate: parse, isLoading: parsing } = useCustomMutation<{ config: Record<string, string> }>();
-    const { mutate: create, isLoading: creating } = useCustomMutation();
+    const { mutate: parse, mutation: { isPending: parsing } } = useCustomMutation<{ config: Record<string, string> }>();
+    const { mutate: create, mutation: { isPending: creating } } = useCustomMutation();
 
     const metadataPayload = (values: IIdentityProviderForm) =>
         values.protocol === "oidc"

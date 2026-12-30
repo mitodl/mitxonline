@@ -12,7 +12,7 @@ import { IProvisionedOrganization } from "interfaces";
 export const LogoCard: React.FC<{ organization: IProvisionedOrganization }> = ({ organization }) => {
     const apiUrl = useApiUrl();
     const refresh = useRefreshOrganization(organization.org_key);
-    const { mutate, isLoading } = useCustomMutation();
+    const { mutate, mutation: { isPending: isLoading } } = useCustomMutation();
     const url = `${apiUrl}/${PROVISIONING_RESOURCE}/${organization.org_key}/logo/`;
 
     const upload = (file: File) => {

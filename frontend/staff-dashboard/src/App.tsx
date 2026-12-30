@@ -1,9 +1,9 @@
 import { Authenticated, CanAccess, Refine } from "@refinedev/core";
 import { ErrorComponent, useNotificationProvider } from "@refinedev/antd";
-import routerProvider, { CatchAllNavigate } from "@refinedev/react-router-v6";
+import routerProvider, { CatchAllNavigate } from "@refinedev/react-router";
 import { App as AntdApp } from "antd";
 import { ApartmentOutlined, BarcodeOutlined, FormOutlined } from "@ant-design/icons";
-import { BrowserRouter, Outlet, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Outlet, Route, Routes } from "react-router";
 
 import "@refinedev/antd/dist/reset.css";
 import { PROFILE_KEY, useAuthProvider } from "hooks/useAuthProvider";
@@ -69,6 +69,10 @@ export default function App() {
           dataProvider={xonlineProvider}
           authProvider={authProvider}
           accessControlProvider={accessControlProvider}
+          // The handler re-runs authProvider.check on every navigation and ignores
+          // the result, but a failed check clears the profile that access
+          // control reads.
+          options={{ disableRouteChangeHandler: true }}
           resources={[
             // Hidden from the menu. Registering "/" gives the page breadcrumbs
             // their home link, which the legacy DashboardPage prop used to do.

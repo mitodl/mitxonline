@@ -48,7 +48,7 @@ export const DiscountList: React.FC = () => {
         },
 
         pagination: {
-            current: 1,
+            currentPage: 1,
             pageSize: 40
         }
     });

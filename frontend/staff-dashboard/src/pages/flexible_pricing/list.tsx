@@ -45,7 +45,7 @@ const FlexiblePricingSelectCoursewareText = "Select Course/Program";
 const FlexiblePricingFilterForm: React.FC<{ formProps: FormProps }> = ({ formProps }) => {
 
     const FlexiblePricingCoursewareList: any[] | undefined = [];
-    const CoursewareList = useList({
+    const { query: CoursewareList } = useList({
         resource: "flexible_pricing/coursewares",
     });
     if (CoursewareList.data) {

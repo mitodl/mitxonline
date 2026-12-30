@@ -17,7 +17,7 @@ interface IOnboardingForm {
 export const OnboardingCard: React.FC<{ organization: IProvisionedOrganization }> = ({ organization }) => {
     const apiUrl = useApiUrl();
     const refresh = useRefreshOrganization(organization.org_key);
-    const { mutate, isLoading } = useCustomMutation();
+    const { mutate, mutation: { isPending: isLoading } } = useCustomMutation();
     const [form] = Form.useForm<IOnboardingForm>();
     const current = organization.onboarding;
     const state = onboardingState(current?.state);

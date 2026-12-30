@@ -18,8 +18,8 @@ export const ContractEdit: React.FC = () => {
     // This shares a cache entry with the contract page, which may have fetched
     // its copy long before somebody else's edit. The form keeps whatever it
     // first renders with, so wait for the fetch this page made.
-    const { data, isFetchedAfterMount, isError } = useCustom<IProvisionedContract>({ url, method: "get" });
-    const { mutate, isLoading: saving } = useCustomMutation<IProvisionedContract>();
+    const { query: { data, isFetchedAfterMount, isError } } = useCustom<IProvisionedContract>({ url, method: "get" });
+    const { mutate, mutation: { isPending: saving } } = useCustomMutation<IProvisionedContract>();
     const contract = isFetchedAfterMount ? data?.data : undefined;
 
     const onFinish = (values: IContractForm) => {
