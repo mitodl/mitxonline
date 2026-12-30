@@ -65,9 +65,9 @@ export const DiscountForm = (props: IDiscountFormProps) => {
                 { label: 'legacy', value: 'legacy' }
             ]}></Select>
         </Form.Item>
-        <DateFormItem label="Activation Date" name="activation_date" />
+        <DateFormItem label="Activation Date" name="activation_date" loaded={loaded?.activation_date} />
 
-        <DateFormItem label="Expiration Date" name="expiration_date" />
+        <DateFormItem label="Expiration Date" name="expiration_date" loaded={loaded?.expiration_date} />
     </Form>
 
     {formProps.initialValues ? <Products record={formProps.initialValues} isManagement={true}></Products> : null}

@@ -4,7 +4,9 @@ import dayjs from "dayjs";
 type ApiDate = string | null | undefined;
 
 // The API stores UTC, while datetime-local inputs hold the browser's local time.
-export const toInputDate = (date: ApiDate) => (date ? dayjs(date).format("YYYY-MM-DDTHH:mm:ss") : "");
+// They drop zero seconds once edited, so do the same to recognize a restored date.
+export const toInputDate = (date: ApiDate) =>
+  date ? dayjs(date).format("YYYY-MM-DDTHH:mm:ss").replace(/:00$/, "") : "";
 
 export const toApiDate = (input: ApiDate, loaded?: ApiDate) => {
   if (!input) {
@@ -32,18 +34,22 @@ const completeDateRule = {
 };
 
 // Named for the entered date, since daylight saving changes it (EST or EDT).
-const timezoneName = (input?: string) =>
+const timezoneName = (input: ApiDate) =>
   (input ? new Date(input) : new Date()).toLocaleTimeString("en-US", { timeZoneName: "short" }).split(" ").pop();
 
-export const DateFormItem = ({ label, name }: { label: string; name: string }) => (
-  <Form.Item
-    label={label}
-    name={name}
-    rules={[completeDateRule]}
-    validateTrigger="onBlur"
-    extra={`Your local time (${timezoneName(Form.useWatch(name))})`}
-  >
-    {/* Without a max, browsers accept six-digit years, which can't be saved. */}
-    <Input type="datetime-local" max="9999-12-31T23:59:59" />
-  </Form.Item>
-);
+export const DateFormItem = ({ label, name, loaded }: { label: string; name: string; loaded?: ApiDate }) => {
+  const input = Form.useWatch(name);
+
+  return (
+    <Form.Item
+      label={label}
+      name={name}
+      rules={[completeDateRule]}
+      validateTrigger="onBlur"
+      extra={`Your local time (${timezoneName(input === toInputDate(loaded) ? loaded : input)})`}
+    >
+      {/* Without a max, browsers accept six-digit years, which can't be saved. */}
+      <Input type="datetime-local" max="9999-12-31T23:59:59" />
+    </Form.Item>
+  );
+};
