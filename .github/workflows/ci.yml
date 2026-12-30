@@ -288,7 +288,19 @@ jobs:
           # A cache-service error (e.g. a 429) shouldn't fail an image that built.
           cache-to: type=gha,mode=max,ignore-error=true
 
-      - name: Smoke-test the image
+      - name: Install uv
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          # Its cache key is the Python jobs' key, and this job installs far less.
+          enable-cache: false
+
+      - name: Install Chromium
+        # --with-deps runs apt without the retries python-checks needs (see there).
+        run: |
+          echo 'Acquire::Retries "8";' | sudo tee /etc/apt/apt.conf.d/80-retries
+          uv run --only-group browser-smoke playwright install --with-deps --only-shell chromium
+
+      - name: Smoke-test the image and its bundles
         run: ./scripts/test/smoke-image.sh mitxonline:ci
         env:
           CONTAINER_ENV: ${{ toJSON(env) }}
