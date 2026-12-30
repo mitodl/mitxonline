@@ -37,12 +37,19 @@ from courses.models import (
     ProgramEnrollment,
     ProgramEnrollmentAudit,
 )
+from main import features
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
 from users.factories import UserFactory
 
 pytestmark = [pytest.mark.django_db]
 
 COMMAND = "create_completed_program_enrollments"
+
+
+@pytest.fixture(autouse=True)
+def completion_enrollment_flag(settings):
+    """Turn on the enrollments made when a required program's certificate is issued."""
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = True
 
 
 @pytest.fixture(autouse=True)
@@ -445,6 +452,39 @@ def test_requiring_program_is_processed_after_the_program_it_requires(mocker):
     assert (
         f"{user.email} | {parent.readable_id}: {RESULT_ENROLLED_BY_CASCADE}" in output
     )
+
+
+@pytest.mark.parametrize("filter_by", ["user", "program"])
+def test_requiring_program_is_enrolled_directly_without_the_feature_flag(
+    mocker, settings, filter_by
+):
+    """
+    With the flag off, issuing a certificate enrolls no one, and the command
+    enrolls the learner in the requiring program itself.
+    """
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = False
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    mocker.patch(
+        "courses.signals.transaction.on_commit",
+        side_effect=lambda callback, **_: callback(),
+    )
+    args = (
+        ("--user", user.email)
+        if filter_by == "user"
+        else ("--program", parent.readable_id, "--program", child.readable_id)
+    )
+
+    output = _run(*args)
+
+    for program in (child, parent):
+        assert (
+            f"{user.email} | {program.readable_id}: {RESULT_ENROLLED_CERTIFIED}"
+            in output
+        )
 
 
 def test_cascade_enrollment_without_certificate_is_reported_as_such(mocker):

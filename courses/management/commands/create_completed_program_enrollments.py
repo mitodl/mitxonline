@@ -25,7 +25,9 @@ it does in normal operation, so a learner can be enrolled in a program outside
 before the programs that require them, so this has already happened by the
 time the requiring program is reached. --dry-run can't predict these: it
 reports a program that would complete this way as not complete, or not at all
-when the program is outside --program.
+when the program is outside --program. This check only enrolls learners while
+the PROGRAM_COMPLETION_ENROLLMENT feature flag is on. With it off, name the
+requiring programs with --program too, or use --user alone, which covers them.
 
 An enrollment is kept when its certificate isn't issued (no live certificate
 page, or the write failed): the nightly certificate job issues it later. A
