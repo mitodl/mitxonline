@@ -1,13 +1,12 @@
 import { List, DateField, ShowButton, useTable, EditButton } from "@refinedev/antd";
 import { Table, Space, Tag, Row, Col, Card, Button } from "antd";
-import { CrudFilters, HttpError, useGo, useInvalidate } from "@refinedev/core";
+import { CrudFilters, HttpError, useGo } from "@refinedev/core";
 
 import { DiscountFilterForm } from "components/discounts/filter_form";
 
 import { IDiscount, IDiscountFilters } from "interfaces";
 
 export const DiscountList: React.FC = () => {
-    const invalidate = useInvalidate()
     const go = useGo()
     const {tableQuery, tableProps, searchFormProps} = useTable<
         IDiscount,
