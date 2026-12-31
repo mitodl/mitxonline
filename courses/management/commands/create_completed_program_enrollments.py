@@ -282,11 +282,7 @@ class Command(BaseCommand):
             if certificate.is_revoked:
                 return RESULT_ENROLLED_BY_CASCADE_REVOKED
             return RESULT_ENROLLED_BY_CASCADE
-        if (
-            certificate is not None
-            and not certificate.is_revoked
-            and certificate.created_on >= started
-        ):
+        if certificate is not None and certificate.created_on >= started:
             return RESULT_CERTIFIED_BY_CASCADE
         return None
 

@@ -769,7 +769,7 @@ def test_dry_run_matches_the_real_run(certificate, has_page, previewed, result):
     if certificate is not None:
         ProgramCertificateFactory.create(user=user, program=program, **certificate)
     if not has_page:
-        program.page.certificate_page.delete()
+        program.page.certificate_page.unpublish()
 
     dry_run = _run("--program", program.readable_id, "--dry-run")
     real_run = _run("--program", program.readable_id)
