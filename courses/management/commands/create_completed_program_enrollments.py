@@ -252,7 +252,11 @@ class Command(BaseCommand):
         never looked at, e.g. the parent of a --program.
         """
         for user, certified_programs in certified.items():
-            for program in get_live_programs_requiring(certified_programs):
+            # In this order because retrying a certificate can complete the
+            # programs that require it, at any depth.
+            for program in _required_first(
+                get_live_programs_requiring(certified_programs)
+            ):
                 if (user.id, program.id) in seen:
                     continue
                 result = self._cascade_outcome(user, program, started)

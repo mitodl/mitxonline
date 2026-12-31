@@ -670,6 +670,31 @@ def test_certificate_the_cascade_failed_to_issue_is_retried(mocker):
     assert _line(user, parent, RESULT_CERTIFIED_BY_CASCADE) in output.splitlines()
 
 
+def test_program_completed_by_a_retried_certificate_is_reported(mocker):
+    """
+    A retried certificate can complete the program requiring it, so that one is
+    checked afterwards, even when it is the older of the two.
+    """
+    grandparent = ProgramFactory.create()
+    parent = ProgramFactory.create()
+    child, (course,) = _program()
+    parent.add_program_requirement(child)
+    grandparent.add_program_requirement(parent)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    ProgramEnrollmentFactory.create(user=user, program=parent)
+    _run_cascades(mocker)
+    # Only the cascade looks this name up in courses.api
+    mocker.patch(
+        "courses.api.generate_program_certificate", side_effect=RuntimeError("boom")
+    )
+
+    lines = _run("--program", child.readable_id).splitlines()
+
+    assert _line(user, parent, RESULT_CERTIFIED_BY_CASCADE) in lines
+    assert _line(user, grandparent, RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE) in lines
+
+
 @pytest.mark.parametrize("enrolled", [True, False])
 def test_requiring_program_that_is_incomplete_is_not_a_failure(mocker, enrolled):
     """A requiring program the learner hasn't completed is left out of the report."""
