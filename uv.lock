@@ -2306,8 +2306,6 @@ dependencies = [
     { name = "pyjwt" },
     { name = "pymysql" },
     { name = "pynacl" },
-    { name = "pyopenssl" },
-    { name = "pyparsing" },
     { name = "python-redis-lock" },
     { name = "redis" },
     { name = "requests" },
@@ -2316,7 +2314,6 @@ dependencies = [
     { name = "sentry-sdk" },
     { name = "setuptools" },
     { name = "tabulate" },
-    { name = "ulid-py" },
     { name = "urllib3" },
     { name = "urllib3-future" },
     { name = "user-util" },
@@ -2426,8 +2423,6 @@ requires-dist = [
     { name = "pyjwt", specifier = "==2.15.1" },
     { name = "pymysql", specifier = ">=1.1.1,<2" },
     { name = "pynacl", specifier = ">=1.6.2" },
-    { name = "pyopenssl", specifier = ">=26,<27" },
-    { name = "pyparsing", specifier = ">=3.2,<4" },
     { name = "python-redis-lock", specifier = ">=4.0.0,<5" },
     { name = "redis", specifier = ">=8.2,<9" },
     { name = "requests", specifier = ">=2.28.2,<3" },
@@ -2436,7 +2431,6 @@ requires-dist = [
     { name = "sentry-sdk", specifier = ">=2.73.0,<3" },
     { name = "setuptools", specifier = "<80.11" },
     { name = "tabulate", specifier = ">=0.9.0,<0.10" },
-    { name = "ulid-py", specifier = ">=1.1.0,<2" },
     { name = "urllib3", specifier = ">=2.0.0,<3" },
     { name = "urllib3-future", directory = "shims/urllib3-future" },
     { name = "user-util", specifier = ">=2.0.0,<3" },
@@ -3288,19 +3282,6 @@ wheels = [
 ]
 
 [[package]]
-name = "pyopenssl"
-version = "26.5.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "cryptography" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/ae/f8/288355ae9e0b7e21b600807009cc3494bc90234c643b75c400ec51e9060a/pyopenssl-26.5.1.tar.gz", hash = "sha256:390635a570ced549027a8cad18315b2a08c6c6fa06a71d6ad0cd3bb40bb1fcaa", size = 184229, upload-time = "2026-12-02T04:08:55.362Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/7b/8e/39d2bdd0bf6fb2c454cecacfeeb593f38e3f082d6516d41de72f10b05f37/pyopenssl-26.5.1-py3-none-any.whl", hash = "sha256:4bac4bdf7c4a8004318afbf6291b0a67da0ac5c83c70a277215cd7a846f5df1c", size = 56919, upload-time = "2026-12-02T04:08:53.863Z" },
-]
-
-[[package]]
 name = "pyparsing"
 version = "3.3.4"
 source = { registry = "https://pypi.org/simple" }
@@ -4082,15 +4063,6 @@ version = "202610"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/97/e4/16e330a5cc8b2fa66d01f1a71c21750693a60fe9fc02751c0d1f43a0269c/ua_parser_builtins-202610-py3-none-any.whl", hash = "sha256:ed4b7c4c665323a5f4b2f118af86369412a9bb92e349a120f58f210127e30586", size = 90695, upload-time = "2026-10-02T00:02:46.242Z" },
-]
-
-[[package]]
-name = "ulid-py"
-version = "1.1.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/3b/53/d14a8ec344048e21431821cb49e9a6722384f982b889c2dd449428dbdcc1/ulid-py-1.1.0.tar.gz", hash = "sha256:dc6884be91558df077c3011b9fb0c87d1097cb8fc6534b11f310161afd5738f0", size = 22514, upload-time = "2020-09-15T15:35:09.414Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/42/7c/a12c879fe6c2b136a718c142115ff99397fbf62b4929d970d58ae386d55f/ulid_py-1.1.0-py2.py3-none-any.whl", hash = "sha256:b56a0f809ef90d6020b21b89a87a48edc7c03aea80e5ed5174172e82d76e3987", size = 25753, upload-time = "2020-09-15T15:35:08.075Z" },
 ]
 
 [[package]]
