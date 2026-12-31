@@ -1,4 +1,4 @@
-import { Form, Input } from "antd";
+import { Form, Input, InputRef } from "antd";
 import dayjs from "dayjs";
 
 type ApiDate = string | null | undefined;
@@ -13,24 +13,38 @@ export const toApiDate = (input: ApiDate, loaded?: ApiDate) => {
     // Null clears a saved date. The bulk endpoint rejects null, so omit the rest.
     return loaded ? null : undefined;
   }
-  // The input can't hold fractions of a second, or tell apart the two passes
+  // The input can't hold microseconds, or tell apart the two passes
   // through the hour repeated when clocks go back. Keep an untouched date as is.
   return input === toInputDate(loaded) ? loaded : new Date(input).toISOString();
 };
 
 // A half-filled datetime-local input reads as empty, so without this check
 // saving would silently drop the date.
-const completeDateRule = {
+export const dateRule = (loaded?: ApiDate) => ({
   validator: async (rule: any, value?: string) => {
     const input = document.getElementById(rule.field) as HTMLInputElement | null;
     if (input?.validity.badInput) {
       throw new Error("Enter both the date and time, or clear the field.");
     }
+    if (!value || value === toInputDate(loaded)) {
+      return;
+    }
+    if (input?.validity.rangeOverflow) {
+      throw new Error("This date is too late. Enter an earlier one.");
+    }
     // Clocks going forward skip an hour, and Date moves a skipped time later.
-    if (value && dayjs(new Date(value)).format("YYYY-MM-DDTHH:mm") !== value.slice(0, 16)) {
+    if (dayjs(new Date(value)).format("YYYY-MM-DDTHH:mm") !== value.slice(0, 16)) {
       throw new Error("This date and time doesn't exist in your timezone. Enter another one.");
     }
   },
+});
+
+// React updates the value attribute after each edit, and Firefox then blanks a
+// half-filled field, which would save as no date. The attribute isn't needed.
+const keepHalfFilledDate = (ref: InputRef | null) => {
+  if (ref?.input) {
+    Object.defineProperty(ref.input, "defaultValue", { configurable: true, get: () => "", set: () => {} });
+  }
 };
 
 // Named for the entered date, since daylight saving changes it (EST or EDT).
@@ -44,12 +58,12 @@ export const DateFormItem = ({ label, name, loaded }: { label: string; name: str
     <Form.Item
       label={label}
       name={name}
-      rules={[completeDateRule]}
+      rules={[dateRule(loaded)]}
       validateTrigger="onBlur"
       extra={`Your local time (${timezoneName(input === toInputDate(loaded) ? loaded : input)})`}
     >
-      {/* Without a max, browsers accept six-digit years, which can't be saved. */}
-      <Input type="datetime-local" max="9999-12-31T23:59:59" />
+      {/* The API can't store years past 9999, and converting to UTC can add half a day. */}
+      <Input ref={keepHalfFilledDate} type="datetime-local" max="9999-12-30T23:59:59" />
     </Form.Item>
   );
 };

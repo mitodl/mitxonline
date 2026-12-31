@@ -23,7 +23,7 @@
   "scripts": {
     "dev": "craco start",
     "build": "craco build",
-    "test": "craco test --passWithNoTests",
+    "test": "TZ=America/New_York craco test --passWithNoTests",
     "eject": "craco eject"
   },
   "eslintConfig": {

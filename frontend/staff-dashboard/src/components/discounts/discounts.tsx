@@ -1,4 +1,4 @@
-import { Form, Input, InputNumber, Select, DatePicker } from "antd";
+import { Form, Input, InputNumber, Select } from "antd";
 
 import { DateFormItem, toApiDate, toInputDate } from "./dates";
 import { Products } from "./products";

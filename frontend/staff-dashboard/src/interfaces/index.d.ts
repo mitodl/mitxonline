@@ -49,8 +49,8 @@ export interface IBulkDiscount {
     redemption_type: string;
     max_redemptions: number;
     payment_type: string;
-    activates: string | null;
-    expires: string | null;
+    activates?: string;
+    expires?: string;
 }
 
 export interface IDiscountRedemption {
