@@ -6,7 +6,6 @@ import React from "react"
 type CardLabelProps = {
   htmlFor: string,
   label: string,
-  subLabel?: string,
   isRequired?: boolean,
   className?: string,
   id?: string,
@@ -17,13 +16,10 @@ const CardLabel = ({
   children,
   htmlFor,
   label,
-  subLabel,
   isRequired,
   className,
   id
 }: CardLabelProps) => {
-  let labelClass = className || "fw-bold"
-  let interior = <></>
   let required = <></>
 
   if (isRequired) {
@@ -34,33 +30,11 @@ const CardLabel = ({
     )
   }
 
-  if (subLabel) {
-    labelClass = "label-helptext"
-    interior = (
-      <>
-        <div className={`${className || "fw-bold"}`}>
-          {label}
-          {required}
-        </div>
-        <div id={`${htmlFor}-subtitle`} className="subtitle">
-          {subLabel}
-        </div>
-        {children}
-      </>
-    )
-  } else {
-    interior = (
-      <>
-        {label}
-        {required}
-        {children}
-      </>
-    )
-  }
-
   return (
-    <label className={`${labelClass || "fw-bold"}`} htmlFor={htmlFor} id={id}>
-      {interior}
+    <label className={className || "fw-bold"} htmlFor={htmlFor} id={id}>
+      {label}
+      {required}
+      {children}
     </label>
   )
 }

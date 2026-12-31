@@ -24,7 +24,7 @@ type Props = {
 const getInitialValues = (user: User) => ({
   name:          user.name,
   email:         user.email,
-  legal_address: user.legal_address,
+  legal_address: user.legal_address || { country: "" },
   user_profile:  {
     year_of_birth: (user.user_profile && user.user_profile.year_of_birth) || ""
   }

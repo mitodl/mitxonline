@@ -42,6 +42,20 @@ describe("AddlProfileFieldsForm", () => {
     sinon.assert.notCalled(onSubmit)
   })
 
+  it("renders empty address fields for a user with no address", () => {
+    const wrapper = renderForm({
+      user:                    { ...user, legal_address: null },
+      onSubmit:                sinon.stub(),
+      requireComplianceFields: true
+    })
+
+    assert.equal(
+      wrapper.find('select[name="legal_address.country"]').prop("value"),
+      ""
+    )
+    assert.isTrue(wrapper.exists('input[name="legal_address.city"]'))
+  })
+
   it("leaves the compliance fields out by default", () => {
     const wrapper = renderForm({ onSubmit: sinon.stub() })
 
