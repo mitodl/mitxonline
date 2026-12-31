@@ -10,11 +10,13 @@ export const toInputDate = (date: ApiDate) =>
 
 export const toApiDate = (input: ApiDate, loaded?: ApiDate) => {
   if (!input) {
-    // Null clears a saved date. The bulk endpoint rejects null, so omit the rest.
+    // Null clears a saved date. The bulk endpoint rejects null, so
+    // omit a date that was never set.
     return loaded ? null : undefined;
   }
   // The input can't hold microseconds, or tell apart the two passes
   // through the hour repeated when clocks go back. Keep an untouched date as is.
+  // A changed one in that hour means the first pass, which the label shows.
   return input === toInputDate(loaded) ? loaded : new Date(input).toISOString();
 };
 

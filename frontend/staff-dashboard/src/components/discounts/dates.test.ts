@@ -36,6 +36,7 @@ test("rejects a time skipped by daylight saving", async () => {
   const { validator } = dateRule();
   await expect(validator({ field: "x" }, "2027-03-14T02:30")).rejects.toThrow("doesn't exist");
   await expect(validator({ field: "x" }, "2027-03-14T03:30")).resolves.toBeUndefined();
+  await expect(validator({ field: "x" }, "2027-07-02T23:59:59")).resolves.toBeUndefined();
 });
 
 test("rejects a half-filled date, which reads as empty", async () => {
