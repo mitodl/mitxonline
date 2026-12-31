@@ -1,7 +1,6 @@
 // @flow
 import React from "react"
 
-import MixedLink from "./MixedLink"
 import { routes } from "../lib/urls"
 
 import type { User } from "../flow/authTypes"
@@ -99,11 +98,6 @@ const UserMenu = ({ currentUser, useScreenOverlay }: Props) => {
           <a href={routes.accountSettings} aria-label="Account">
             {makeNavLink("Account")}
           </a>
-        </li>
-        <li {...(menuChildProps.li || {})}>
-          <MixedLink dest={routes.orderHistory} aria-label="Order History">
-            {makeNavLink("Order History")}
-          </MixedLink>
         </li>
         <li {...(menuChildProps.li || {})}>
           <a href={routes.logout} aria-label="Sign Out">

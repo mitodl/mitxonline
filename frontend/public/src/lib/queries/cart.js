@@ -4,7 +4,6 @@ import { getCsrfOptions, nextState } from "./util"
 
 export const cartSelector = pathOr(null, ["entities", "cartItems"])
 export const totalPriceSelector = pathOr(null, ["entities", "totalPrice"])
-export const orderHistorySelector = pathOr(null, ["entities", "orderHistory"])
 export const cartItemsCountSelector = pathOr(null, [
   "entities",
   "cartItemsCount"
@@ -18,8 +17,6 @@ export const discountSelector = pathOr(null, ["entities", "discounts"])
 export const taxesSelector = pathOr(null, ["entities", "taxes"])
 export const grandTotalSelector = pathOr(null, ["entities", "grandTotal"])
 export const cartQueryKey = "cartItems"
-export const orderHistoryQueryKey = "orderHistory"
-export const receiptQueryKey = "orderReceipt"
 
 export const cartQuery = () => ({
   queryKey:  cartQueryKey,
@@ -51,20 +48,6 @@ export const cartQuery = () => ({
   force: true
 })
 
-export const orderHistoryQuery = (offset: number = 0) => ({
-  url:      `/api/orders/history/?o=${offset}`,
-  queryKey: orderHistoryQueryKey,
-  options:  {
-    ...getCsrfOptions(),
-    method: "GET"
-  },
-  transform: json => ({
-    orderHistory: json
-  }),
-  update: {
-    orderHistory: nextState
-  }
-})
 export const applyDiscountCodeMutation = (code: string) => ({
   url:  `/api/checkout/redeem_discount/`,
   body: {
@@ -75,22 +58,6 @@ export const applyDiscountCodeMutation = (code: string) => ({
     method: "POST"
   },
   update: {}
-})
-
-export const orderReceiptQuery = (orderId: number) => ({
-  url:       `/api/orders/receipt/${orderId}/`,
-  queryKey:  receiptQueryKey,
-  transform: json => {
-    const discounts = json.discounts.map(item => item.redeemed_discount)
-    return {
-      orderReceipt: json,
-      discounts:    discounts
-    }
-  },
-  update: {
-    orderReceipt: nextState,
-    discounts:    nextState
-  }
 })
 
 export const cartItemsCountQuery = () => ({
