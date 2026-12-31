@@ -17,6 +17,7 @@ from courses.factories import (
     CourseRunCertificateFactory,
     CourseRunEnrollmentFactory,
     CourseRunFactory,
+    CourseRunGradeFactory,
     EnrollmentModeFactory,
     ProgramCertificateFactory,
     ProgramEnrollmentFactory,
@@ -369,6 +370,77 @@ def test_completing_non_live_required_program_completes_parent(completion_hooks)
     assert _has_program_certificate(user, parent)
 
 
+def _run_with_modes(course, *mode_slugs):
+    """Return a new run of the course that offers exactly these enrollment modes."""
+    return CourseRunFactory.create(
+        course=course,
+        enrollment_modes=[
+            EnrollmentModeFactory.create(mode_slug=slug) for slug in mode_slugs
+        ],
+    )
+
+
+def test_passing_grade_completes_program(completion_hooks):
+    """
+    A passing grade in a run without the verified mode can be what completes a
+    program: no course certificate follows it.
+    """
+    user = UserFactory.create()
+    certificate_course, grade_course = CourseFactory.create_batch(2)
+    program = ProgramFactory.create()
+    program.add_requirement(certificate_course)
+    program.add_requirement(grade_course)
+    _earn_course_certificate(user, certificate_course)
+    run = _run_with_modes(grade_course, EDX_ENROLLMENT_AUDIT_MODE)
+    CourseRunEnrollmentFactory.create(user=user, run=run)
+    grade = CourseRunGradeFactory.create(user=user, course_run=run, passed=False)
+    assert not ProgramEnrollment.all_objects.filter(user=user).exists()
+
+    grade.passed = True
+    grade.save()
+
+    assert ProgramEnrollment.objects.filter(user=user, program=program).exists()
+    assert _has_program_certificate(user, program)
+
+
+@pytest.mark.parametrize(
+    ("flag_on", "passed", "modes", "checked"),
+    [
+        (True, True, [EDX_ENROLLMENT_AUDIT_MODE], True),
+        (False, True, [EDX_ENROLLMENT_AUDIT_MODE], False),
+        (True, False, [EDX_ENROLLMENT_AUDIT_MODE], False),
+        (
+            True,
+            True,
+            [EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE],
+            False,
+        ),
+    ],
+)
+def test_only_grades_that_count_check_programs(  # noqa: PLR0913
+    completion_hooks, mocker, settings, flag_on, passed, modes, checked
+):
+    """
+    A grade re-checks programs only with the flag on, and only when it counts:
+    it is passing, and the run doesn't offer the verified mode.
+    """
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = flag_on
+    generate_mock = mocker.patch(
+        "courses.signals.generate_program_certificates_on_completion", autospec=True
+    )
+    course = CourseFactory.create()
+    program = ProgramFactory.create()
+    program.add_requirement(course)
+
+    grade = CourseRunGradeFactory.create(
+        course_run=_run_with_modes(course, *modes), passed=passed
+    )
+
+    assert generate_mock.call_args_list == (
+        [mocker.call(grade.user, [program])] if checked else []
+    )
+
+
 def test_completion_enrollment_grants_no_paid_access(completion_hooks):
     """
     The audit enrollment made on completion doesn't unlock program pricing or
@@ -403,6 +475,10 @@ def test_program_certificate_cascade_ignores_revoked_and_updates(completion_hook
         new_cert = ProgramCertificateFactory.create(program=child_cert.program)
 
         generate_mock.assert_called_once_with(new_cert.user, [parent])
+
+        new_cert.save()
+
+        generate_mock.assert_called_once()
 
 
 @patch(

@@ -17,8 +17,9 @@ import responses
 import reversion
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import DatabaseError, IntegrityError
+from django.db import DatabaseError, IntegrityError, connection
 from django.test import RequestFactory, override_settings
+from django.test.utils import CaptureQueriesContext
 from edx_api.course_detail import CourseDetail, CourseMode, CourseModes
 from mitol.common.utils.datetime import now_in_utc
 from requests import ConnectionError as RequestsConnectionError
@@ -7445,7 +7446,29 @@ def test_enroll_in_completed_program_is_idempotent(user, mocker):
     enrollment = ProgramEnrollment.all_objects.get(user=user, program=program)
     assert enrollment.active is True
     assert enrollment.enrollment_mode == EDX_ENROLLMENT_AUDIT_MODE
+    assert ProgramEnrollmentAudit.objects.filter(enrollment=enrollment).count() == 1
     compliance_mock.assert_not_called()
+
+
+def test_enroll_in_completed_program_locks_the_learner(user):
+    """
+    The learner's row is locked before the enrollment is created, with a lock
+    that doesn't block other transactions' foreign-key checks.
+    """
+    program = _completed_program(user)
+
+    with CaptureQueriesContext(connection) as queries:
+        enroll_in_completed_program(user, program)
+
+    statements = [query["sql"] for query in queries]
+    (lock,) = [sql for sql in statements if "FOR NO KEY UPDATE" in sql]
+    assert f'FROM "{user._meta.db_table}"' in lock  # noqa: SLF001
+    (insert,) = [
+        sql
+        for sql in statements
+        if sql.startswith(f'INSERT INTO "{ProgramEnrollment._meta.db_table}"')  # noqa: SLF001
+    ]
+    assert statements.index(lock) < statements.index(insert)
 
 
 def test_enroll_in_completed_program_keeps_concurrently_created_enrollment(
@@ -7500,3 +7523,29 @@ def test_generate_program_certificates_on_completion_isolates_failures(
         user=user, program=failing_program
     ).exists()
     log_mock.exception.assert_called_once()
+
+
+def test_completion_enrollment_is_kept_when_the_certificate_fails(
+    user, mocker, settings
+):
+    """
+    The nightly certificate job only looks at enrolled learners, so the
+    enrollment stays when issuing the certificate raises, and the job issues it.
+    """
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = True
+    mocker.patch("hubspot_sync.task_helpers.sync_hubspot_user")
+    mocker.patch("courses.api.create_verifiable_credential")
+    program = _completed_program(user)
+    failure = mocker.patch(
+        "courses.api.generate_program_certificate", side_effect=DatabaseError
+    )
+
+    assert generate_program_certificates_on_completion(user, [program]) == []
+
+    failure.assert_called_once_with(user, program)
+    assert ProgramEnrollment.objects.filter(user=user, program=program).exists()
+    mocker.stop(failure)
+
+    generate_missing_program_certificates()
+
+    assert ProgramCertificate.objects.filter(user=user, program=program).exists()

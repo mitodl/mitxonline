@@ -6,6 +6,7 @@ from django.conf import settings
 from django.db import transaction
 from django.db.models.signals import m2m_changed, post_save, pre_save
 from django.dispatch import receiver
+from mitol.olposthog.features import is_enabled
 
 from courses.api import (
     generate_program_certificates_on_completion,
@@ -16,6 +17,7 @@ from courses.models import (
     Course,
     CourseRun,
     CourseRunCertificate,
+    CourseRunGrade,
     Program,
     ProgramCertificate,
 )
@@ -23,11 +25,37 @@ from hubspot_sync import tasks as hubspot_tasks
 from hubspot_sync.api import (
     upsert_custom_properties as _upsert_custom_properties,
 )
+from main import features
+from openedx.constants import EDX_ENROLLMENT_VERIFIED_MODE
 
 
 def upsert_custom_properties():
     """Proxy kept for backward compatibility with tests patching this symbol."""
     return _upsert_custom_properties()
+
+
+def _check_programs_with_course(user, course):
+    """
+    Once the transaction commits, enroll and certify the learner in the programs
+    that passing the course may have completed.
+    """
+    direct_programs = list(
+        Program.objects.filter(all_requirements__course=course).distinct()
+    )
+    programs = [program for program in direct_programs if program.live]
+    if direct_programs:
+        # Programs that require one of these can be completed by this course
+        # too: a required program without a paid mode counts through its own
+        # requirements, not a program certificate, so the program certificate
+        # cascade below never reaches them. That holds for a required program
+        # that isn't live too, so parents are found from every direct program.
+        # Checking a parent before its child's certificate exists is harmless:
+        # the child's certificate re-checks it.
+        programs += get_live_programs_requiring(direct_programs)
+    if programs:
+        transaction.on_commit(
+            lambda: generate_program_certificates_on_completion(user, programs)
+        )
 
 
 @receiver(
@@ -45,26 +73,7 @@ def handle_create_course_run_certificate(
     When a CourseRunCertificate model is created.
     """
     if created:
-        user = instance.user
-        course = instance.course_run.course
-        direct_programs = list(
-            Program.objects.filter(all_requirements__course=course).distinct()
-        )
-        programs = [program for program in direct_programs if program.live]
-        if direct_programs:
-            # Programs that require one of these can be completed by this
-            # certificate too: a required program without a paid mode counts
-            # through its own requirements, not a program certificate, so the
-            # program certificate cascade below never reaches them. That holds
-            # for a required program that isn't live too, so parents are found
-            # from every direct program. Checking a parent before its child's
-            # certificate exists is harmless: the child's certificate re-checks
-            # it.
-            programs += get_live_programs_requiring(direct_programs)
-        if programs:
-            transaction.on_commit(
-                lambda: generate_program_certificates_on_completion(user, programs)
-            )
+        _check_programs_with_course(instance.user, instance.course_run.course)
 
     if instance.is_revoked:
         user = instance.user
@@ -88,6 +97,30 @@ def handle_create_course_run_certificate(
             instance.id
         )
     )
+
+
+@receiver(
+    post_save,
+    sender=CourseRunGrade,
+    dispatch_uid="courserungrade_post_save",
+)
+def handle_passing_course_run_grade(
+    sender,  # pylint: disable=unused-argument  # noqa: ARG001
+    instance,
+    **kwargs,  # pylint: disable=unused-argument  # noqa: ARG001
+):
+    """
+    When a passing grade is saved in a run without the verified mode. It counts
+    toward a program on its own, and no course certificate follows it.
+    """
+    if not instance.passed or not is_enabled(features.PROGRAM_COMPLETION_ENROLLMENT):
+        return
+    course_run = instance.course_run
+    if course_run.enrollment_modes.filter(
+        mode_slug=EDX_ENROLLMENT_VERIFIED_MODE
+    ).exists():
+        return
+    _check_programs_with_course(instance.user, course_run.course)
 
 
 @receiver(

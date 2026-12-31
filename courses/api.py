@@ -2684,7 +2684,9 @@ def generate_program_certificates_on_completion(user, programs):
     learner has an active enrollment in gets generate_program_certificate.
 
     Each program is handled on its own, so one failure doesn't stop the rest:
-    this runs from transaction.on_commit() callbacks inside grade sync.
+    this runs from transaction.on_commit() callbacks inside grade sync. A new
+    enrollment is kept when issuing the certificate fails, because the nightly
+    certificate job only retries learners who are enrolled.
 
     Args:
         user (User): a Django user.
@@ -2698,11 +2700,10 @@ def generate_program_certificates_on_completion(user, programs):
     results = []
     for program in programs:
         try:
-            with transaction.atomic():
-                if enroll_on_completion:
-                    enroll_in_completed_program(user, program)
-                if program.enrollments.filter(user=user, active=True).exists():
-                    results.append(generate_program_certificate(user, program))
+            if enroll_on_completion:
+                enroll_in_completed_program(user, program)
+            if program.enrollments.filter(user=user, active=True).exists():
+                results.append(generate_program_certificate(user, program))
         except Exception:  # noqa: PERF203
             log.exception(
                 "Failed to process program completion for user=%s program=%s",
