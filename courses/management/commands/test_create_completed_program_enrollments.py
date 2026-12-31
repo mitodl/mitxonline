@@ -612,13 +612,74 @@ def test_requiring_program_that_cannot_be_checked_is_reported(mocker):
     assert "  2  failed" in lines
 
 
-def test_requiring_program_that_is_incomplete_is_not_a_failure(mocker):
+@pytest.mark.parametrize("flag_on", [True, False])
+@pytest.mark.parametrize("parent_in_filter", [True, False])
+def test_failed_certificate_for_an_enrolled_learner_is_reported(
+    mocker, settings, parent_in_filter, flag_on
+):
+    """
+    A learner already enrolled in the requiring program, whose certificate for
+    it raised, is reported as failed and left to the nightly certificate job.
+    """
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = flag_on
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    ProgramRequirement.objects.filter(
+        program=parent, node_type=ProgramRequirementNodeType.OPERATOR
+    ).update(
+        operator=ProgramRequirement.Operator.MIN_NUMBER_OF.value, operator_value=None
+    )
+    user = UserFactory.create()
+    _pass_course(user, course)
+    ProgramEnrollmentFactory.create(user=user, program=parent)
+    _run_cascades(mocker)
+    args = ["--program", child.readable_id]
+    if parent_in_filter:
+        args += ["--program", parent.readable_id]
+    out = StringIO()
+
+    with pytest.raises(CommandError, match="1 learner and program pair failed"):
+        call_command(COMMAND, *args, stdout=out, stderr=out)
+
+    lines = out.getvalue().splitlines()
+    assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in lines
+    (failure,) = [line for line in lines if line.startswith(_line(user, parent, ""))]
+    assert failure.startswith(_line(user, parent, "failed: TypeError: "))
+    assert failure.endswith("the nightly certificate job retries the certificate")
+    assert "  1  failed" in lines
+
+
+def test_certificate_the_cascade_failed_to_issue_is_retried(mocker):
+    """A one-off error in the cascade doesn't cost an enrolled learner the certificate."""
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    ProgramEnrollmentFactory.create(user=user, program=parent)
+    _run_cascades(mocker)
+    # Only the cascade looks this name up in courses.api
+    mocker.patch(
+        "courses.api.generate_program_certificate", side_effect=RuntimeError("boom")
+    )
+
+    output = _run("--program", child.readable_id)
+
+    assert ProgramCertificate.objects.filter(user=user, program=parent).exists()
+    assert _line(user, parent, RESULT_CERTIFIED_BY_CASCADE) in output.splitlines()
+
+
+@pytest.mark.parametrize("enrolled", [True, False])
+def test_requiring_program_that_is_incomplete_is_not_a_failure(mocker, enrolled):
     """A requiring program the learner hasn't completed is left out of the report."""
     child, (course,) = _program()
     parent, _ = _program()
     parent.add_program_requirement(child)
     user = UserFactory.create()
     _pass_course(user, course)
+    if enrolled:
+        ProgramEnrollmentFactory.create(user=user, program=parent)
     _run_cascades(mocker)
 
     output = _run("--program", child.readable_id)
@@ -712,8 +773,14 @@ def test_certificate_issued_by_the_cascade_is_reported(mocker, parent_in_filter)
     assert _line(user, parent, RESULT_CERTIFIED_BY_CASCADE) in output.splitlines()
 
 
-def test_earlier_enrollment_in_a_requiring_program_is_not_reported(mocker):
-    """A requiring program the learner already finished is not this run's doing."""
+@pytest.mark.parametrize("parent_in_filter", [True, False])
+def test_earlier_enrollment_in_a_requiring_program_is_not_the_cascades(
+    mocker, parent_in_filter
+):
+    """
+    A requiring program the learner already finished is not this run's doing:
+    it is reported only when asked for, as an existing enrollment.
+    """
     child, (course,) = _program()
     parent = ProgramFactory.create()
     parent.add_program_requirement(child)
@@ -722,11 +789,18 @@ def test_earlier_enrollment_in_a_requiring_program_is_not_reported(mocker):
     ProgramEnrollmentFactory.create(user=user, program=parent)
     ProgramCertificateFactory.create(user=user, program=parent)
     _run_cascades(mocker)
+    args = ["--program", child.readable_id]
+    if parent_in_filter:
+        args += ["--program", parent.readable_id]
 
-    output = _run("--program", child.readable_id)
+    lines = _run(*args).splitlines()
 
-    assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in output.splitlines()
-    assert parent.readable_id not in output
+    assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in lines
+    assert [line for line in lines if parent.readable_id in line] == (
+        [_line(user, parent, ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS)]
+        if parent_in_filter
+        else []
+    )
 
 
 @pytest.mark.parametrize(

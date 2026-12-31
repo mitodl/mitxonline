@@ -38,7 +38,8 @@ learner and program pair that raises is rolled back, reported as failed, and
 makes the command exit with an error once the rest have been processed. Run it
 again to retry. A learner left out of a requiring program outside --program,
 because that check failed, is reported as failed too: retry that one with
---program for the requiring program.
+--program for the requiring program. If the learner was already enrolled in it
+and only the certificate failed, the nightly certificate job retries it.
 """
 
 import logging
@@ -235,10 +236,11 @@ class Command(BaseCommand):
             elif (
                 result == ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS
                 and user in certified
+                and program in get_live_programs_requiring(certified[user])
             ):
                 # A certificate this run issued for a required program may have
                 # already enrolled or certified the learner here.
-                result = self._cascade_result(user, program, started) or result
+                result = self._cascade_outcome(user, program, started) or result
             self._report(counts, user, program, result)
 
         self._report_cascaded(counts, seen, certified, started)
@@ -253,15 +255,7 @@ class Command(BaseCommand):
             for program in get_live_programs_requiring(certified_programs):
                 if (user.id, program.id) in seen:
                     continue
-                result = self._cascade_result(user, program, started)
-                if result is None:
-                    failure = self._cascade_failure(user, program)
-                    if failure is not None:
-                        self.stderr.write(
-                            f"{user.email} | {program.readable_id}: {RESULT_ERROR}: "
-                            f"{failure}. Retry with --program={program.readable_id}"
-                        )
-                        result = RESULT_ERROR
+                result = self._cascade_outcome(user, program, started)
                 if result is not None:
                     self._report(counts, user, program, result)
 
@@ -286,31 +280,50 @@ class Command(BaseCommand):
             return RESULT_CERTIFIED_BY_CASCADE
         return None
 
-    @staticmethod
-    def _cascade_failure(user, program):
+    def _cascade_outcome(self, user, program, started):
         """
-        Say why the check a required program's certificate triggers didn't
-        enroll a learner it should have, or None if it had nothing to do. It
-        logs its errors instead of raising them, so the signs of one are a
-        learner who is still eligible, or the same error raised here.
+        Say what this run's certificate for a required program did here,
+        including that it failed, or None if it had nothing to do.
+
+        The check that certificate triggers logs its errors instead of raising
+        them. So look for what it should have done: enroll a learner who is
+        still eligible, or certify one who is enrolled. The certificate is tried
+        again here, which either issues it or raises the error.
         """
-        if not is_enabled(features.PROGRAM_COMPLETION_ENROLLMENT):
-            return None
+        result = self._cascade_result(user, program, started)
+        if result is not None:
+            return result
+        enrolled = program.enrollments.filter(user=user, active=True).exists()
         try:
-            status = get_program_completion_enrollment_status(user, program)
+            if enrolled:
+                _, created, _ = generate_program_certificate_with_result(user, program)
+                return RESULT_CERTIFIED_BY_CASCADE if created else None
+            if (
+                not is_enabled(features.PROGRAM_COMPLETION_ENROLLMENT)
+                or get_program_completion_enrollment_status(user, program)
+                != ProgramCompletionEnrollmentStatus.ELIGIBLE
+            ):
+                return None
+            error = (
+                "completed, but not enrolled after a required program's "
+                "certificate was issued"
+            )
         except Exception as exc:
             log.exception(
                 "Failed to check program completion for user=%s program=%s",
                 user.id,
                 program.readable_id,
             )
-            return f"{type(exc).__name__}: {exc}"
-        if status == ProgramCompletionEnrollmentStatus.ELIGIBLE:
-            return (
-                "completed, but not enrolled after a required program's "
-                "certificate was issued"
-            )
-        return None
+            error = f"{type(exc).__name__}: {exc}"
+        advice = (
+            "Already enrolled, so the nightly certificate job retries the certificate"
+            if enrolled
+            else f"Retry with --program={program.readable_id}"
+        )
+        self.stderr.write(
+            f"{user.email} | {program.readable_id}: {RESULT_ERROR}: {error}. {advice}"
+        )
+        return RESULT_ERROR
 
     def _summarize(self, counts, *, dry_run):
         """Print the counts, and fail the command if any pair failed."""
