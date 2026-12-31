@@ -9,10 +9,10 @@ from django.urls import reverse
 from oauth2_provider.models import Application
 
 from openedx.constants import OPENEDX_SIGN_IN_REGISTRATION_TIMEOUT_SECONDS
-from openedx.models import OpenEdxUser
 from users.factories import UserFactory
 
-REDIRECT_URI = "https://openedx.odl.local/auth/complete/ol-oauth2/"
+OPENEDX_URL = "https://openedx.odl.local"
+REDIRECT_URI = f"{OPENEDX_URL}/auth/complete/ol-oauth2/"
 
 
 @pytest.mark.django_db
@@ -31,24 +31,12 @@ def test_well_known_openid_configuration(client, settings):
 @pytest.fixture
 def openedx_application(settings):
     """The OAuth client Open edX signs users in with"""
+    settings.OPENEDX_BASE_REDIRECT_URL = OPENEDX_URL
     # created by the openedx app's first migration
     application = Application.objects.get(name=settings.OPENEDX_OAUTH_APP_NAME)
     application.redirect_uris = REDIRECT_URI
     application.save()
     return application
-
-
-def _user_without_edx_account(openedx_user=None):
-    """Create a user with no Open edX account, or one that is incomplete"""
-    user = UserFactory.create()
-    user.openedx_users.all().delete()
-    if openedx_user:
-        OpenEdxUser.objects.create(
-            user=user,
-            edx_username=None if openedx_user == "no_username" else "a-username",
-            has_been_synced=False,
-        )
-    return user
 
 
 def _authorize_params(application, **overrides):
@@ -81,7 +69,17 @@ class TestOpenedxAuthorizationView:
         """Mock the Open edX account creation"""
         return mocker.patch("authentication.views.create_edx_user")
 
-    @pytest.mark.parametrize("openedx_user", [None, "no_username", "not_synced"])
+    @pytest.mark.parametrize(
+        "openedx_user",
+        [
+            {"openedx_user": None},
+            {
+                "openedx_user__edx_username": None,
+                "openedx_user__has_been_synced": False,
+            },
+            {"openedx_user__has_been_synced": False},
+        ],
+    )
     @pytest.mark.parametrize("edx_error", [None, Exception("edX is down")])
     def test_creates_missing_edx_user(
         self, client, openedx_application, mock_create, openedx_user, edx_error
@@ -91,7 +89,7 @@ class TestOpenedxAuthorizationView:
         issued. A failure to create it does not block the sign-in.
         """
         mock_create.side_effect = edx_error
-        user = _user_without_edx_account(openedx_user)
+        user = UserFactory.create(**openedx_user)
         client.force_login(user)
 
         response = client.get(
@@ -108,7 +106,7 @@ class TestOpenedxAuthorizationView:
         """With an approval step, the account is created only once the user approves"""
         openedx_application.skip_authorization = False
         openedx_application.save()
-        client.force_login(_user_without_edx_account())
+        client.force_login(UserFactory.create(openedx_user=None))
         params = _authorize_params(openedx_application)
         url = reverse("oauth2_provider:authorize")
 
@@ -129,6 +127,21 @@ class TestOpenedxAuthorizationView:
         mock_create.assert_not_called()
         _assert_code_issued(response)
 
+    def test_other_client(self, client, openedx_application, mock_create):
+        """A user signing in to another OAuth client is not given an Open edX account"""
+        redirect_uri = "https://mitxonline.odl.local/staff-dashboard/oauth2/login/"
+        openedx_application.redirect_uris = redirect_uri
+        openedx_application.save()
+        client.force_login(UserFactory.create(openedx_user=None))
+
+        response = client.get(
+            reverse("oauth2_provider:authorize"),
+            _authorize_params(openedx_application, redirect_uri=redirect_uri),
+        )
+
+        mock_create.assert_not_called()
+        assert "code=" in response.url
+
     @pytest.mark.parametrize(
         ("method", "signed_in", "overrides"),
         [
@@ -144,7 +157,7 @@ class TestOpenedxAuthorizationView:
     ):
         """No account is created unless a valid client is about to get a code"""
         if signed_in:
-            client.force_login(_user_without_edx_account())
+            client.force_login(UserFactory.create(openedx_user=None))
 
         getattr(client, method)(
             reverse("oauth2_provider:authorize"),
@@ -173,7 +186,7 @@ def test_authorize_continues_when_edx_registration_fails(
         f"{settings.OPENEDX_API_BASE_URL}/user_api/v1/account/registration/",
         **registration_response,
     )
-    client.force_login(_user_without_edx_account())
+    client.force_login(UserFactory.create(openedx_user=None))
 
     response = client.get(
         reverse("oauth2_provider:authorize"), _authorize_params(openedx_application)

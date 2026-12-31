@@ -23,14 +23,22 @@ class OpenedxAuthorizationView(AuthorizationView):
     Open edX signs users in through here, then reads /api/v0/userinfo/, which
     answers 409 for a user with no Open edX username. Otherwise the account is
     created at the first enrollment or basket, or by the periodic repair task, so
-    a new user can get here without one.
+    a new user can get here without one. Other OAuth clients, such as the staff
+    dashboard, need no Open edX account.
     """
 
     def create_authorization_response(self, request, scopes, credentials, allow):
         """Create a missing Open edX account before the client gets its code"""
         user = request.user
-        # Django routes HEAD to get() too; a prefetch must not create accounts
-        if allow and request.method != "HEAD" and not user.openedx_user_exists:
+        if (
+            allow
+            # Django routes HEAD to get() too; a prefetch must not create accounts
+            and request.method != "HEAD"
+            and credentials["redirect_uri"].startswith(
+                settings.OPENEDX_BASE_REDIRECT_URL
+            )
+            and not user.openedx_user_exists
+        ):
             warning = "No Open edX account for user %s; their sign-in there may fail"
             try:
                 create_edx_user(

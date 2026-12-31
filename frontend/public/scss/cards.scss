@@ -128,10 +128,6 @@ div.std-card {
             margin-bottom: 0;
         }
 
-        div.profile-student-type div.form-check {
-            margin-bottom: 10px;
-        }
-
         div.form-group {
 
             .form-error {
@@ -175,14 +171,6 @@ div.std-card {
                 span {
                     font-size: 14px;
                 }
-            }
-        }
-
-        div.small-gap {
-            margin-bottom: 10px !important;
-
-            div.col, div.col-6, div.col-5, div.col-4, div.col-3, div.col-2, div.col-1 {
-                margin-bottom: 0 !important;
             }
         }
 
@@ -231,13 +219,9 @@ div.std-card {
             background-position: center;
         }
 
-        &.create-account-page, &.financial-assistance-page, &.checkout-page {
+        &.financial-assistance-page, &.checkout-page {
             div.form-group {
                 margin-bottom: 16px;
-            }
-
-            div.form-check {
-                margin-bottom: 10px;
             }
 
             label.label-helptext {
@@ -371,7 +355,7 @@ div.std-card-body, div.enrolled-item, div.cart-helptext {
         }
 
         div.std-card-body {
-            &.create-account-page, &.financial-assistance-page, &.checkout-page {
+            &.financial-assistance-page, &.checkout-page {
                 label.label-helptext {
                     display: flex;
                     flex-direction: column !important;
