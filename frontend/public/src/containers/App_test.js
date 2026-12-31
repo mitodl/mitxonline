@@ -67,10 +67,10 @@ describe("Top-level App", () => {
   })
 
   it("fetches user data on load and renders user in the header", async () => {
-    helper.handleRequestStub.returns(anonymousUser)
+    helper.handleRequestStub.returns({ status: 200, body: anonymousUser })
     const { inner } = await renderPage()
     // So we look to be sure the next child is there, which is <Header />, which is not there otherwise
-    assert.exists(inner.find("Header"))
+    assert.isTrue(inner.find("Header").exists())
     sinon.assert.calledWith(
       helper.handleRequestStub,
       "/api/v0/users/current_user/",
@@ -185,22 +185,5 @@ describe("Top-level App", () => {
     )
     const { inner } = await renderPage()
     assert.isFalse(inner.find("Header").exists())
-  })
-
-  it("renders header on the profile page", async () => {
-    helper.handleRequestStub.returns(anonymousUser)
-    renderPage = helper.configureMountRenderer(
-      App,
-      InnerApp,
-      {},
-      {
-        match:    { url: routes.root },
-        location: {
-          pathname: routes.profile
-        }
-      }
-    )
-    const { inner } = await renderPage()
-    assert.exists(inner.find("Header"))
   })
 })

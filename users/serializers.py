@@ -225,7 +225,10 @@ class UserSerializer(serializers.ModelSerializer):
             # this side-effects such that user.legal_address is updated in-place
             if legal_address_data:
                 address_serializer = LegalAddressSerializer(
-                    instance.legal_address, data=legal_address_data
+                    # some existing users have no row yet
+                    getattr(instance, "legal_address", None)
+                    or LegalAddress(user=instance),
+                    data=legal_address_data,
                 )
                 if address_serializer.is_valid(raise_exception=True):
                     address_serializer.save()

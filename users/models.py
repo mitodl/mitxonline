@@ -477,6 +477,7 @@ class UserProfile(TimestampedModel):
     user = models.OneToOneField(
         User, on_delete=models.CASCADE, related_name="user_profile"
     )
+    # Unused. To be dropped one release after the code that read it was removed.
     completed_onboarding = models.BooleanField(
         default=False,
         blank=True,

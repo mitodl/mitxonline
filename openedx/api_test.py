@@ -310,6 +310,73 @@ def test_create_edx_user(  # noqa: PLR0913
 
 @pytest.mark.usefixtures("application")
 @responses.activate
+def test_create_edx_user_without_address_or_profile(settings):
+    """A user with no LegalAddress or UserProfile row still gets an edX user"""
+    user = UserFactory.create(
+        legal_address=None, user_profile=None, openedx_user__has_been_synced=False
+    )
+    registration = responses.add(
+        responses.POST,
+        f"{settings.OPENEDX_API_BASE_URL}/user_api/v1/account/registration/",
+        json=dict(success=True),  # noqa: C408
+        status=status.HTTP_200_OK,
+    )
+
+    assert create_edx_user(user) is True
+
+    body = dict(parse_qsl(registration.calls[0].request.body))
+    assert body["email"] == user.email
+    assert "country" not in body
+    assert "year_of_birth" not in body
+    assert (
+        registration.calls[0].request.req_kwargs["timeout"]
+        == settings.EDX_API_CLIENT_TIMEOUT
+    )
+
+
+@pytest.mark.usefixtures("application")
+@responses.activate
+def test_create_edx_user_timeout_covers_duplicate_email_fix(settings):
+    """The caller's timeout applies to registration and to the duplicate email fix"""
+    user = UserFactory.create(openedx_user__has_been_synced=False)
+    responses.add(
+        responses.POST,
+        f"{settings.OPENEDX_API_BASE_URL}/user_api/v1/account/registration/",
+        json={"error_code": "duplicate-email"},
+        status=status.HTTP_409_CONFLICT,
+    )
+    responses.add(
+        responses.POST,
+        f"{settings.OPENEDX_API_BASE_URL}/api/lti-user-fix/",
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+    assert create_edx_user(user, timeout=7) is False
+
+    assert [c.request.req_kwargs["timeout"] for c in responses.calls] == [7, 7]
+
+
+@pytest.mark.usefixtures("application")
+@responses.activate
+def test_create_edx_user_releases_lock_when_already_synced(mocker):
+    """The lock is released when another process synced the user while we waited for it"""
+    user = UserFactory.create(openedx_user__has_been_synced=False)
+    lock = mocker.patch("openedx.api.get_redis_lock").return_value
+
+    def sync_elsewhere(**_):
+        user.openedx_users.update(has_been_synced=True)
+        return True
+
+    lock.acquire.side_effect = sync_elsewhere
+
+    assert create_edx_user(user) is True
+
+    lock.release.assert_called_once_with()
+    assert len(responses.calls) == 0
+
+
+@pytest.mark.usefixtures("application")
+@responses.activate
 def test_create_edx_user_logs_failed_existence_check(mocker, settings):
     """A failed edX user lookup is logged instead of swallowed"""
     patched_log_warning = mocker.patch("openedx.api.log.warning")
@@ -2540,10 +2607,15 @@ def test_reconcile_edx_username_conflict():
 
 @patch("openedx.api.get_valid_edx_api_auth")
 @patch("openedx.api.requests.Session")
-def test_update_edx_user_profile_success(mock_session, mock_get_auth, mocker, user):
+@pytest.mark.parametrize("has_rows", [True, False])
+def test_update_edx_user_profile_success(mock_session, mock_get_auth, mocker, has_rows):
     """
-    Test that update_edx_user_profile makes a call to update the user profile in Open edX via an API client
+    Test that update_edx_user_profile makes a call to update the user profile in Open edX via an API client,
+    including for a user with no LegalAddress or UserProfile row
     """
+    user = UserFactory.create(
+        **({} if has_rows else {"legal_address": None, "user_profile": None})
+    )
     mock_auth = mocker.MagicMock()
     mock_auth.access_token = "token"  # noqa: S105
     mock_get_auth.return_value = mock_auth
@@ -2554,6 +2626,11 @@ def test_update_edx_user_profile_success(mock_session, mock_get_auth, mocker, us
 
     update_edx_user_profile(user)
     mock_session.return_value.patch.assert_called_once()
+    data = mock_session.return_value.patch.call_args.kwargs["json"]
+    assert data["country"] == (user.legal_address.country if has_rows else None)
+    assert data["year_of_birth"] == (
+        user.user_profile.year_of_birth if has_rows else None
+    )
 
 
 @patch("openedx.api.get_valid_edx_api_auth")

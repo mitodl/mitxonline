@@ -5,7 +5,6 @@ from django.urls import reverse
 from pytest_lazy_fixtures import lf
 from rest_framework import status
 
-from openedx.models import OpenEdxUser
 from users.factories import UserFactory
 
 pytestmark = [
@@ -14,97 +13,37 @@ pytestmark = [
 ]
 
 
-AUTHORIZE_URL = "/oauth2/authorize/?client_id=abc&response_type=code"
-
-
-def _user_without_edx_account(openedx_user=None):
-    """Create a user with no Open edX account, or one that is incomplete"""
-    user = UserFactory.create()
-    user.openedx_users.all().delete()
-    if openedx_user:
-        OpenEdxUser.objects.create(
-            user=user,
-            edx_username=None if openedx_user == "no_username" else "a-username",
-            has_been_synced=False,
-        )
-    return user
-
-
+@pytest.mark.parametrize("signed_in", [True, False])
 @pytest.mark.parametrize(
-    "next_url",
-    ["/dashboard", "http://openedx.odl.local/courses/abc", AUTHORIZE_URL],
-)
-@pytest.mark.parametrize("query", ["", "&skip_onboarding=0", "&skip_onboarding=1"])
-def test_custom_login_view_redirects_to_next(mocker, settings, client, next_url, query):
-    """
-    GatewayLoginView sends every signed-in user straight to `next`, and leaves
-    Open edX alone for a user who already has an account there
-    """
-    mock_create = mocker.patch("authentication.api_gateway.views.create_edx_user")
-    settings.ALLOWED_REDIRECT_HOSTS.append("openedx.odl.local")
-    client.force_login(UserFactory.create())
-
-    response = client.get(
-        f"{reverse('gateway-login')}?{urlencode({'next': next_url})}{query}"
-    )
-
-    assert response.status_code == 302
-    assert response.url == next_url
-    mock_create.assert_not_called()
-
-
-@pytest.mark.parametrize("openedx_user", [None, "no_username", "not_synced"])
-@pytest.mark.parametrize("edx_fails", [True, False])
-def test_custom_login_view_creates_missing_edx_user(
-    mocker, client, openedx_user, edx_fails
-):
-    """
-    A user who is signing in to Open edX and has no account there gets one
-    before the redirect. A failure to create it does not block the login.
-    """
-    mock_create = mocker.patch(
-        "authentication.api_gateway.views.create_edx_user",
-        side_effect=Exception("edX is down") if edx_fails else None,
-    )
-    user = _user_without_edx_account(openedx_user)
-    client.force_login(user)
-
-    response = client.get(
-        f"{reverse('gateway-login')}?{urlencode({'next': AUTHORIZE_URL})}"
-    )
-
-    mock_create.assert_called_once_with(user)
-    assert response.status_code == 302
-    assert response.url == AUTHORIZE_URL
-
-
-@pytest.mark.parametrize(
-    ("method", "signed_in", "next_url"),
+    ("query", "expected"),
     [
-        # Any login that is not an Open edX sign-in must not wait on Open edX
-        ("get", True, "/dashboard"),
-        ("get", True, "/cms/"),
-        ("get", True, "/dashboard?next=/oauth2/authorize/"),
-        # A prefetch or link check
-        ("head", True, AUTHORIZE_URL),
-        ("get", False, AUTHORIZE_URL),
+        ({"next": "/dashboard"}, "/dashboard"),
+        (
+            {"next": "http://openedx.odl.local/courses/abc"},
+            "http://openedx.odl.local/courses/abc",
+        ),
+        (
+            {"next": "/oauth2/authorize/?client_id=abc&response_type=code"},
+            "/oauth2/authorize/?client_id=abc&response_type=code",
+        ),
+        # No `next`, or one that is off-site, falls back to the dashboard
+        ({}, "/dashboard"),
+        ({"next": "https://evil.example/steal"}, "/dashboard"),
+        ({"next": "//evil.example/steal"}, "/dashboard"),
     ],
 )
-def test_custom_login_view_leaves_edx_alone(
-    mocker, client, method, signed_in, next_url
+def test_custom_login_view_redirects_to_next(
+    settings, client, signed_in, query, expected
 ):
-    """Only a GET by a signed-in user on the way to Open edX creates an account"""
-    mock_create = mocker.patch("authentication.api_gateway.views.create_edx_user")
+    """GatewayLoginView sends every user, first-time or not, to a safe `next`"""
+    settings.ALLOWED_REDIRECT_HOSTS.append("openedx.odl.local")
     if signed_in:
-        client.force_login(_user_without_edx_account())
+        client.force_login(UserFactory.create())
 
-    response = getattr(client, method)(
-        f"{reverse('gateway-login')}?{urlencode({'next': next_url})}"
-    )
+    response = client.get(f"{reverse('gateway-login')}?{urlencode(query)}")
 
-    mock_create.assert_not_called()
     assert response.status_code == 302
-    assert response.url == next_url
+    assert response.url == expected
 
 
 @pytest.mark.parametrize(

@@ -115,17 +115,18 @@ def create_user(user, edx_username=None):
 
 def _build_user_data(user, current_username, access_token):
     """Build the user data dictionary for the edX API request."""
+    # some existing users have no row for one or both of these
+    legal_address = getattr(user, "legal_address", None)
+    user_profile = getattr(user, "user_profile", None)
     return dict(
         username=current_username,
         email=user.email,
         name=user.name,
-        country=(user.legal_address.country if user.legal_address else None),
-        state=(user.legal_address.us_state if user.legal_address else None),
-        gender=(user.user_profile.gender if user.user_profile else None),
-        year_of_birth=(user.user_profile.year_of_birth if user.user_profile else None),
-        level_of_education=(
-            user.user_profile.level_of_education if user.user_profile else None
-        ),
+        country=(legal_address.country if legal_address else None),
+        state=(legal_address.us_state if legal_address else None),
+        gender=(user_profile.gender if user_profile else None),
+        year_of_birth=(user_profile.year_of_birth if user_profile else None),
+        level_of_education=(user_profile.level_of_education if user_profile else None),
         provider=settings.OPENEDX_OAUTH_PROVIDER,
         access_token=access_token.token,
         **OPENEDX_REQUEST_DEFAULTS,
@@ -310,7 +311,9 @@ def _set_edx_error(open_edx_user, data):
     open_edx_user.save()
 
 
-def _create_edx_user_request(open_edx_user, user, access_token):  # noqa: C901, PLR0915
+def _create_edx_user_request(  # noqa: C901, PLR0915
+    open_edx_user, user, access_token, timeout=None
+):
     """
     Handle the actual user creation request to Open edX with retry logic for duplicate usernames.
 
@@ -318,6 +321,8 @@ def _create_edx_user_request(open_edx_user, user, access_token):  # noqa: C901, 
         open_edx_user (OpenEdxUser): the OpenEdxUser instance
         user (user.models.User): the application user
         access_token (AccessToken): the access token for the request
+        timeout (int): seconds to wait for each request to Open edX
+            (optional, defaults to EDX_API_CLIENT_TIMEOUT)
 
     Returns:
         bool: True if user was created successfully, False otherwise
@@ -350,13 +355,13 @@ def _create_edx_user_request(open_edx_user, user, access_token):  # noqa: C901, 
         log.debug("Failed to acquire lock: %s", lock_name)
         return False
 
-    # now that we have the lock, refresh the user and bail if synced by another process
-    open_edx_user.refresh_from_db()
-    if open_edx_user.has_been_synced:
-        log.debug("User has already been synced")
-        return True
-
     try:
+        # now that we have the lock, refresh the user and bail if synced by another process
+        open_edx_user.refresh_from_db()
+        if open_edx_user.has_been_synced:
+            log.debug("User has already been synced")
+            return True
+
         resp = None
         data = None
         tried_duplicate_email_fix = False
@@ -374,7 +379,7 @@ def _create_edx_user_request(open_edx_user, user, access_token):  # noqa: C901, 
             resp = req_session.post(
                 edx_url(OPENEDX_REGISTER_USER_PATH),
                 data=user_data,
-                timeout=settings.EDX_API_CLIENT_TIMEOUT,
+                timeout=timeout or settings.EDX_API_CLIENT_TIMEOUT,
             )
 
             if resp.status_code == status.HTTP_200_OK:
@@ -387,7 +392,7 @@ def _create_edx_user_request(open_edx_user, user, access_token):  # noqa: C901, 
             # Only try for LTI user duplicate email error fix if the response error was duplicate-email
             if _is_duplicate_email_error(resp, data) and not tried_duplicate_email_fix:
                 tried_duplicate_email_fix = True
-                client = get_edx_api_lti_dup_email_client()
+                client = get_edx_api_lti_dup_email_client(timeout=timeout)
                 dup_email_fix_resp = client.fix_lti_user(email=user.email)
                 # If the LTI API fixed the duplicate email issue, Retry account creation
                 if dup_email_fix_resp.status_code == status.HTTP_200_OK:
@@ -441,13 +446,15 @@ def _edx_user_exists(user):
     return True
 
 
-def create_edx_user(user, edx_username=None):
+def create_edx_user(user, edx_username=None, *, timeout=None):
     """
     Makes a request to create an equivalent user in Open edX
 
     Args:
         user (user.models.User): the application user
         edx_username (str): the username to use in Open edX
+        timeout (int): seconds to wait for each request to Open edX
+            (optional, defaults to EDX_API_CLIENT_TIMEOUT)
     """
     ignore_edx_failures = settings.FEATURES.get(features.IGNORE_EDX_FAILURES, False)
 
@@ -485,7 +492,7 @@ def create_edx_user(user, edx_username=None):
         return False
 
     try:
-        return _create_edx_user_request(open_edx_user, user, access_token)
+        return _create_edx_user_request(open_edx_user, user, access_token, timeout)
     except Exception:
         log.exception("create_edx_user: failed to create edX user for: %s", user.id)
         if not ignore_edx_failures:
@@ -664,19 +671,20 @@ def update_edx_user_profile(user):
         return
 
     auth = get_valid_edx_api_auth(user)
+    # some existing users have no row for one or both of these
+    legal_address = getattr(user, "legal_address", None)
+    user_profile = getattr(user, "user_profile", None)
     req_session = requests.Session()
     resp = req_session.patch(
         edx_url(urljoin(OPENEDX_UPDATE_USER_PATH, user.edx_username)),
         json=dict(  # noqa: C408
             name=user.name,
-            country=user.legal_address.country if user.legal_address else None,
-            state=user.legal_address.edx_us_state if user.legal_address else None,
-            gender=user.user_profile.edx_gender if user.user_profile else None,
-            year_of_birth=(
-                user.user_profile.year_of_birth if user.user_profile else None
-            ),
+            country=legal_address.country if legal_address else None,
+            state=legal_address.edx_us_state if legal_address else None,
+            gender=user_profile.edx_gender if user_profile else None,
+            year_of_birth=user_profile.year_of_birth if user_profile else None,
             level_of_education=(
-                user.user_profile.level_of_education if user.user_profile else None
+                user_profile.level_of_education if user_profile else None
             ),
         ),
         headers={
@@ -1009,9 +1017,13 @@ def get_edx_api_client(user, ttl_in_seconds=OPENEDX_AUTH_DEFAULT_TTL_IN_SECONDS)
     )
 
 
-def get_edx_api_service_client():
+def get_edx_api_service_client(*, timeout=None):
     """
     Gets an edx api client instance for the service worker user
+
+    Args:
+        timeout (int): seconds to wait for each request
+            (optional, defaults to EDX_API_CLIENT_TIMEOUT)
 
     Returns:
          EdxApi: edx api service worker client instance
@@ -1022,7 +1034,7 @@ def get_edx_api_service_client():
     edx_client = EdxApi(
         {"access_token": settings.OPENEDX_SERVICE_WORKER_API_TOKEN},
         settings.OPENEDX_API_BASE_URL,
-        timeout=settings.EDX_API_CLIENT_TIMEOUT,
+        timeout=timeout or settings.EDX_API_CLIENT_TIMEOUT,
     )
 
     return edx_client  # noqa: RET504
@@ -1290,14 +1302,18 @@ def get_edx_api_course_detail_client():
     return edx_client.course_detail
 
 
-def get_edx_api_lti_dup_email_client():
+def get_edx_api_lti_dup_email_client(*, timeout=None):
     """
-    Gets an edx api client instance for use with the grades api
+    Gets an edx api client instance for fixing an LTI user's duplicate email
+
+    Args:
+        timeout (int): seconds to wait for each request
+            (optional, defaults to EDX_API_CLIENT_TIMEOUT)
 
     Returns:
-        CourseDetails: edx api course client instance
+        LTITools: edx api LTI tools client instance
     """
-    edx_client = get_edx_api_service_client()
+    edx_client = get_edx_api_service_client(timeout=timeout)
     return edx_client.lti_tools
 
 

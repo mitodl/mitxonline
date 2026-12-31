@@ -1,12 +1,50 @@
 """Authentication views"""
 
+import logging
 from urllib.parse import urljoin
 
 from django.conf import settings
 from django.shortcuts import reverse
+from oauth2_provider.views import AuthorizationView
 from rest_framework.decorators import api_view, permission_classes, renderer_classes
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
+
+from openedx.api import create_edx_user
+from openedx.constants import OPENEDX_SIGN_IN_REGISTRATION_TIMEOUT_SECONDS
+
+log = logging.getLogger(__name__)
+
+
+class OpenedxAuthorizationView(AuthorizationView):
+    """
+    OAuth authorize view that gives the user an Open edX account if they have none
+
+    Open edX signs users in through here, then reads /api/v0/userinfo/, which
+    answers 409 for a user with no Open edX username. Otherwise the account is
+    created at the first enrollment or basket, or by the periodic repair task, so
+    a new user can get here without one.
+    """
+
+    def create_authorization_response(self, request, scopes, credentials, allow):
+        """Create a missing Open edX account before the client gets its code"""
+        user = request.user
+        # Django routes HEAD to get() too; a prefetch must not create accounts
+        if allow and request.method != "HEAD" and not user.openedx_user_exists:
+            warning = "No Open edX account for user %s; their sign-in there may fail"
+            try:
+                create_edx_user(
+                    user, timeout=OPENEDX_SIGN_IN_REGISTRATION_TIMEOUT_SECONDS
+                )
+            except Exception:  # noqa: BLE001
+                log.warning(warning, user.id, exc_info=True)
+            else:
+                # A rejected registration returns instead of raising
+                if not user.openedx_user_exists:
+                    log.warning(warning, user.id)
+        return super().create_authorization_response(
+            request, scopes, credentials, allow
+        )
 
 
 @api_view(["GET"])

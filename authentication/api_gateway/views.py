@@ -1,6 +1,5 @@
 """Authentication views"""
 
-import logging
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from django.conf import settings
@@ -20,14 +19,8 @@ from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 
 from main.versioning import NoVersioning
-from openedx.api import create_edx_user
 
 User = get_user_model()
-
-log = logging.getLogger(__name__)
-
-# Where Open edX sends a user to sign in through this app
-OAUTH_AUTHORIZE_PATH = "/oauth2/authorize"
 
 
 def get_redirect_url(request, default="/dashboard"):
@@ -66,26 +59,7 @@ class GatewayLoginView(View):
         """
         GET endpoint for logging a user in.
         """
-        redirect_url = get_redirect_url(request)
-        user = request.user
-        if (
-            # Django routes HEAD here too; a prefetch must not create accounts
-            request.method == "GET"
-            and user.is_authenticated
-            and urlsplit(redirect_url).path.startswith(OAUTH_AUTHORIZE_PATH)
-            and not user.openedx_user_exists
-        ):
-            # Open edX is signing this user in and needs an account there. One
-            # is otherwise only created at the first enrollment or basket.
-            try:
-                create_edx_user(user)
-            except Exception:  # noqa: BLE001
-                # create_edx_user has logged the cause
-                log.warning(
-                    "No Open edX account for user %s; their Open edX sign-in may fail",
-                    user.id,
-                )
-        return redirect(redirect_url)
+        return redirect(get_redirect_url(request))
 
 
 class SwitchSessionView(RedirectView):

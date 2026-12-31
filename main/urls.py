@@ -23,6 +23,7 @@ from wagtail import urls as wagtail_urls
 from wagtail.admin import urls as wagtailadmin_urls
 from wagtail.documents import urls as wagtaildocs_urls
 
+from authentication.views import OpenedxAuthorizationView
 from cms.views import instructor_page
 from cms.wagtail_api.urls import api_router as wagtail_api_router
 from main.views import (
@@ -43,7 +44,19 @@ urlpatterns = [
     path(
         "oauth2/",
         include(
-            (base_urlpatterns + oidc_urlpatterns, "oauth2_provider"),
+            (
+                [
+                    # Listed first, so it is used instead of the library's view
+                    path(
+                        "authorize/",
+                        OpenedxAuthorizationView.as_view(),
+                        name="authorize",
+                    ),
+                    *base_urlpatterns,
+                    *oidc_urlpatterns,
+                ],
+                "oauth2_provider",
+            ),
             namespace="oauth2_provider",
         ),
     ),
