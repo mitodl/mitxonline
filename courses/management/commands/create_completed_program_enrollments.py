@@ -91,6 +91,9 @@ RESULT_ENROLLED_BY_CASCADE = (
 RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE = (
     f"{RESULT_ENROLLED_BY_CASCADE}, no certificate yet"
 )
+RESULT_ENROLLED_BY_CASCADE_REVOKED = (
+    f"{RESULT_ENROLLED_BY_CASCADE}, has a revoked certificate"
+)
 RESULT_CERTIFIED_BY_CASCADE = (
     "already enrolled, certificate created after a required program's certificate"
 )
@@ -251,14 +254,14 @@ class Command(BaseCommand):
                 if (user.id, program.id) in seen:
                     continue
                 result = self._cascade_result(user, program, started)
-                if result is None and self._cascade_failed(user, program):
-                    self.stderr.write(
-                        f"{user.email} | {program.readable_id}: {RESULT_ERROR}: "
-                        "completed, but not enrolled after a required program's "
-                        "certificate was issued. Retry with "
-                        f"--program={program.readable_id}"
-                    )
-                    result = RESULT_ERROR
+                if result is None:
+                    failure = self._cascade_failure(user, program)
+                    if failure is not None:
+                        self.stderr.write(
+                            f"{user.email} | {program.readable_id}: {RESULT_ERROR}: "
+                            f"{failure}. Retry with --program={program.readable_id}"
+                        )
+                        result = RESULT_ERROR
                 if result is not None:
                     self._report(counts, user, program, result)
 
@@ -268,31 +271,50 @@ class Command(BaseCommand):
         Say what this run's certificate for a required program did here, or
         None if it changed nothing.
         """
-        certificates = ProgramCertificate.all_objects.filter(
-            user=user, program=program, is_revoked=False
-        )
+        certificate = ProgramCertificate.all_objects.filter(
+            user=user, program=program
+        ).first()
         if ProgramEnrollment.all_objects.filter(
             user=user, program=program, created_on__gte=started
         ).exists():
-            if certificates.exists():
-                return RESULT_ENROLLED_BY_CASCADE
-            return RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE
-        if certificates.filter(created_on__gte=started).exists():
+            if certificate is None:
+                return RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE
+            if certificate.is_revoked:
+                return RESULT_ENROLLED_BY_CASCADE_REVOKED
+            return RESULT_ENROLLED_BY_CASCADE
+        if (
+            certificate is not None
+            and not certificate.is_revoked
+            and certificate.created_on >= started
+        ):
             return RESULT_CERTIFIED_BY_CASCADE
         return None
 
     @staticmethod
-    def _cascade_failed(user, program):
+    def _cascade_failure(user, program):
         """
-        Say whether the learner should have been enrolled by the check a
-        required program's certificate triggers. It logs its errors instead of
-        raising them, so an eligible learner is the only sign of one.
+        Say why the check a required program's certificate triggers didn't
+        enroll a learner it should have, or None if it had nothing to do. It
+        logs its errors instead of raising them, so the signs of one are a
+        learner who is still eligible, or the same error raised here.
         """
-        return (
-            is_enabled(features.PROGRAM_COMPLETION_ENROLLMENT)
-            and get_program_completion_enrollment_status(user, program)
-            == ProgramCompletionEnrollmentStatus.ELIGIBLE
-        )
+        if not is_enabled(features.PROGRAM_COMPLETION_ENROLLMENT):
+            return None
+        try:
+            status = get_program_completion_enrollment_status(user, program)
+        except Exception as exc:
+            log.exception(
+                "Failed to check program completion for user=%s program=%s",
+                user.id,
+                program.readable_id,
+            )
+            return f"{type(exc).__name__}: {exc}"
+        if status == ProgramCompletionEnrollmentStatus.ELIGIBLE:
+            return (
+                "completed, but not enrolled after a required program's "
+                "certificate was issued"
+            )
+        return None
 
     def _summarize(self, counts, *, dry_run):
         """Print the counts, and fail the command if any pair failed."""
@@ -334,8 +356,9 @@ class Command(BaseCommand):
             raise CommandError(
                 f"Could not find programs with readable_id: {', '.join(sorted(missing))}."  # noqa: EM102
             )
-        # In the order given, without repeats, except that a program comes
-        # after the programs it requires.
+        # Without repeats, and with each program after the programs it requires.
+        # The order given only holds between programs that nest the same number
+        # of programs, so unrelated programs can be reordered too.
         return _required_first(
             found[readable_id] for readable_id in dict.fromkeys(readable_ids)
         )

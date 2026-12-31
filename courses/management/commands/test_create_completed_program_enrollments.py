@@ -9,6 +9,7 @@ from django.core.management.base import CommandError
 from courses.api import (
     ProgramCertificateResult,
     ProgramCertificateSkipReason,
+    ProgramCompletionEnrollmentStatus,
     enroll_in_completed_program,
     generate_program_certificate_with_result,
     get_program_completion_enrollment_status,
@@ -31,6 +32,7 @@ from courses.management.commands.create_completed_program_enrollments import (
     RESULT_CERTIFIED_BY_CASCADE,
     RESULT_ENROLLED_BY_CASCADE,
     RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE,
+    RESULT_ENROLLED_BY_CASCADE_REVOKED,
     RESULT_ENROLLED_CERTIFIED,
     RESULT_ENROLLED_HAS_CERTIFICATE,
     RESULT_ENROLLED_NO_CERTIFICATE,
@@ -46,6 +48,8 @@ from courses.models import (
     ProgramCertificate,
     ProgramEnrollment,
     ProgramEnrollmentAudit,
+    ProgramRequirement,
+    ProgramRequirementNodeType,
 )
 from main import features
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
@@ -527,10 +531,8 @@ def test_repeated_user_is_processed_once():
     assert f"1  {RESULT_ENROLLED_CERTIFIED}" in output
 
 
-def test_cascade_enrollment_with_revoked_certificate_is_not_reported_as_certified(
-    mocker,
-):
-    """A revoked certificate doesn't count as the cascade having issued one."""
+def test_cascade_enrollment_with_revoked_certificate_is_reported_as_such(mocker):
+    """No certificate will follow for a learner whose certificate is revoked, so say so."""
     child, (course,) = _program()
     parent = ProgramFactory.create()
     parent.add_program_requirement(child)
@@ -543,8 +545,7 @@ def test_cascade_enrollment_with_revoked_certificate_is_not_reported_as_certifie
 
     assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
     assert (
-        _line(user, parent, RESULT_ENROLLED_BY_CASCADE_NO_CERTIFICATE)
-        in output.splitlines()
+        _line(user, parent, RESULT_ENROLLED_BY_CASCADE_REVOKED) in output.splitlines()
     )
 
 
@@ -574,6 +575,103 @@ def test_failed_cascade_is_reported(mocker):
     assert failure.startswith(_line(user, parent, "failed: "))
     assert failure.endswith(f"--program={parent.readable_id}")
     assert "  1  failed" in lines
+
+
+def test_requiring_program_that_cannot_be_checked_is_reported(mocker):
+    """
+    When evaluating the requiring program is what broke the cascade, each
+    learner is reported as failed, and the run still finishes with its counts.
+    """
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    # A "Minimum # of" group with no number can't be evaluated
+    ProgramRequirement.objects.filter(
+        program=parent, node_type=ProgramRequirementNodeType.OPERATOR
+    ).update(
+        operator=ProgramRequirement.Operator.MIN_NUMBER_OF.value, operator_value=None
+    )
+    users = UserFactory.create_batch(2)
+    for user in users:
+        _pass_course(user, course)
+    _run_cascades(mocker)
+    out = StringIO()
+
+    with pytest.raises(CommandError, match="2 learner and program pairs failed"):
+        call_command(COMMAND, "--program", child.readable_id, stdout=out, stderr=out)
+
+    lines = out.getvalue().splitlines()
+    for user in users:
+        assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in lines
+        (failure,) = [
+            line for line in lines if line.startswith(_line(user, parent, ""))
+        ]
+        assert failure.startswith(_line(user, parent, "failed: TypeError: "))
+        assert failure.endswith(f"--program={parent.readable_id}")
+    assert f"  2  {RESULT_ENROLLED_CERTIFIED}" in lines
+    assert "  2  failed" in lines
+
+
+def test_requiring_program_that_is_incomplete_is_not_a_failure(mocker):
+    """A requiring program the learner hasn't completed is left out of the report."""
+    child, (course,) = _program()
+    parent, _ = _program()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    _run_cascades(mocker)
+
+    output = _run("--program", child.readable_id)
+
+    assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in output.splitlines()
+    assert parent.readable_id not in output
+
+
+def test_cascades_from_each_of_a_learners_programs_are_reported(mocker):
+    """The programs requiring any program certified for a learner are reported."""
+    user = UserFactory.create()
+    children, parents = [], []
+    for _ in range(2):
+        child, (course,) = _program()
+        parent = ProgramFactory.create()
+        parent.add_program_requirement(child)
+        _pass_course(user, course)
+        children.append(child)
+        parents.append(parent)
+    _run_cascades(mocker)
+
+    lines = _run(
+        *(arg for child in children for arg in ("--program", child.readable_id))
+    ).splitlines()
+
+    for parent in parents:
+        assert _line(user, parent, RESULT_ENROLLED_BY_CASCADE) in lines
+
+
+def test_earlier_enrollment_is_reported_after_another_program_is_certified(mocker):
+    """
+    A program the learner was already enrolled in says so, even when this run
+    issued them a certificate for a different one.
+    """
+    program, (course,) = _program()
+    enrolled_program, (other_course,) = _program()
+    user = UserFactory.create()
+    _pass_course(user, course)
+    _pass_course(user, other_course)
+    ProgramEnrollmentFactory.create(user=user, program=enrolled_program)
+    _run_cascades(mocker)
+
+    lines = _run(
+        "--program", program.readable_id, "--program", enrolled_program.readable_id
+    ).splitlines()
+
+    assert _line(user, program, RESULT_ENROLLED_CERTIFIED) in lines
+    assert (
+        _line(
+            user, enrolled_program, ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS
+        )
+        in lines
+    )
 
 
 def test_requiring_program_left_out_with_the_flag_off_is_not_a_failure(
@@ -650,6 +748,12 @@ def test_earlier_enrollment_in_a_requiring_program_is_not_reported(mocker):
             RESULT_ENROLLED_HAS_CERTIFICATE,
         ),
         (
+            {"is_revoked": False},
+            False,
+            RESULT_WOULD_ENROLL_HAS_CERTIFICATE,
+            RESULT_ENROLLED_HAS_CERTIFICATE,
+        ),
+        (
             {"is_revoked": True},
             True,
             RESULT_WOULD_ENROLL_REVOKED,
@@ -717,15 +821,16 @@ def test_error_is_logged_and_the_rest_are_processed(mocker, dry_run):
     log_mock.exception.assert_called_once()
 
 
+@pytest.mark.parametrize("extra_args", [(), ("--dry-run",)])
 @pytest.mark.parametrize("filter_by", ["user", "program"])
-def test_deactivated_learner_is_skipped(filter_by):
+def test_deactivated_learner_is_skipped(filter_by, extra_args):
     """A deactivated learner, such as a retired one, gets nothing."""
     program, (course,) = _program()
     user = UserFactory.create(is_active=False)
     _pass_course(user, course)
     value = user.email if filter_by == "user" else program.readable_id
 
-    output = _run(f"--{filter_by}", value)
+    output = _run(f"--{filter_by}", value, *extra_args)
 
     assert _line(user, program, RESULT_INACTIVE_USER) in output.splitlines()
     assert not ProgramEnrollment.all_objects.exists()
