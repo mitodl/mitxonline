@@ -7,7 +7,7 @@ import { mount } from "enzyme"
 import AddlProfileFieldsForm from "./AddlProfileFieldsForm"
 
 describe("AddlProfileFieldsForm", () => {
-  const user = {
+  const user: Object = {
     name:          "Test User",
     email:         "test@example.com",
     legal_address: {
