@@ -18,19 +18,19 @@ export const toApiDate = (input: ApiDate, loaded?: ApiDate) => {
   return input === toInputDate(loaded) ? loaded : new Date(input).toISOString();
 };
 
-// A half-filled datetime-local input reads as empty, so without this check
-// saving would silently drop the date.
 export const dateRule = (loaded?: ApiDate) => ({
   validator: async (rule: any, value?: string) => {
     const input = document.getElementById(rule.field) as HTMLInputElement | null;
+    // A half-filled or impossible date (Feb 31) reads as empty, so without this
+    // check saving would silently drop the date.
     if (input?.validity.badInput) {
-      throw new Error("Enter both the date and time, or clear the field.");
+      throw new Error("Enter a complete, valid date and time, or clear the field.");
     }
     if (!value || value === toInputDate(loaded)) {
       return;
     }
-    if (input?.validity.rangeOverflow) {
-      throw new Error("This date is too late. Enter an earlier one.");
+    if (input?.validity.rangeUnderflow || input?.validity.rangeOverflow) {
+      throw new Error("This date is out of range. Check the year.");
     }
     // Clocks going forward skip an hour, and Date moves a skipped time later.
     if (dayjs(new Date(value)).format("YYYY-MM-DDTHH:mm") !== value.slice(0, 16)) {
@@ -62,8 +62,9 @@ export const DateFormItem = ({ label, name, loaded }: { label: string; name: str
       validateTrigger="onBlur"
       extra={`Your local time (${timezoneName(input === toInputDate(loaded) ? loaded : input)})`}
     >
-      {/* The API can't store years past 9999, and converting to UTC can add half a day. */}
-      <Input ref={keepHalfFilledDate} type="datetime-local" max="9999-12-30T23:59:59" />
+      {/* The min catches a year typed as 27, which means year 27. The API can't store
+          years past 9999, and converting to UTC can add half a day. */}
+      <Input ref={keepHalfFilledDate} type="datetime-local" min="2000-01-01T00:00" max="9999-12-30T23:59:59" />
     </Form.Item>
   );
 };

@@ -37,3 +37,11 @@ test("rejects a time skipped by daylight saving", async () => {
   await expect(validator({ field: "x" }, "2027-03-14T02:30")).rejects.toThrow("doesn't exist");
   await expect(validator({ field: "x" }, "2027-03-14T03:30")).resolves.toBeUndefined();
 });
+
+test("rejects a half-filled date, which reads as empty", async () => {
+  const input = document.createElement("input");
+  input.id = "half-filled";
+  Object.defineProperty(input, "validity", { value: { badInput: true } });
+  document.body.append(input);
+  await expect(dateRule().validator({ field: "half-filled" }, "")).rejects.toThrow("complete, valid date");
+});
