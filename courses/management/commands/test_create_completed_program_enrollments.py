@@ -53,6 +53,7 @@ from courses.models import (
     ProgramRequirement,
     ProgramRequirementNodeType,
 )
+from courses.tasks import generate_program_certificates
 from main import features
 from openedx.constants import EDX_ENROLLMENT_AUDIT_MODE, EDX_ENROLLMENT_VERIFIED_MODE
 from users.factories import UserFactory
@@ -1129,6 +1130,50 @@ def test_certificate_that_cannot_be_saved_for_an_enrolled_learner_is_reported(mo
         )
         in out.getvalue().splitlines()
     )
+
+
+def test_enrollment_is_kept_when_the_requiring_programs_certificate_raises(mocker):
+    """
+    A learner enrolled in a requiring program whose certificate then raises is
+    reported as failed but stays enrolled, so the nightly job issues it.
+    """
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    ProgramCertificateFactory.create(user=user, program=child)
+
+    def _raise_for_parent(user_, program_):
+        if program_ == parent:
+            raise RuntimeError("boom")  # noqa: EM101
+        return generate_program_certificate_with_result(user_, program_)
+
+    mocker.patch(
+        f"{MODULE}.generate_program_certificate_with_result",
+        side_effect=_raise_for_parent,
+    )
+    out = StringIO()
+
+    with pytest.raises(CommandError, match="1 learner and program pair failed"):
+        call_command(
+            COMMAND, "--program", child.readable_id, commit=True, stdout=out, stderr=out
+        )
+
+    assert (
+        _line(
+            user,
+            parent,
+            "failed: RuntimeError: boom. Already enrolled, so the nightly "
+            "certificate job retries the certificate",
+        )
+        in out.getvalue().splitlines()
+    )
+    assert ProgramEnrollment.objects.filter(user=user, program=parent).exists()
+
+    generate_program_certificates()
+
+    assert ProgramCertificate.objects.filter(user=user, program=parent).exists()
 
 
 @pytest.mark.parametrize("flag_on", [True, False])

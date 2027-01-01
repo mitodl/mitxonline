@@ -50,6 +50,7 @@ enrolled aren't checked again for requiring programs outside --program.
 
 import logging
 from collections import Counter
+from functools import cache
 
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
@@ -249,6 +250,8 @@ class Command(BaseCommand):
         # The programs each learner was enrolled in by this run and holds a
         # certificate for, which can complete the programs that require them.
         certified = {}
+        # Looked up once per program rather than for each of its learners.
+        required_program_ids = cache(_required_program_ids)
         for user, program, cascade_only in self._pairs(users, programs, certified):
             if cascade_only:
                 result = self._cascade_outcome(user, program, started)
@@ -261,7 +264,7 @@ class Command(BaseCommand):
             elif (
                 result == ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS
                 and user in certified
-                and certified[user] & _required_program_ids(program)
+                and certified[user] & required_program_ids(program)
             ):
                 # A certificate this run issued for a required program may have
                 # already enrolled or certified the learner here.
@@ -299,7 +302,8 @@ class Command(BaseCommand):
         The check a new certificate triggers logs its errors instead of raising
         them, and a certificate the learner already had triggers none. So when
         nothing changed here, do what that check does, which either works or
-        gives the error to report.
+        gives the error to report. As in that check, a new enrollment is kept
+        when its certificate raises, for the nightly certificate job to find.
         """
         result = self._cascade_result(user, program, started)
         if result is not None:
