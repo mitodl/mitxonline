@@ -1672,21 +1672,32 @@ def test_discount_api_validates_the_amount(
 
 
 @both_discount_apis
-def test_discount_api_checks_the_amount_when_only_the_type_changes(
-    admin_drf_client, prefix
+@pytest.mark.parametrize(
+    ("discount_type", "amount", "change"),
+    [
+        pytest.param(
+            DISCOUNT_TYPE_DOLLARS_OFF,
+            150,
+            {"discount_type": DISCOUNT_TYPE_PERCENT_OFF},
+            id="type-only",
+        ),
+        pytest.param(DISCOUNT_TYPE_PERCENT_OFF, 10, {"amount": 150}, id="amount-only"),
+    ],
+)
+def test_discount_api_checks_a_partial_change_against_the_stored_values(
+    admin_drf_client, prefix, discount_type, amount, change
 ):
-    """The stored amount has to fit a new discount type."""
-    discount = DiscountFactory.create(
-        discount_type=DISCOUNT_TYPE_DOLLARS_OFF, amount=150
-    )
+    """The amount and the type have to fit when only one of them is sent."""
+    discount = DiscountFactory.create(discount_type=discount_type, amount=amount)
 
     resp = admin_drf_client.patch(
-        reverse(f"{prefix}discounts_api-detail", args=[discount.id]),
-        {"discount_type": DISCOUNT_TYPE_PERCENT_OFF},
+        reverse(f"{prefix}discounts_api-detail", args=[discount.id]), change
     )
 
     assert resp.status_code == 400
-    assert "amount" in resp.json()["errors"]
+    assert resp.json()["errors"] == {
+        "amount": ["A percent-off discount cannot exceed 100%."]
+    }
 
 
 @both_discount_apis
@@ -2177,6 +2188,15 @@ def test_bulk_discount_create_saves_max_redemptions(
             {"max_redemptions": -1},
             {"max_redemptions": ["Ensure this value is greater than or equal to 0."]},
             id="negative-limit",
+        ),
+        pytest.param(
+            {"max_redemptions": 2147483648},
+            {
+                "max_redemptions": [
+                    "Ensure this value is less than or equal to 2147483647."
+                ]
+            },
+            id="limit-too-large",
         ),
         pytest.param(
             {"codes": ["NEW", "NEW"]},
