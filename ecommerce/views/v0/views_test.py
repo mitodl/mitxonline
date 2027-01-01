@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import freezegun
 import pytest
 import reversion
+from django.core.exceptions import ValidationError
 from django.db import connection
 from django.forms.models import model_to_dict
 from django.test import Client, override_settings
@@ -1672,6 +1673,21 @@ def test_discount_api_validates_the_amount(
 
 
 @both_discount_apis
+@pytest.mark.parametrize("max_redemptions", [-5, 2147483648])
+def test_discount_api_rejects_an_invalid_redemption_limit(
+    admin_drf_client, prefix, max_redemptions
+):
+    """A limit the column can't hold is refused."""
+    resp = admin_drf_client.post(
+        reverse(f"{prefix}discounts_api-list"),
+        _discount_payload(max_redemptions=max_redemptions),
+    )
+
+    assert resp.status_code == 400
+    assert list(resp.json()["errors"]) == ["max_redemptions"]
+
+
+@both_discount_apis
 @pytest.mark.parametrize(
     ("discount_type", "amount", "change"),
     [
@@ -2236,6 +2252,23 @@ def test_bulk_discount_create_rejects_an_existing_code(admin_drf_client, prefix)
         "codes": ["A discount with this code already exists."]
     }
     assert Discount.objects.count() == 1
+
+
+@both_discount_apis
+def test_bulk_discount_create_is_all_or_nothing(admin_drf_client, mocker, prefix):
+    """A batch that expires while it is being created is a 400 and saves no codes."""
+    message = "Expiration date must be in the future."
+    mocker.patch.object(
+        Discount, "check_date_validity", side_effect=[True, ValidationError(message)]
+    )
+
+    resp = admin_drf_client.post(
+        reverse(f"{prefix}discounts_api-create_batch"), _bulk_payload()
+    )
+
+    assert resp.status_code == 400
+    assert resp.json()["errors"] == {"non_field_errors": [message]}
+    assert not Discount.objects.exists()
 
 
 # Checkout tests

@@ -1,13 +1,25 @@
 """View code shared by the legacy and v0 ecommerce API stacks."""
 
 from django.core.exceptions import ValidationError as DjangoValidationError
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.exceptions import NotFound
 from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
 
-from ecommerce.api import add_product_to_basket
+from ecommerce.api import add_product_to_basket, generate_discount_code
 from ecommerce.models import Discount, DiscountProduct, Product
+from ecommerce.serializers import BulkDiscountSerializer
+
+
+def create_discount_batch(data) -> list[Discount]:
+    """Validate a bulk discount request and create its codes, or none of them."""
+    serializer = BulkDiscountSerializer(data=data)
+    serializer.is_valid(raise_exception=True)
+    try:
+        return generate_discount_code(**serializer.validated_data)
+    except DjangoValidationError as exc:
+        # The expiration passed after the serializer checked it.
+        raise serializers.ValidationError({"non_field_errors": exc.messages}) from exc
 
 
 class AddBasketItemMixin:

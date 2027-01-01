@@ -31,6 +31,8 @@ export interface IRedeemedOrder {
 
 export interface IDiscount {
     id: number;
+    created_on: string;
+    is_redeemed: boolean;
     discount_code: string;
     amount: string;
     discount_type: string;

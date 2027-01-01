@@ -56,7 +56,6 @@ from ecommerce.api import (
     establish_basket,
     establish_basket_for_request,
     generate_checkout_payload,
-    generate_discount_code,
     get_auto_apply_discounts_for_basket,
     lock_basket,
     quote_user_price,
@@ -103,7 +102,10 @@ from ecommerce.serializers.v0 import (
     requests,
 )
 from ecommerce.tasks import process_refund_request
-from ecommerce.views.utils import AttachDiscountProductMixin
+from ecommerce.views.utils import (
+    AttachDiscountProductMixin,
+    create_discount_batch,
+)
 from flexiblepricing.models import FlexiblePriceTier
 from flexiblepricing.serializers import FlexiblePriceTierSerializer
 from hubspot_sync.task_helpers import sync_hubspot_cart_add
@@ -916,12 +918,10 @@ class DiscountViewSet(ModelViewSet):
         POST arguments are the same as in generate_discount_code - look there
         for details.
         """
-        serializer = BulkDiscountSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        generated_codes = generate_discount_code(**serializer.validated_data)
+        discounts = create_discount_batch(request.data)
 
         return Response(
-            V0DiscountSerializer(generated_codes, many=True).data,
+            V0DiscountSerializer(discounts, many=True).data,
             status=status.HTTP_201_CREATED,
         )
 

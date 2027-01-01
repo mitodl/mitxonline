@@ -90,7 +90,6 @@ from ecommerce.serializers import (
     BasketItemSerializer,
     BasketSerializer,
     BasketWithProductSerializer,
-    BulkDiscountSerializer,
     DiscountProductSerializer,
     DiscountRedemptionSerializer,
     DiscountSerializer,
@@ -99,7 +98,11 @@ from ecommerce.serializers import (
     UserDiscountSerializer,
 )
 from ecommerce.tasks import expire_cancelled_stripe_checkout
-from ecommerce.views.utils import AddBasketItemMixin, AttachDiscountProductMixin
+from ecommerce.views.utils import (
+    AddBasketItemMixin,
+    AttachDiscountProductMixin,
+    create_discount_batch,
+)
 from flexiblepricing.api import determine_courseware_flexible_price_discount
 from flexiblepricing.models import FlexiblePriceTier
 from flexiblepricing.serializers import FlexiblePriceTierSerializer
@@ -414,12 +417,10 @@ class DiscountViewSet(ModelViewSet):
         POST arguments are the same as in generate_discount_code - look there
         for details.
         """
-        serializer = BulkDiscountSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        generated_codes = api.generate_discount_code(**serializer.validated_data)
+        discounts = create_discount_batch(request.data)
 
         return Response(
-            DiscountSerializer(generated_codes, many=True).data,
+            DiscountSerializer(discounts, many=True).data,
             status=status.HTTP_201_CREATED,
         )
 
