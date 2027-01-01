@@ -69,10 +69,13 @@ export default function App() {
           dataProvider={xonlineProvider}
           authProvider={authProvider}
           accessControlProvider={accessControlProvider}
-          // The handler re-runs authProvider.check on every navigation and ignores
-          // the result, but a failed check clears the profile that access
-          // control reads.
-          options={{ disableRouteChangeHandler: true }}
+          options={{
+            // The handler re-runs authProvider.check on every navigation and
+            // ignores the result, but a failed check clears the profile that
+            // access control reads.
+            disableRouteChangeHandler: true,
+            disableTelemetry: true,
+          }}
           resources={[
             // Hidden from the menu. Registering "/" gives the page breadcrumbs
             // their home link, which the legacy DashboardPage prop used to do.
