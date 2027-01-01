@@ -2153,7 +2153,9 @@ paths:
   /api/v0/baskets/:
     get:
       operationId: baskets_list
-      description: Retrives the current user's baskets.
+      description: 'Retrieves the current user''s baskets, repriced first: a basket
+        takes the cheapest discount the user can redeem now, so its discount and price
+        can change between reads.'
       tags:
       - baskets
       responses:
@@ -2318,7 +2320,9 @@ paths:
   /api/v0/baskets/{id}/:
     get:
       operationId: baskets_retrieve
-      description: Retrieve a basket for the current user.
+      description: 'Retrieve a basket for the current user, repriced first: it takes
+        the cheapest discount the user can redeem now, so its discount and price can
+        change between reads.'
       parameters:
       - in: path
         name: id
@@ -2337,14 +2341,13 @@ paths:
   /api/v0/baskets/add_discount/:
     post:
       operationId: baskets_add_discount_create
-      description: 'Creates or updates a basket for the current user, adding the discount
-        if it''s valid for the basket and prices some item at or below what the basket''s
-        current discount charges for it. `discount_result` says which happened: `applied`,
-        or `not_better` when the basket keeps its current discount. `contract_code_kept`
-        means a basket item is tied to a B2B contract and the basket keeps that contract''s
-        code, whatever the submitted code would charge. A code that doesn''t exist
-        and a code that isn''t valid for the basket both get the same 404; a request
-        without `discount_code` gets a 400.'
+      description: Submits a discount code for the current user's basket, which takes
+        the cheapest discount the user can redeem for its item; the submitted code
+        wins a tie, except against a code of a B2B contract the user is in. `discount_result`
+        is `applied`, `not_better` when another discount wins, or `contract_code_kept`
+        when the item is tied to a B2B contract, so only that contract's codes apply.
+        An unknown code and one that isn't valid for the basket (an empty basket included)
+        get the same 404; a request without `discount_code` gets a 400.
       parameters:
       - in: query
         name: discount_code
@@ -2375,9 +2378,12 @@ paths:
   /api/v0/baskets/checkout/:
     post:
       operationId: baskets_checkout_create
-      description: Creates a pending order from the user's basket and returns the
+      description: 'Creates a pending order from the user''s basket and returns the
         payload necessary to start the payment process. A basket that costs nothing
-        is fulfilled instead, and the response sets `no_checkout`.
+        is fulfilled instead, and the response sets `no_checkout`. The basket is repriced
+        first: if the user lost the discount it held, the request is refused with
+        `discount-invalid` and the basket shows the corrected price; a cheaper discount
+        that has become available is charged.'
       tags:
       - baskets
       responses:

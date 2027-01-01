@@ -37,19 +37,19 @@ DISCOUNT_TYPES = list(zip(ALL_DISCOUNT_TYPES, ALL_DISCOUNT_TYPES))
 
 
 class DiscountApplication(StrEnum):
-    """What apply_discount_to_basket did with the discount it was given."""
+    """What became of a discount code submitted for a basket."""
 
     APPLIED = "applied"
-    # Valid for the basket, but it would charge more for every item than the
-    # basket's current discount does.
+    # Redeemable for the basket's item, but another discount the learner can
+    # use wins: a cheaper one, or a code of their contract at the same price.
     NOT_BETTER = "not_better"
-    # Used when a basket item is tied to a contract (BasketItem.b2b_contract)
-    # and the basket holds that contract's code: any other discount isn't
-    # applied, even if it would be cheaper, because checkout rejects an item
-    # tied to a paid contract without its contract's code. Contract codes are
-    # free in practice, so nothing undercuts one. This rule defines concrete
-    # behavior in case the scenario ever arises unintentionally; if that flow
-    # is ever intended, this behavior is subject to change.
+    # The basket item is tied to a contract (BasketItem.b2b_contract) and the
+    # discount isn't one of that contract's codes. Not applied even if cheaper:
+    # checkout rejects an item tied to a paid contract without its contract's
+    # code. Holds even when the learner can redeem none of the contract's codes
+    # and the basket is left with no discount. Contract codes are free in
+    # practice, so nothing undercuts one; this only pins what happens if
+    # something does.
     CONTRACT_CODE_KEPT = "contract_code_kept"
     NOT_VALID = "not_valid"
 

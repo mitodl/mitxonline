@@ -115,6 +115,9 @@ def checkout_validate_discounts(request, basket):
     """
     Check that the discounts applied to the basket are valid.
 
+    The core implementation reprices the basket (ecommerce.api.reprice_basket),
+    so the basket's discount may change here, whether or not checkout goes on.
+
     This is a first result spec: the first hook to return something stops
     processing, and checkout returns that result to the caller.
 

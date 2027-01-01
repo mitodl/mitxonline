@@ -38,7 +38,6 @@ from ecommerce.constants import (
     DISCOUNT_TYPE_PAID_AMOUNT_OFF,
     DISCOUNT_TYPE_PERCENT_OFF,
     DISCOUNT_TYPES,
-    PAYMENT_TYPE_FINANCIAL_ASSISTANCE,
     PAYMENT_TYPES,
     REDEMPTION_TYPE_INTERNAL,
     REDEMPTION_TYPE_ONE_TIME,
@@ -811,9 +810,6 @@ class Discount(TimestampedModel):
         """
         Whether ``user`` may redeem this discount. See eligibility_for.
 
-        Independent of check_validity_with_products (product scope and
-        liveness); is_valid_for_basket composes the two.
-
         Args:
             - user (User): The user requesting the discount.
             - products (Iterable[Product] or None): the products the discount is
@@ -943,37 +939,6 @@ class Discount(TimestampedModel):
             return False
 
         return True
-
-    def is_valid_for_basket(self, basket, *, allow_finaid=False) -> bool:
-        """
-        Check if the discount is valid for the basket.
-
-        Performs the finaid gate, then delegates
-        product scope to check_validity_with_products and the allow list,
-        redemption-limit, date-window and program-child-purchase eligibility
-        rules to is_redeemable_by.
-
-        Financial assistance discounts are excluded by default, because this
-        check is used for discount codes that are submitted by the user, and
-        those discounts can't be applied manually. When this is used to check
-        automatically applied discounts, "allow_finaid" should be set to True so
-        the financial assistance discounts pass the checks.
-
-        Args:
-            basket (Basket): The basket to check the discount against.
-        Keyword Args:
-            allow_finaid (bool): Allow financial assistance discounts.
-        Returns:
-            bool: True if the discount is valid for the basket, False otherwise.
-
-        """
-
-        if not allow_finaid and self.payment_type == PAYMENT_TYPE_FINANCIAL_ASSISTANCE:
-            return False
-        products = basket.get_products()
-        return self.check_validity_with_products(products) and self.is_redeemable_by(
-            basket.user, products
-        )
 
     def friendly_format(self):
         amount = f"{self.amount:.2f}"

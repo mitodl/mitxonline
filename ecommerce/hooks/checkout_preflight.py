@@ -12,7 +12,6 @@ imports the plugin manager, which imports this module.
 import logging
 
 import pluggy
-from django.db import transaction
 
 from compliance.exceptions import ExportComplianceDataError, ExportComplianceError
 from main.constants import (
@@ -86,28 +85,17 @@ def _check_basket_purchasable(basket, options) -> dict | None:
 
 def _check_basket_discounts(request, basket) -> dict | None:  # noqa: ARG001
     """
-    Check that the basket's discounts are still valid.
-
-    If they aren't, clear them and reapply the ones the user should get, so
-    the user can see the corrected price before they try again.
+    Reprice the basket, and stop checkout if the learner lost the discount it
+    held (Repricing.lost_discount), so they see the corrected price before
+    paying. A discount beaten by a better one doesn't stop checkout: the learner
+    pays no more than they saw.
     """
 
-    from ecommerce.api import (  # noqa: PLC0415
-        apply_user_discounts,
-        check_basket_discounts_for_validity,
-        lock_basket,
-    )
+    from ecommerce.api import reprice_basket  # noqa: PLC0415
 
-    if check_basket_discounts_for_validity(basket):
+    if not reprice_basket(basket).lost_discount:
         return None
 
-    # Clear and reapply under the basket lock, so the delete doesn't lock the
-    # discount rows before the basket (see apply_discount_to_basket).
-    with transaction.atomic():
-        lock_basket(basket)
-        # We only allow one discount per basket so clear all of them here.
-        basket.discounts.all().delete()
-        apply_user_discounts(basket)
     return {
         "invalid_discounts": True,
         "error": USER_MSG_TYPE_DISCOUNT_INVALID,

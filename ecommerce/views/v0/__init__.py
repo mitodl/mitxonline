@@ -35,11 +35,7 @@ from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 from rest_framework_extensions.mixins import NestedViewSetMixin
 
-from b2b.api import (
-    apply_contract_discounts_to_basket,
-    is_product_courserun,
-    is_product_program,
-)
+from b2b.api import is_product_courserun, is_product_program
 from b2b.serializers.v0.manager import DetailErrorSerializer
 from courses.models import (
     Course,
@@ -52,15 +48,14 @@ from courses.models import (
 from courses.utils import is_uai_course_run, is_uai_program, is_xpro_course_run
 from ecommerce.api import (
     add_product_to_basket,
-    apply_discount_to_basket,
     assess_basket_tax_for_display,
     establish_basket,
     establish_basket_for_request,
     generate_checkout_payload,
     generate_discount_code,
-    get_auto_apply_discounts_for_basket,
     lock_basket,
     quote_user_price,
+    reprice_basket,
     run_basket_post_update_hooks,
     run_basket_pre_update_hooks,
 )
@@ -70,7 +65,6 @@ from ecommerce.discount_sources import funds_fulfilled_redemption_exists
 from ecommerce.exceptions import ProductBlockedError
 from ecommerce.models import (
     Basket,
-    BasketDiscount,
     BasketItem,
     Discount,
     DiscountProduct,
@@ -191,11 +185,19 @@ class BasketItemViewSet(ModelViewSet):
 
 @extend_schema_view(
     list=extend_schema(
-        description=("Retrives the current user's baskets."),
+        description=(
+            "Retrieves the current user's baskets, repriced first: a basket takes "
+            "the cheapest discount the user can redeem now, so its discount and "
+            "price can change between reads."
+        ),
         parameters=[],
     ),
     retrieve=extend_schema(
-        description="Retrieve a basket for the current user.",
+        description=(
+            "Retrieve a basket for the current user, repriced first: it takes the "
+            "cheapest discount the user can redeem now, so its discount and price "
+            "can change between reads."
+        ),
         parameters=[
             OpenApiParameter("id", OpenApiTypes.INT, OpenApiParameter.PATH),
         ],
@@ -214,22 +216,43 @@ class BasketViewSet(ReadOnlyModelViewSet):
         if getattr(self, "swagger_fake_view", False):
             return Basket.objects.none()
 
-        return Basket.objects.filter(user=self.request.user).all()
+        return Basket.objects.filter(user=self.request.user)
+
+    def _reprice(self):
+        """
+        Reprice the user's basket: the learner may have gained or lost a
+        discount since it was last written.
+        """
+        basket = Basket.objects.filter(user=self.request.user).first()
+        if basket:
+            # Saves reprice_basket loading the user again.
+            basket.user = self.request.user
+            reprice_basket(basket)
 
     def get_object(self):
-        """Return the basket, taxed as the user is now."""
+        """Return the basket, repriced and then taxed as the user is now."""
 
+        self._reprice()
         basket = super().get_object()
         assess_basket_tax_for_display(self.request, basket)
         return basket
 
     def list(self, request, *args, **kwargs):
-        """List the user's baskets, each taxed as the user is now."""
+        """List the user's baskets, each repriced and then taxed as the user is now."""
 
+        self._reprice()
         queryset = self.filter_queryset(self.get_queryset())
         for basket in queryset:
             assess_basket_tax_for_display(request, basket)
         return super().list(request, *args, **kwargs)
+
+
+def _discount_for_code(discount_code: str | None) -> Discount | None:
+    """The discount with this code, if a code was given and one exists."""
+    if not discount_code:
+        return None
+    # discount_code isn't unique; first() settles on the lowest id.
+    return Discount.objects.filter(discount_code=discount_code).first()
 
 
 _AddDiscountErrorSerializer = inline_serializer(
@@ -239,14 +262,14 @@ _AddDiscountErrorSerializer = inline_serializer(
 
 @extend_schema(
     description=(
-        "Creates or updates a basket for the current user, adding the discount "
-        "if it's valid for the basket and prices some item at or below what the "
-        "basket's current discount charges for it. `discount_result` says which happened: "
-        "`applied`, or `not_better` when the basket keeps its current discount. "
-        "`contract_code_kept` means a basket item is tied to a B2B contract and the "
-        "basket keeps that contract's code, whatever the submitted code would "
-        "charge. A code that doesn't exist and a code that isn't valid for the basket "
-        "both get the same 404; a request without `discount_code` gets a 400."
+        "Submits a discount code for the current user's basket, which takes the "
+        "cheapest discount the user can redeem for its item; the submitted code "
+        "wins a tie, except against a code of a B2B contract the user is in. "
+        "`discount_result` is `applied`, `not_better` when another discount wins, "
+        "or `contract_code_kept` when the item is tied to a B2B contract, so only "
+        "that contract's codes apply. An unknown code and one that isn't valid "
+        "for the basket (an empty basket included) get the same 404; a request "
+        "without `discount_code` gets a 400."
     ),
     methods=["POST"],
     request=None,
@@ -287,18 +310,16 @@ def add_discount_to_basket(request):
         status=status.HTTP_404_NOT_FOUND,
     )
 
-    # The lock makes concurrent submissions compare against each other's
-    # result, so a weaker code can't overwrite a stronger one, and keeps the
-    # response's basket the one this request's result describes.
+    # The lock keeps the response's basket the one this request's result
+    # describes.
     with transaction.atomic():
         # Establish the basket before looking the code up, so an unknown code
         # and an invalid one both leave the learner with a basket.
         basket = establish_basket_for_request(request, for_update=True)
-        try:
-            discount = Discount.objects.get(discount_code=discount_code)
-        except Discount.DoesNotExist:
+        discount = _discount_for_code(discount_code)
+        if discount is None:
             return not_found
-        result = apply_discount_to_basket(basket, discount)
+        result = reprice_basket(basket, code=discount).result_for(discount)
         if result == DiscountApplication.NOT_VALID:
             return not_found
         assess_basket_tax_for_display(request, basket)
@@ -349,8 +370,6 @@ def _create_basket_from_product(
 
         if not getattr(settings, "ENABLE_MULTIPLE_CART_ITEMS", False):
             basket.basket_items.all().delete()
-            # Don't clear discounts here — the read→delete→reapply logic below
-            # already preserves and re-checks them correctly.
 
         (_, created) = add_product_to_basket(
             request, basket, product, quantity=quantity
@@ -374,40 +393,9 @@ def _create_basket_from_product(
                 ),
             )
 
-            # Discounts (including auto-applied financial assistance) are only
-            # ever computed against a real user, and shouldn't show up at all for
-            # a logged-out cart - so this whole step is skipped for anonymous
-            # baskets rather than run against a basket with no user to check.
-            existing_basket_discounts = [
-                bd.redeemed_discount for bd in basket.discounts.all()
-            ]
-            discounts_to_apply = [
-                *existing_basket_discounts,
-                *list(get_auto_apply_discounts_for_basket(basket.id).all()),
-            ]
-
-            # Clear the discounts that are in the basket - we retained whatever was
-            # already applied above and will re-apply so the codes get re-checked. (So,
-            # if a code has now expired, you don't get it anymore.)
-            BasketDiscount.objects.filter(redeemed_basket=basket).delete()
-
-            for discount in discounts_to_apply:
-                apply_discount_to_basket(basket, discount, allow_finaid=True)
-
-            # Order matters - apply the code supplied last so we can always attach a
-            # better-value discount by hand if we want. (Also, turn off finaid flag here.)
-            if discount_code:
-                try:
-                    supplied_discount = Discount.objects.get(
-                        discount_code=discount_code
-                    )
-                    apply_discount_to_basket(basket, supplied_discount)
-                except Discount.DoesNotExist:
-                    pass
-
-            # Contract pricing goes last - if it wins, the item gets tied to the
-            # contract, and that only holds if nothing replaces its code after.
-            apply_contract_discounts_to_basket(basket)
+            # A code that isn't found or doesn't win is dropped silently.
+            # Anonymous baskets get no discounts.
+            reprice_basket(basket, code=_discount_for_code(discount_code))
 
     basket.refresh_from_db()
 
@@ -490,17 +478,15 @@ def create_basket_with_products(request):
     Create new basket items for the currently logged in user. Reuse the existing
     basket object if it exists. Optionally apply the supplied discount code.
 
-    Eligible auto-apply and financial assistance discounts are applied whether
-    or not a discount code is supplied.
+    The basket gets the cheapest discount the learner can redeem, the supplied
+    code among the candidates (ecommerce.api.reprice_basket). A code that isn't
+    found or doesn't win is dropped silently, and the basket is still updated.
 
     If the checkout flag is set in the POST data, then this will create the
     basket, then immediately flip the user to the checkout interstitial (which
     then redirects to the payment gateway).
 
-    If any of the products aren't found, this will return a 404 error. A
-    discount code that isn't found, isn't redeemable, or doesn't beat a
-    discount already on the basket is dropped silently, and the basket is
-    still updated.
+    If any of the products aren't found, this will return a 404 error.
 
     POST Args:
         product_ids (list[dict]): products to add to the basket, each
@@ -542,18 +528,15 @@ def create_basket_with_products(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    # Clearing the basket and adding the products is one change: if a hook
-    # refuses a product, the basket keeps what it had. Do it under the basket's
-    # lock, so a concurrent change can't land in between, and so the discount
-    # writes take the basket lock before the discount rows (see
-    # apply_discount_to_basket).
+    # Clearing the basket, adding the products and repricing is one change: if
+    # a hook refuses a product, the basket keeps what it had. Do it under the
+    # basket's lock, so a concurrent change can't land in between.
     try:
         with transaction.atomic():
             lock_basket(basket)
 
             if not allow_multiple_items:
                 basket.basket_items.all().delete()
-                BasketDiscount.objects.filter(redeemed_basket=basket).delete()
 
             for product, quantity in products:
                 add_product_to_basket(request, basket, product, quantity=quantity)
@@ -575,18 +558,7 @@ def create_basket_with_products(request):
                     ),
                 )
 
-            auto_apply_discounts = get_auto_apply_discounts_for_basket(basket.id)
-            for discount in auto_apply_discounts:
-                apply_discount_to_basket(basket, discount, allow_finaid=True)
-
-            if discount_code:
-                try:
-                    discount = Discount.objects.get(discount_code=discount_code)
-                    apply_discount_to_basket(basket, discount)
-                except Discount.DoesNotExist:
-                    pass
-
-            apply_contract_discounts_to_basket(basket)
+            reprice_basket(basket, code=_discount_for_code(discount_code))
     except ProductBlockedError:
         return Response(
             {"error": "Product blocked from purchasing.", "product": product.id},
@@ -632,7 +604,10 @@ def clear_basket(request):
     description=(
         "Creates a pending order from the user's basket and returns the payload "
         "necessary to start the payment process. A basket that costs nothing is "
-        "fulfilled instead, and the response sets `no_checkout`."
+        "fulfilled instead, and the response sets `no_checkout`. The basket is "
+        "repriced first: if the user lost the discount it held, the request is "
+        "refused with `discount-invalid` and the basket shows the corrected "
+        "price; a cheaper discount that has become available is charged."
     ),
     methods=["POST"],
     request=None,
