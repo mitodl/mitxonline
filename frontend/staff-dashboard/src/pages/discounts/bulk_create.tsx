@@ -1,4 +1,5 @@
 import { useForm, Create } from "@refinedev/antd";
+import { apiErrorNotification } from "components/b2b/constants";
 import { BulkDiscountForm } from "components/discounts/bulk_discounts";
 import { BulkDiscountResults } from "components/discounts/bulk_discount_results";
 import { IBulkDiscount } from "interfaces";
@@ -8,6 +9,7 @@ export const BulkDiscountCreate = () => {
       resource: 'discounts/create_batch',
       redirect: false,
       action: 'create',
+      errorNotification: apiErrorNotification("Could not create the discounts"),
     });
 
     return mutation.isSuccess && mutation.data ?

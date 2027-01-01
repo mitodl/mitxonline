@@ -185,6 +185,7 @@ def test_product_flexible_price_serializer(mock_context):
                 "activation_date": flexible_price.tier.discount.activation_date,
                 "expiration_date": flexible_price.tier.discount.expiration_date,
                 "is_redeemed": flexible_price.tier.discount.is_redeemed,
+                "created_on": flexible_price.tier.discount.created_on,
             },
         },
     )

@@ -396,6 +396,7 @@ class DiscountSerializer(DiscountShapeMixin, serializers.ModelSerializer):
             "is_redeemed",
             "activation_date",
             "expiration_date",
+            "created_on",
         ]
         depth = 2
 
