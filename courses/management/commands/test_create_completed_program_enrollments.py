@@ -5,12 +5,14 @@ from io import StringIO
 import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import IntegrityError
 
 from courses.api import (
     ProgramCertificateResult,
     ProgramCertificateSkipReason,
     ProgramCompletionEnrollmentStatus,
     enroll_in_completed_program,
+    generate_program_certificate,
     generate_program_certificate_with_result,
     get_program_completion_enrollment_status,
 )
@@ -58,6 +60,7 @@ from users.factories import UserFactory
 pytestmark = [pytest.mark.django_db]
 
 COMMAND = "create_completed_program_enrollments"
+MODULE = f"courses.management.commands.{COMMAND}"
 
 
 @pytest.fixture(autouse=True)
@@ -170,6 +173,7 @@ def test_program_enrolls_and_certifies_completed_learners():
             in output
         )
     assert f"2  {RESULT_ENROLLED_CERTIFIED}" in output
+    assert "Nothing was changed" not in output
 
 
 def test_dry_run_writes_nothing_and_reports_each_learner():
@@ -304,6 +308,47 @@ def test_ineligible_program_is_reported_once(program_kwargs, reason):
     assert not ProgramEnrollment.all_objects.exists()
 
 
+def test_programs_after_an_ineligible_one_are_processed():
+    """An ineligible program doesn't stop the programs named after it."""
+    ineligible, _ = _program(b2b_only=True)
+    program, (course,) = _program()
+    user = UserFactory.create()
+    _pass_course(user, course)
+
+    lines = _run(
+        "--program", ineligible.readable_id, "--program", program.readable_id
+    ).splitlines()
+
+    assert lines[0] == f"{ineligible.readable_id}: skipped, the program is B2B only"
+    assert lines[1] == _line(user, program, RESULT_ENROLLED_CERTIFIED)
+
+
+@pytest.mark.parametrize("has_certificate", [True, False])
+def test_user_filter_finds_a_program_requiring_a_retired_one(has_certificate):
+    """
+    --user finds a live program through progress in a retired program it
+    requires. Only that program's certificate completes the requirement.
+    """
+    retired, (course,) = _program(live=False)
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(retired)
+    user = UserFactory.create()
+    if has_certificate:
+        ProgramCertificateFactory.create(user=user, program=retired)
+    else:
+        _pass_course(user, course)
+
+    output = _run("--user", user.email)
+
+    expected = (
+        RESULT_ENROLLED_CERTIFIED
+        if has_certificate
+        else ProgramCompletionEnrollmentStatus.NOT_COMPLETE
+    )
+    assert _line(user, parent, expected) in output.splitlines()
+    assert retired.readable_id not in output
+
+
 def test_parent_program_completed_by_a_required_programs_certificate(mocker):
     """
     Issuing a required program's certificate completes the program that
@@ -360,8 +405,7 @@ def _patch_certificate_generation(mocker, failing_user, outcome):
         return outcome
 
     mocker.patch(
-        "courses.management.commands.create_completed_program_enrollments"
-        ".generate_program_certificate_with_result",
+        f"{MODULE}.generate_program_certificate_with_result",
         side_effect=_generate,
     )
 
@@ -527,18 +571,38 @@ def test_cascade_enrollment_without_certificate_is_reported_as_such(mocker):
     )
 
 
-def test_repeated_user_is_processed_once():
-    """The same learner given twice, by email and by id, is checked once."""
+def test_repeated_filters_are_processed_once():
+    """The same learner given by email and by id, and the same program twice, is one pair."""
     program, (course,) = _program()
     user = UserFactory.create()
     _pass_course(user, course)
 
     output = _run(
-        "--user", user.email, "--user", str(user.id), "--program", program.readable_id
+        *("--user", user.email, "--user", str(user.id)),
+        *("--program", program.readable_id, "--program", program.readable_id),
     )
 
     assert output.count(f"{user.email} | {program.readable_id}:") == 1
     assert f"1  {RESULT_ENROLLED_CERTIFIED}" in output
+
+
+def test_every_user_given_is_processed():
+    """Each --user is checked, in each --program."""
+    programs, users = [], UserFactory.create_batch(2)
+    for _ in range(2):
+        program, (course,) = _program()
+        programs.append(program)
+        for user in users:
+            _pass_course(user, course)
+
+    lines = _run(
+        *(arg for user in users for arg in ("--user", user.email)),
+        *(arg for program in programs for arg in ("--program", program.readable_id)),
+    ).splitlines()
+
+    for user in users:
+        for program in programs:
+            assert _line(user, program, RESULT_ENROLLED_CERTIFIED) in lines
 
 
 def test_cascade_enrollment_with_revoked_certificate_is_reported_as_such(mocker):
@@ -570,10 +634,17 @@ def test_failed_cascade_is_reported(mocker):
     user = UserFactory.create()
     _pass_course(user, course)
     _run_cascades(mocker)
-    # Only the cascade looks this name up in courses.api
-    mocker.patch(
-        "courses.api.enroll_in_completed_program", side_effect=RuntimeError("boom")
-    )
+
+    def _raise_for_parent(user_, program_):
+        if program_ == parent:
+            raise RuntimeError("boom")  # noqa: EM101
+        return enroll_in_completed_program(user_, program_)
+
+    for module in ("courses.api", MODULE):
+        mocker.patch(
+            f"{module}.enroll_in_completed_program", side_effect=_raise_for_parent
+        )
+    log_mock = mocker.patch(f"{MODULE}.log")
     out = StringIO()
 
     with pytest.raises(CommandError, match="1 learner and program pair failed"):
@@ -585,7 +656,10 @@ def test_failed_cascade_is_reported(mocker):
     assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in lines
     (failure,) = [line for line in lines if f"| {parent.readable_id}:" in line]
     assert failure.startswith(_line(user, parent, "failed: "))
-    assert failure.endswith(f"--program={parent.readable_id} --commit")
+    assert failure.endswith(
+        f"Retry with --user={user.id} --program={parent.readable_id} --commit"
+    )
+    log_mock.exception.assert_called_once()
     assert "  1  failed" in lines
 
 
@@ -621,7 +695,9 @@ def test_requiring_program_that_cannot_be_checked_is_reported(mocker):
             line for line in lines if line.startswith(_line(user, parent, ""))
         ]
         assert failure.startswith(_line(user, parent, "failed: TypeError: "))
-        assert failure.endswith(f"--program={parent.readable_id} --commit")
+        assert failure.endswith(
+            f"Retry with --user={user.id} --program={parent.readable_id} --commit"
+        )
     assert f"  2  {RESULT_ENROLLED_CERTIFIED}" in lines
     assert "  2  failed" in lines
 
@@ -898,7 +974,6 @@ def test_error_is_logged_and_the_rest_are_processed(mocker, dry_run):
     failing_user, user = sorted(UserFactory.create_batch(2), key=lambda u: u.id)
     for learner in (failing_user, user):
         _pass_course(learner, course)
-    module = "courses.management.commands.create_completed_program_enrollments"
     name, real = (
         (
             "get_program_completion_enrollment_status",
@@ -913,8 +988,8 @@ def test_error_is_logged_and_the_rest_are_processed(mocker, dry_run):
             raise RuntimeError("boom")  # noqa: EM101
         return real(user_, program_)
 
-    mocker.patch(f"{module}.{name}", side_effect=_raise_for_one)
-    log_mock = mocker.patch(f"{module}.log")
+    mocker.patch(f"{MODULE}.{name}", side_effect=_raise_for_one)
+    log_mock = mocker.patch(f"{MODULE}.log")
     out = StringIO()
 
     with pytest.raises(CommandError, match="1 learner and program pair failed"):
@@ -989,3 +1064,142 @@ def test_user_filter_processes_required_programs_first(mocker):
         _line(user, child, RESULT_ENROLLED_CERTIFIED),
         _line(user, parent, RESULT_ENROLLED_BY_CASCADE),
     ]
+
+
+@pytest.mark.parametrize("flag_on", [True, False])
+def test_requiring_program_is_checked_for_a_learner_who_had_the_certificate(
+    mocker, settings, flag_on
+):
+    """
+    A learner who already had the required program's certificate is enrolled in
+    the program requiring it, as if this run had issued that certificate.
+    """
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = flag_on
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    ProgramCertificateFactory.create(user=user, program=child)
+    _run_cascades(mocker)
+
+    lines = _run("--program", child.readable_id).splitlines()
+
+    assert _line(user, child, RESULT_ENROLLED_HAS_CERTIFICATE) in lines
+    assert (_line(user, parent, RESULT_ENROLLED_BY_CASCADE) in lines) is flag_on
+    for model in (ProgramEnrollment, ProgramCertificate):
+        assert model.objects.filter(user=user, program=parent).exists() is flag_on
+
+
+def test_certificate_that_cannot_be_saved_for_an_enrolled_learner_is_reported(mocker):
+    """
+    A certificate write that fails is returned rather than raised, and is still
+    reported as failed for a learner already enrolled in the requiring program.
+    """
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    ProgramEnrollmentFactory.create(user=user, program=parent)
+    _run_cascades(mocker)
+    real_get_or_create = ProgramCertificate.all_objects.get_or_create
+
+    def _fail_for_parent(**kwargs):
+        if kwargs["program"] == parent:
+            raise IntegrityError
+        return real_get_or_create(**kwargs)
+
+    mocker.patch.object(
+        ProgramCertificate.all_objects, "get_or_create", side_effect=_fail_for_parent
+    )
+    out = StringIO()
+
+    with pytest.raises(CommandError, match="1 learner and program pair failed"):
+        call_command(
+            COMMAND, "--program", child.readable_id, commit=True, stdout=out, stderr=out
+        )
+
+    assert (
+        _line(
+            user,
+            parent,
+            f"failed: {ProgramCertificateSkipReason.SAVE_FAILED}. Already enrolled, "
+            "so the nightly certificate job retries the certificate",
+        )
+        in out.getvalue().splitlines()
+    )
+
+
+@pytest.mark.parametrize("flag_on", [True, False])
+def test_named_program_is_checked_after_an_unnamed_one_it_requires(
+    mocker, settings, flag_on
+):
+    """
+    When the cascade fails once in a program left out of --program, that is put
+    right before reaching the named program that requires it.
+    """
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = flag_on
+    child, (course,) = _program()
+    parent = ProgramFactory.create()
+    parent.add_program_requirement(child)
+    grandparent = ProgramFactory.create()
+    grandparent.add_program_requirement(parent)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    if not flag_on:
+        ProgramEnrollmentFactory.create(user=user, program=parent)
+    _run_cascades(mocker)
+    failures = iter([RuntimeError("boom")])
+
+    # Without the flag the learner is enrolled, so it is the certificate that fails
+    name, real = (
+        ("enroll_in_completed_program", enroll_in_completed_program)
+        if flag_on
+        else ("generate_program_certificate", generate_program_certificate)
+    )
+
+    def _fail_once_for_parent(user_, program_):
+        if program_ == parent and (error := next(failures, None)):
+            raise error
+        return real(user_, program_)
+
+    mocker.patch(f"courses.api.{name}", side_effect=_fail_once_for_parent)
+
+    lines = _run(
+        "--program", child.readable_id, "--program", grandparent.readable_id
+    ).splitlines()
+
+    parent_result, grandparent_result = (
+        (RESULT_ENROLLED_BY_CASCADE, RESULT_ENROLLED_BY_CASCADE)
+        if flag_on
+        else (RESULT_CERTIFIED_BY_CASCADE, RESULT_ENROLLED_CERTIFIED)
+    )
+    assert lines[:3] == [
+        _line(user, child, RESULT_ENROLLED_CERTIFIED),
+        _line(user, parent, parent_result),
+        _line(user, grandparent, grandparent_result),
+    ]
+
+
+@pytest.mark.parametrize("reason", ["inactive enrollment", "b2b only"])
+def test_requiring_program_that_takes_no_enrollment_is_not_a_failure(mocker, reason):
+    """A learner who completed a requiring program but can't be enrolled in it didn't fail."""
+    child, (course,) = _program()
+    parent = ProgramFactory.create(b2b_only=reason == "b2b only")
+    parent.add_program_requirement(child)
+    user = UserFactory.create()
+    _pass_course(user, course)
+    if reason == "inactive enrollment":
+        ProgramEnrollmentFactory.create(
+            user=user,
+            program=parent,
+            active=False,
+            change_status=ENROLL_CHANGE_STATUS_UNENROLLED,
+        )
+    _run_cascades(mocker)
+
+    output = _run("--program", child.readable_id)
+
+    assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in output.splitlines()
+    assert parent.readable_id not in output

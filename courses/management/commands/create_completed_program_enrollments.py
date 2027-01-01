@@ -21,14 +21,14 @@ one is required.
 
 Issuing a certificate also checks the programs that require that program, as
 it does in normal operation, so a learner can be enrolled in a program outside
---program. Those enrollments are reported too. Required programs are processed
-before the programs that require them, so this has already happened by the
-time the requiring program is reached. A run without --commit can't predict
-these: it reports a program that would complete this way as not complete, or
-not at all when the program is outside --program. This check only enrolls
-learners while the PROGRAM_COMPLETION_ENROLLMENT feature flag is on. With it
-off, name the requiring programs with --program too, or use --user alone, which
-covers them.
+--program. Those enrollments are reported too. The same goes for a learner
+enrolled here who already had the certificate. Programs are processed after the
+programs they require, so this has already happened by the time the requiring
+program is reached. A run without --commit can't predict these: it reports a
+program that would complete this way as not complete, or not at all when the
+program is outside --program. This check only enrolls learners while the
+PROGRAM_COMPLETION_ENROLLMENT feature flag is on. With it off, name the
+requiring programs with --program too, or use --user alone, which covers them.
 
 The flag doesn't stop this command: running it with --commit is a decision to
 enroll the learners it finds. Deactivated learners are skipped.
@@ -39,9 +39,13 @@ learner and program pair that raises is rolled back, reported as failed, and
 makes the command exit with an error once the rest have been processed. Run it
 again to retry. A learner left out of a requiring program outside --program,
 because that check failed, is reported as failed too: retry that one with
---program for the requiring program, and --commit. If the learner was already
-enrolled in it and only the certificate failed, the nightly certificate job
-retries it.
+--user for the learner, --program for the requiring program, and --commit. If
+the learner is enrolled in it and only the certificate failed, the nightly
+certificate job retries it.
+
+If a run is stopped before it prints its counts, run it again with the
+requiring programs named with --program too. Learners the stopped run already
+enrolled aren't checked again for requiring programs outside --program.
 """
 
 import logging
@@ -103,6 +107,21 @@ RESULT_CERTIFIED_BY_CASCADE = (
 RESULT_ERROR = "failed"
 
 
+def _required_program_ids(program):
+    """Return the ids of the programs the program requires, at any depth."""
+    return Program.expand_nested_program_ids([program.id]) - {program.id}
+
+
+def _certified_for(program, certified):
+    """Return the users certified for a program that this one requires."""
+    required_ids = _required_program_ids(program)
+    return [
+        user
+        for user, certified_ids in certified.items()
+        if certified_ids & required_ids
+    ]
+
+
 def _required_first(programs):
     """
     Order the programs so each comes after the programs it requires. A program
@@ -110,7 +129,7 @@ def _required_first(programs):
     """
     return sorted(
         programs,
-        key=lambda program: len(Program.expand_nested_program_ids([program.id])),
+        key=lambda program: len(_required_program_ids(program)),
     )
 
 
@@ -173,9 +192,8 @@ def _candidate_users(program):
         records.filter(course_run__course__in=courses).values("user_id")
         for records in _passing_records()
     )
-    nested_program_ids = Program.expand_nested_program_ids([program.id]) - {program.id}
     program_certificate_users = ProgramCertificate.all_objects.filter(
-        is_revoked=False, program_id__in=nested_program_ids
+        is_revoked=False, program_id__in=_required_program_ids(program)
     ).values("user_id")
     return (
         User.objects.filter(id__in=certificate_users)
@@ -228,42 +246,29 @@ class Command(BaseCommand):
 
         started = now_in_utc()
         counts = Counter()
-        seen = set()
+        # The programs each learner was enrolled in by this run and holds a
+        # certificate for, which can complete the programs that require them.
         certified = {}
-        for user, program in self._pairs(users, programs):
-            seen.add((user.id, program.id))
+        for user, program, cascade_only in self._pairs(users, programs, certified):
+            if cascade_only:
+                result = self._cascade_outcome(user, program, started)
+                if result is not None:
+                    self._report(counts, user, program, result)
+                continue
             result = self._process(user, program, dry_run=dry_run)
-            if result == RESULT_ENROLLED_CERTIFIED:
-                certified.setdefault(user, []).append(program)
+            if result in (RESULT_ENROLLED_CERTIFIED, RESULT_ENROLLED_HAS_CERTIFICATE):
+                certified.setdefault(user, set()).add(program.id)
             elif (
                 result == ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS
                 and user in certified
-                and program in get_live_programs_requiring(certified[user])
+                and certified[user] & _required_program_ids(program)
             ):
                 # A certificate this run issued for a required program may have
                 # already enrolled or certified the learner here.
                 result = self._cascade_outcome(user, program, started) or result
             self._report(counts, user, program, result)
 
-        self._report_cascaded(counts, seen, certified, started)
         self._summarize(counts, dry_run=dry_run)
-
-    def _report_cascaded(self, counts, seen, certified, started):
-        """
-        Report what this run's certificates did in requiring programs the run
-        never looked at, e.g. the parent of a --program.
-        """
-        for user, certified_programs in certified.items():
-            # In this order because retrying a certificate can complete the
-            # programs that require it, at any depth.
-            for program in _required_first(
-                get_live_programs_requiring(certified_programs)
-            ):
-                if (user.id, program.id) in seen:
-                    continue
-                result = self._cascade_outcome(user, program, started)
-                if result is not None:
-                    self._report(counts, user, program, result)
 
     @staticmethod
     def _cascade_result(user, program, started):
@@ -288,32 +293,33 @@ class Command(BaseCommand):
 
     def _cascade_outcome(self, user, program, started):
         """
-        Say what this run's certificate for a required program did here,
+        Say what the learner's certificate for a required program did here,
         including that it failed, or None if it had nothing to do.
 
-        The check that certificate triggers logs its errors instead of raising
-        them. So look for what it should have done: enroll a learner who is
-        still eligible, or certify one who is enrolled. The certificate is tried
-        again here, which either issues it or raises the error.
+        The check a new certificate triggers logs its errors instead of raising
+        them, and a certificate the learner already had triggers none. So when
+        nothing changed here, do what that check does, which either works or
+        gives the error to report.
         """
         result = self._cascade_result(user, program, started)
         if result is not None:
             return result
-        enrolled = program.enrollments.filter(user=user, active=True).exists()
+        enrollments = program.enrollments.filter(user=user, active=True)
         try:
-            if enrolled:
-                _, created, _ = generate_program_certificate_with_result(user, program)
-                return RESULT_CERTIFIED_BY_CASCADE if created else None
-            if (
-                not is_enabled(features.PROGRAM_COMPLETION_ENROLLMENT)
-                or get_program_completion_enrollment_status(user, program)
-                != ProgramCompletionEnrollmentStatus.ELIGIBLE
-            ):
+            if is_enabled(features.PROGRAM_COMPLETION_ENROLLMENT):
+                enroll_in_completed_program(user, program)
+            if not enrollments.exists():
                 return None
-            error = (
-                "completed, but not enrolled after a required program's "
-                "certificate was issued"
-            )
+            skip_reason = generate_program_certificate_with_result(
+                user, program
+            ).skip_reason
+            result = self._cascade_result(user, program, started)
+            if (
+                result is not None
+                or skip_reason != ProgramCertificateSkipReason.SAVE_FAILED
+            ):
+                return result
+            error = str(skip_reason)
         except Exception as exc:
             log.exception(
                 "Failed to check program completion for user=%s program=%s",
@@ -323,8 +329,8 @@ class Command(BaseCommand):
             error = f"{type(exc).__name__}: {exc}"
         advice = (
             "Already enrolled, so the nightly certificate job retries the certificate"
-            if enrolled
-            else f"Retry with --program={program.readable_id} --commit"
+            if enrollments.exists()
+            else f"Retry with --user={user.id} --program={program.readable_id} --commit"
         )
         self.stderr.write(
             f"{user.email} | {program.readable_id}: {RESULT_ERROR}: {error}. {advice}"
@@ -380,23 +386,40 @@ class Command(BaseCommand):
             found[readable_id] for readable_id in dict.fromkeys(readable_ids)
         )
 
-    def _pairs(self, users, programs):
-        """Yield each (user, program) to check, from whichever filters were given."""
+    def _pairs(self, users, programs, certified):
+        """
+        Yield each (user, program, cascade_only) to check, from whichever
+        filters were given.
+
+        The live programs that require a --program are included, in order with
+        the rest, so that what happens in one is settled before the programs
+        requiring it are reached. Those are cascade_only: checked just for the
+        learners in certified, which the caller fills in as it goes.
+        """
         if not programs:
+            # _candidate_programs already includes the requiring programs.
             for user in users:
                 for program in _candidate_programs(user):
-                    yield user, program
+                    yield user, program, False
             return
 
-        for program in programs:
-            # A program that can't take these enrollments is reported once,
-            # without looking for its learners.
-            status = get_program_completion_enrollment_block(program)
-            if status is not None:
+        named_ids = {program.id for program in programs}
+        for program in _required_first(
+            [*programs, *get_live_programs_requiring(programs)]
+        ):
+            if program.id in named_ids:
+                status = get_program_completion_enrollment_block(program)
+                if status is None:
+                    for user in users or _candidate_users(program).iterator():
+                        yield user, program, False
+                    continue
+                # A program that can't take these enrollments is reported once,
+                # without looking for its learners.
                 self.stdout.write(f"{program.readable_id}: skipped, {status}")
-                continue
-            for user in users or _candidate_users(program).iterator():
-                yield user, program
+                if not program.live:
+                    continue
+            for user in _certified_for(program, certified):
+                yield user, program, True
 
     def _process(self, user, program, *, dry_run):
         """Check one learner and program, enrolling and certifying unless dry_run."""
