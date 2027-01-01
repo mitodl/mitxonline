@@ -23,6 +23,7 @@ from ecommerce.constants import (
 )
 from ecommerce.models import (
     Order,
+    validate_discount_dates,
     validate_discount_shape,
 )
 from ecommerce.tax import summarize_taxes
@@ -301,10 +302,10 @@ def discount_is_price_neutral(discount) -> bool:
 
 class DiscountShapeMixin:
     """
-    Runs the Discount shape rules over the merged field values, so a PATCH that
-    would make the stored row invalid is a 400 rather than an unconverted
-    ValidationError out of Model.save(). Also enforces the one rule those
-    row-local checks cannot see: an internal discount may not be re-typed.
+    Runs the Discount shape and date rules over the merged field values, so a
+    PATCH that would make the stored row invalid is a 400 rather than an
+    unconverted ValidationError out of Model.save(). Also enforces the one rule
+    those row-local checks cannot see: an internal discount may not be re-typed.
 
     Mix into any serializer that writes a Discount.
     """
@@ -334,6 +335,11 @@ class DiscountShapeMixin:
             amount=_merged("amount"),
             automatic=_merged("automatic", default=False),
             discount=self.instance,
+        )
+        validate_discount_dates(
+            activation_date=_merged("activation_date"),
+            expiration_date=_merged("expiration_date"),
+            stored_expiration_date=getattr(self.instance, "expiration_date", None),
         )
 
         return super().validate(attrs)

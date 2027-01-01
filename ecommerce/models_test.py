@@ -780,6 +780,20 @@ def test_discount_expires_in_past(unlimited_discount):
     test_discount.save()
 
 
+def test_expired_discount_can_be_saved(unlimited_discount):
+    """An expired discount saves while its expiration stays the same."""
+    expired = now_in_utc() - timedelta(days=2)
+    Discount.objects.filter(pk=unlimited_discount.pk).update(expiration_date=expired)
+    discount = Discount.objects.get(pk=unlimited_discount.pk)
+
+    discount.amount = 5
+    discount.save()
+
+    discount.expiration_date = expired + timedelta(days=1)
+    with pytest.raises(ValidationError, match="must be in the future"):
+        discount.save()
+
+
 def test_discount_expires_before_activation(unlimited_discount):
     test_discount = unlimited_discount
 

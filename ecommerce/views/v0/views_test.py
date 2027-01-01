@@ -1550,6 +1550,98 @@ def test_discount_rest_api(admin_drf_client, user_drf_client):
     assert Discount.objects.filter(pk=discount_payload["id"]).count() == 0
 
 
+# The legacy API, which the staff dashboard uses, and v0 validate alike.
+both_discount_apis = pytest.mark.parametrize("prefix", ["", "v0:"])
+
+
+def _discount_payload(**overrides):
+    return {
+        "discount_type": DISCOUNT_TYPE_PERCENT_OFF,
+        "redemption_type": REDEMPTION_TYPE_UNLIMITED,
+        "payment_type": PAYMENT_TYPE_CUSTOMER_SUPPORT,
+        "discount_code": "NEW-CODE",
+        "amount": 10,
+        **overrides,
+    }
+
+
+def _expired_discount():
+    """An expired discount; saving one with a new past date is refused."""
+    discount = DiscountFactory.create()
+    Discount.objects.filter(pk=discount.pk).update(
+        expiration_date=now_in_utc() - timedelta(days=2)
+    )
+    discount.refresh_from_db()
+    return discount
+
+
+@both_discount_apis
+@pytest.mark.parametrize(
+    ("activates_in", "expires_in", "message"),
+    [
+        pytest.param(None, -1, "Expiration date must be in the future.", id="expired"),
+        pytest.param(
+            3,
+            2,
+            "Expiration date must be after the activation date.",
+            id="expires-before-activation",
+        ),
+    ],
+)
+def test_discount_api_rejects_invalid_dates(
+    admin_drf_client, prefix, activates_in, expires_in, message
+):
+    """Dates the model refuses are a 400 with the reason, not a 500."""
+    payload = _discount_payload(
+        expiration_date=now_in_utc() + timedelta(days=expires_in)
+    )
+    if activates_in is not None:
+        payload["activation_date"] = now_in_utc() + timedelta(days=activates_in)
+
+    resp = admin_drf_client.post(reverse(f"{prefix}discounts_api-list"), payload)
+
+    assert resp.status_code == 400
+    assert resp.json()["errors"] == {"non_field_errors": [message]}
+    assert not Discount.objects.exists()
+
+
+@both_discount_apis
+@pytest.mark.parametrize("send_date", [True, False])
+def test_discount_api_edits_an_expired_discount(admin_drf_client, prefix, send_date):
+    """An expired discount can be edited while its expiration stays the same."""
+    discount = _expired_discount()
+    url = reverse(f"{prefix}discounts_api-detail", args=[discount.id])
+    payload = {"amount": 5}
+    if send_date:
+        payload["expiration_date"] = admin_drf_client.get(url).json()["expiration_date"]
+
+    resp = admin_drf_client.patch(url, payload)
+
+    assert resp.status_code == 200
+    expiration_date = discount.expiration_date
+    discount.refresh_from_db()
+    assert discount.amount == 5
+    assert discount.expiration_date == expiration_date
+
+
+@both_discount_apis
+def test_discount_api_rejects_moving_expiration_to_another_past_date(
+    admin_drf_client, prefix
+):
+    """An expired discount's expiration can't move to another past date."""
+    discount = _expired_discount()
+
+    resp = admin_drf_client.patch(
+        reverse(f"{prefix}discounts_api-detail", args=[discount.id]),
+        {"expiration_date": discount.expiration_date + timedelta(days=1)},
+    )
+
+    assert resp.status_code == 400
+    expiration_date = discount.expiration_date
+    discount.refresh_from_db()
+    assert discount.expiration_date == expiration_date
+
+
 def test_discount_rest_api_refuses_to_retype_an_internal_discount(admin_drf_client):
     """Staff can edit discounts over the API, but re-typing an internal one would make its code live."""
     discount = InternalDiscountFactory.create()
