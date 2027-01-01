@@ -96,8 +96,10 @@ def _program(num_courses=1, **kwargs):
     return program, courses
 
 
-def _run(*args):
+def _run(*args, commit=True):
     out = StringIO()
+    if commit:
+        args = (*args, "--commit")
     call_command(COMMAND, *args, stdout=out, stderr=out)
     return out.getvalue()
 
@@ -136,7 +138,7 @@ def test_requires_a_filter():
     with pytest.raises(CommandError, match="at least one --user or --program"):
         call_command(COMMAND)
     with pytest.raises(CommandError, match="at least one --user or --program"):
-        call_command(COMMAND, "--dry-run")
+        call_command(COMMAND, "--commit")
 
 
 def test_unknown_user_or_program():
@@ -171,7 +173,7 @@ def test_program_enrolls_and_certifies_completed_learners():
 
 
 def test_dry_run_writes_nothing_and_reports_each_learner():
-    """--dry-run reports who would be enrolled, who is skipped and why, and counts."""
+    """Without --commit, the command reports who would be enrolled, who is skipped and why, and counts."""
     program, (first_course, second_course) = _program(num_courses=2)
     completed, partway, enrolled, unenrolled = UserFactory.create_batch(4)
     for user in (completed, enrolled, unenrolled):
@@ -189,7 +191,7 @@ def test_dry_run_writes_nothing_and_reports_each_learner():
     )
     before = _state()
 
-    output = _run("--program", program.readable_id, "--dry-run")
+    output = _run("--program", program.readable_id, commit=False)
 
     assert _state() == before
     prefix = f" | {program.readable_id}: "
@@ -197,7 +199,8 @@ def test_dry_run_writes_nothing_and_reports_each_learner():
     assert f"{partway.email}{prefix}has not completed the program" in output
     for user in (enrolled, unenrolled):
         assert f"{user.email}{prefix}already has a program enrollment" in output
-    assert "Dry run, nothing was changed:" in output
+    assert "Dry run:" in output.splitlines()
+    assert output.endswith("Nothing was changed. Run again with --commit to apply.\n")
     assert f"1  {RESULT_WOULD_ENROLL}" in output
     assert "1  has not completed the program" in output
     assert "2  already has a program enrollment (active or inactive)" in output
@@ -376,7 +379,14 @@ def test_pair_that_raises_is_rolled_back(mocker):
     out = StringIO()
 
     with pytest.raises(CommandError, match="1 learner and program pair failed"):
-        call_command(COMMAND, "--program", program.readable_id, stdout=out, stderr=out)
+        call_command(
+            COMMAND,
+            "--program",
+            program.readable_id,
+            commit=True,
+            stdout=out,
+            stderr=out,
+        )
 
     assert not ProgramEnrollment.all_objects.filter(user=failing_user).exists()
     assert ProgramEnrollment.objects.filter(user=user, program=program).exists()
@@ -567,13 +577,15 @@ def test_failed_cascade_is_reported(mocker):
     out = StringIO()
 
     with pytest.raises(CommandError, match="1 learner and program pair failed"):
-        call_command(COMMAND, "--program", child.readable_id, stdout=out, stderr=out)
+        call_command(
+            COMMAND, "--program", child.readable_id, commit=True, stdout=out, stderr=out
+        )
 
     lines = out.getvalue().splitlines()
     assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in lines
     (failure,) = [line for line in lines if f"| {parent.readable_id}:" in line]
     assert failure.startswith(_line(user, parent, "failed: "))
-    assert failure.endswith(f"--program={parent.readable_id}")
+    assert failure.endswith(f"--program={parent.readable_id} --commit")
     assert "  1  failed" in lines
 
 
@@ -598,7 +610,9 @@ def test_requiring_program_that_cannot_be_checked_is_reported(mocker):
     out = StringIO()
 
     with pytest.raises(CommandError, match="2 learner and program pairs failed"):
-        call_command(COMMAND, "--program", child.readable_id, stdout=out, stderr=out)
+        call_command(
+            COMMAND, "--program", child.readable_id, commit=True, stdout=out, stderr=out
+        )
 
     lines = out.getvalue().splitlines()
     for user in users:
@@ -607,7 +621,7 @@ def test_requiring_program_that_cannot_be_checked_is_reported(mocker):
             line for line in lines if line.startswith(_line(user, parent, ""))
         ]
         assert failure.startswith(_line(user, parent, "failed: TypeError: "))
-        assert failure.endswith(f"--program={parent.readable_id}")
+        assert failure.endswith(f"--program={parent.readable_id} --commit")
     assert f"  2  {RESULT_ENROLLED_CERTIFIED}" in lines
     assert "  2  failed" in lines
 
@@ -640,7 +654,7 @@ def test_failed_certificate_for_an_enrolled_learner_is_reported(
     out = StringIO()
 
     with pytest.raises(CommandError, match="1 learner and program pair failed"):
-        call_command(COMMAND, *args, stdout=out, stderr=out)
+        call_command(COMMAND, *args, commit=True, stdout=out, stderr=out)
 
     lines = out.getvalue().splitlines()
     assert _line(user, child, RESULT_ENROLLED_CERTIFIED) in lines
@@ -861,7 +875,7 @@ def test_earlier_enrollment_in_a_requiring_program_is_not_the_cascades(
     ],
 )
 def test_dry_run_matches_the_real_run(certificate, has_page, previewed, result):
-    """--dry-run says what the real run then does about the certificate."""
+    """A run without --commit says what the real run then does about the certificate."""
     program, (course,) = _program()
     user = UserFactory.create()
     _pass_course(user, course)
@@ -870,7 +884,7 @@ def test_dry_run_matches_the_real_run(certificate, has_page, previewed, result):
     if not has_page:
         program.page.certificate_page.unpublish()
 
-    dry_run = _run("--program", program.readable_id, "--dry-run")
+    dry_run = _run("--program", program.readable_id, commit=False)
     real_run = _run("--program", program.readable_id)
 
     assert _line(user, program, previewed) in dry_run.splitlines()
@@ -908,7 +922,7 @@ def test_error_is_logged_and_the_rest_are_processed(mocker, dry_run):
             COMMAND,
             "--program",
             program.readable_id,
-            dry_run=dry_run,
+            commit=not dry_run,
             stdout=out,
             stderr=out,
         )
@@ -920,16 +934,16 @@ def test_error_is_logged_and_the_rest_are_processed(mocker, dry_run):
     log_mock.exception.assert_called_once()
 
 
-@pytest.mark.parametrize("extra_args", [(), ("--dry-run",)])
+@pytest.mark.parametrize("commit", [True, False])
 @pytest.mark.parametrize("filter_by", ["user", "program"])
-def test_deactivated_learner_is_skipped(filter_by, extra_args):
+def test_deactivated_learner_is_skipped(filter_by, commit):
     """A deactivated learner, such as a retired one, gets nothing."""
     program, (course,) = _program()
     user = UserFactory.create(is_active=False)
     _pass_course(user, course)
     value = user.email if filter_by == "user" else program.readable_id
 
-    output = _run(f"--{filter_by}", value, *extra_args)
+    output = _run(f"--{filter_by}", value, commit=commit)
 
     assert _line(user, program, RESULT_INACTIVE_USER) in output.splitlines()
     assert not ProgramEnrollment.all_objects.exists()

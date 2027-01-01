@@ -8,13 +8,13 @@ check never saw, such as those whose certificates were imported from edX.org,
 and applies the same rule.
 
 1. Report what would change for a program, writing nothing
-./manage.py create_completed_program_enrollments --program=<program_readable_id> --dry-run
-
-2. Enroll and certify every learner who completed a program
 ./manage.py create_completed_program_enrollments --program=<program_readable_id>
 
-3. Check every program a learner has progress in
-./manage.py create_completed_program_enrollments --user=<id, email or username>
+2. Enroll and certify every learner who completed a program
+./manage.py create_completed_program_enrollments --program=<program_readable_id> --commit
+
+3. The same for every program a learner has progress in
+./manage.py create_completed_program_enrollments --user=<id, email or username> --commit
 
 --user and --program can each be given more than once, and together. At least
 one is required.
@@ -23,14 +23,15 @@ Issuing a certificate also checks the programs that require that program, as
 it does in normal operation, so a learner can be enrolled in a program outside
 --program. Those enrollments are reported too. Required programs are processed
 before the programs that require them, so this has already happened by the
-time the requiring program is reached. --dry-run can't predict these: it
-reports a program that would complete this way as not complete, or not at all
-when the program is outside --program. This check only enrolls learners while
-the PROGRAM_COMPLETION_ENROLLMENT feature flag is on. With it off, name the
-requiring programs with --program too, or use --user alone, which covers them.
+time the requiring program is reached. A run without --commit can't predict
+these: it reports a program that would complete this way as not complete, or
+not at all when the program is outside --program. This check only enrolls
+learners while the PROGRAM_COMPLETION_ENROLLMENT feature flag is on. With it
+off, name the requiring programs with --program too, or use --user alone, which
+covers them.
 
-The flag doesn't stop this command: running it is a decision to enroll the
-learners it finds. Deactivated learners are skipped.
+The flag doesn't stop this command: running it with --commit is a decision to
+enroll the learners it finds. Deactivated learners are skipped.
 
 An enrollment is kept when its certificate isn't issued (no live certificate
 page, or the write failed): the nightly certificate job issues it later. A
@@ -208,9 +209,9 @@ class Command(BaseCommand):
             help="The readable_id of a program. Can be repeated.",
         )
         parser.add_argument(
-            "--dry-run",
+            "--commit",
             action="store_true",
-            help="Write nothing; report what would change.",
+            help="Make the changes. Without this, only report what would change.",
         )
 
     def handle(self, *args, **options):  # noqa: ARG002
@@ -222,7 +223,7 @@ class Command(BaseCommand):
             )
         users = self._fetch_users(options["user"])
         programs = self._fetch_programs(options["program"])
-        dry_run = options["dry_run"]
+        dry_run = not options["commit"]
 
         started = now_in_utc()
         counts = Counter()
@@ -322,7 +323,7 @@ class Command(BaseCommand):
         advice = (
             "Already enrolled, so the nightly certificate job retries the certificate"
             if enrolled
-            else f"Retry with --program={program.readable_id}"
+            else f"Retry with --program={program.readable_id} --commit"
         )
         self.stderr.write(
             f"{user.email} | {program.readable_id}: {RESULT_ERROR}: {error}. {advice}"
@@ -332,11 +333,13 @@ class Command(BaseCommand):
     def _summarize(self, counts, *, dry_run):
         """Print the counts, and fail the command if any pair failed."""
         self.stdout.write("")
-        self.stdout.write("Dry run, nothing was changed:" if dry_run else "Done:")
+        self.stdout.write("Dry run:" if dry_run else "Done:")
         for result, count in sorted(counts.items()):
             self.stdout.write(f"  {count}  {result}")
         if not counts:
             self.stdout.write("  nothing to check")
+        if dry_run:
+            self.stdout.write("Nothing was changed. Run again with --commit to apply.")
 
         failed = counts[RESULT_ERROR]
         if failed:
