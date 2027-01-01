@@ -1859,13 +1859,8 @@ class FlexiblePricingRequestForm(AbstractForm):
         if not request.user.is_authenticated:
             # A flexible price request always belongs to a user, so there is
             # nothing to render anonymously. Bounce through the gateway login
-            # route, which APISIX authenticates, and come back here. Skip the
-            # profile onboarding interstitial: this form collects what it needs
-            # on its own, and most visitors arrive from Learn with no reason to
-            # detour through MITxOnline's account setup.
-            login_params = urlencode(
-                {"next": request.get_full_path(), "skip_onboarding": 1}
-            )
+            # route, which APISIX authenticates, and come back here.
+            login_params = urlencode({"next": request.get_full_path()})
             return HttpResponseRedirect(f"{reverse(settings.LOGIN_URL)}?{login_params}")
 
         previous_submission = self.get_previous_submission(request)

@@ -30,6 +30,10 @@ OPENEDX_ENROLLMENT_REPAIR_MAX_RETRIES = 5
 
 OPENEDX_USERNAME_MAX_LEN = 30
 OPENEDX_CREATE_USER_LOCK_WAIT_SECONDS = 5
+# Timeout for each account creation request while a user waits to sign in to Open
+# edX. A request that times out is not retried, so the sign-in continues well before
+# the API gateway's 60 second read timeout.
+OPENEDX_SIGN_IN_REGISTRATION_TIMEOUT_SECONDS = 10
 # How long before an Open edX JWT expires to stop reusing it
 OPENEDX_JWT_EXPIRY_MARGIN_SECONDS = 60
 

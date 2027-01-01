@@ -4,7 +4,8 @@ import pytest
 import responses
 from pytest_lazy_fixtures import lf
 
-from users.models import HIGHEST_EDUCATION_CHOICES, LegalAddress
+from users.factories import UserFactory
+from users.models import HIGHEST_EDUCATION_CHOICES, LegalAddress, User
 from users.serializers import (
     LegalAddressSerializer,
     UserSerializer,
@@ -111,6 +112,25 @@ def test_update_user_serializer_ignores_username(user, valid_address_dict):
     user.refresh_from_db()
     assert user.edx_username == original_username
     assert len(responses.calls) == 0
+
+
+@pytest.mark.django_db
+def test_update_user_serializer_creates_missing_rows(
+    valid_address_dict, user_profile_dict
+):
+    """A user with no LegalAddress or UserProfile row gets both when they are submitted"""
+    user = UserFactory.create(legal_address=None, user_profile=None)
+    serializer = UserSerializer(
+        instance=user,
+        data={"legal_address": valid_address_dict, "user_profile": user_profile_dict},
+        partial=True,
+    )
+    assert serializer.is_valid(), serializer.errors
+    serializer.save()
+
+    user = User.objects.get(pk=user.pk)
+    assert user.legal_address.country == valid_address_dict["country"]
+    assert user.user_profile.year_of_birth == user_profile_dict["year_of_birth"]
 
 
 @pytest.mark.parametrize("invalid_profile", [True, False])

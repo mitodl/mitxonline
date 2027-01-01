@@ -7,7 +7,7 @@ import { mount } from "enzyme"
 import AddlProfileFieldsForm from "./AddlProfileFieldsForm"
 
 describe("AddlProfileFieldsForm", () => {
-  const user = {
+  const user: Object = {
     name:          "Test User",
     email:         "test@example.com",
     legal_address: {
@@ -39,6 +39,29 @@ describe("AddlProfileFieldsForm", () => {
     await new Promise(resolve => setTimeout(resolve, 0))
     wrapper.update()
     assert.isTrue(wrapper.exists("#city-error"))
+    sinon.assert.notCalled(onSubmit)
+  })
+
+  it("shows an error for each empty address field when the user has no address", async () => {
+    const onSubmit = sinon.stub()
+    const wrapper = renderForm({
+      user:                    { ...user, legal_address: null },
+      onSubmit,
+      requireComplianceFields: true
+    })
+
+    wrapper.find("form").simulate("submit")
+    await new Promise(resolve => setTimeout(resolve, 0))
+    wrapper.update()
+    for (const id of [
+      "country",
+      "first_name",
+      "last_name",
+      "street_address_1",
+      "city"
+    ]) {
+      assert.lengthOf(wrapper.find(`#${id}-error`).hostNodes(), 1, id)
+    }
     sinon.assert.notCalled(onSubmit)
   })
 

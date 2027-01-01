@@ -21,10 +21,22 @@ type Props = {
   rejectedFields?: Array<string>
 }
 
+// Formik shows errors on submit only for fields that have an initial value
+const EMPTY_LEGAL_ADDRESS = {
+  first_name:       "",
+  last_name:        "",
+  street_address_1: "",
+  street_address_2: "",
+  city:             "",
+  country:          "",
+  state:            "",
+  postal_code:      ""
+}
+
 const getInitialValues = (user: User) => ({
   name:          user.name,
   email:         user.email,
-  legal_address: user.legal_address,
+  legal_address: user.legal_address || EMPTY_LEGAL_ADDRESS,
   user_profile:  {
     year_of_birth: (user.user_profile && user.user_profile.year_of_birth) || ""
   }

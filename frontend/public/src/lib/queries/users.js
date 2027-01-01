@@ -54,14 +54,5 @@ export default {
     body:      {
       ...profileData
     }
-  }),
-  newEditProfileMutation: (profileData: UserProfileForm) => ({
-    ...DEFAULT_OPTIONS,
-    transform: transformCurrentUser,
-    update:    updateResult,
-    url:       "/api/v0/users/current_user",
-    body:      {
-      ...profileData
-    }
   })
 }

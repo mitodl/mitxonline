@@ -23,6 +23,7 @@ from wagtail import urls as wagtail_urls
 from wagtail.admin import urls as wagtailadmin_urls
 from wagtail.documents import urls as wagtaildocs_urls
 
+from authentication.views import OpenedxAuthorizationView
 from cms.views import instructor_page
 from cms.wagtail_api.urls import api_router as wagtail_api_router
 from main.views import (
@@ -43,7 +44,19 @@ urlpatterns = [
     path(
         "oauth2/",
         include(
-            (base_urlpatterns + oidc_urlpatterns, "oauth2_provider"),
+            (
+                [
+                    # Listed first, so it is used instead of the library's view
+                    path(
+                        "authorize/",
+                        OpenedxAuthorizationView.as_view(),
+                        name="authorize",
+                    ),
+                    *base_urlpatterns,
+                    *oidc_urlpatterns,
+                ],
+                "oauth2_provider",
+            ),
             namespace="oauth2_provider",
         ),
     ),
@@ -70,8 +83,8 @@ urlpatterns = [
     ),
     re_path(r"^staff-dashboard/.*", refine, name="staff-dashboard"),
     path("create-account/", create_account_redirect, name="signup"),
-    path("create-profile/", index, name="profile-details"),
-    path("create-profile-extra/", index, name="profile-details-extra"),
+    # Old onboarding URLs; MIT Learn now collects what enrollment needs.
+    re_path(r"^create-profile(?:-extra)?/", dashboard),
     re_path(r"^profile/", profile, name="view-profile"),
     re_path(r"^account-settings/", account_settings, name="account-settings"),
     re_path(r"^cart/.*", index, name="cart"),
