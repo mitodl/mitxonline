@@ -145,7 +145,7 @@ jobs:
           - 5432:5432
 
       redis:
-        image: valkey/valkey:7.2.17@sha256:b410d4e4938e7a9ed4d977df6bf1e86c5398d88982ea6ca62e0dc6a184b0063f
+        image: valkey/valkey:7.2.17@sha256:fd26a2686a580141c4573552866917d901a8e7c33c85feab017e38ed705acf16
         ports:
           - 6379:6379
 
@@ -264,7 +264,7 @@ jobs:
           - 5432:5432
 
       redis:
-        image: valkey/valkey:7.2.17@sha256:b410d4e4938e7a9ed4d977df6bf1e86c5398d88982ea6ca62e0dc6a184b0063f
+        image: valkey/valkey:7.2.17@sha256:fd26a2686a580141c4573552866917d901a8e7c33c85feab017e38ed705acf16
         ports:
           - 6379:6379
 
