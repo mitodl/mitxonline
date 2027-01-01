@@ -592,6 +592,30 @@ def validate_discount_shape(
         )
 
 
+def validate_discount_dates(
+    *, activation_date, expiration_date, stored_expiration_date=None
+):
+    """
+    Enforce the date rules for a Discount on unsaved values.
+
+    Raises django.core.exceptions.ValidationError, which serializers turn into a
+    400 (see validate_discount_shape).
+
+    An expiration in the past is fine when it is the stored one, so an expired
+    discount can still be edited.
+    """
+    if expiration_date is None:
+        return
+
+    if expiration_date != stored_expiration_date and expiration_date < now_in_utc():
+        raise ValidationError("Expiration date must be in the future.")  # noqa: EM101
+
+    if activation_date is not None and activation_date > expiration_date:
+        raise ValidationError(
+            "Expiration date must be after the activation date."  # noqa: EM101
+        )
+
+
 def validate_program_child_purchase_product(*, redemption_type, product):
     """Enforce the program-products clause for a single product link."""
     if (
@@ -740,21 +764,25 @@ class Discount(TimestampedModel):
         return f"{self.amount} {self.discount_type} {self.redemption_type} - {self.discount_code}"
 
     def check_date_validity(self):
-        if self.expiration_date is not None and self.expiration_date < datetime.now(
-            ZoneInfo(settings.TIME_ZONE)
+        stored_expiration_date = None
+        # Only a past expiration depends on the stored one, so other saves
+        # don't pay for the query.
+        if (
+            self.pk
+            and self.expiration_date is not None
+            and self.expiration_date < now_in_utc()
         ):
-            raise ValidationError(
-                f"Expiration date {self.expiration_date} must be in the future."  # noqa: EM102
+            stored_expiration_date = (
+                Discount.objects.filter(pk=self.pk)
+                .values_list("expiration_date", flat=True)
+                .first()
             )
 
-        if (
-            self.expiration_date is not None
-            and self.activation_date is not None
-            and self.activation_date > self.expiration_date
-        ):
-            raise ValidationError(
-                f"Expiration date {self.expiration_date} must be after the activation date {self.activation_date}."  # noqa: EM102
-            )
+        validate_discount_dates(
+            activation_date=self.activation_date,
+            expiration_date=self.expiration_date,
+            stored_expiration_date=stored_expiration_date,
+        )
 
         return True
 

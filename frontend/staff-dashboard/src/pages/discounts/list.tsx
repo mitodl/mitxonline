@@ -112,7 +112,7 @@ export const DiscountList: React.FC = () => {
                                 render={(value) => value ? (<DateField format="LLL" value={value} />) : (<em>---</em>)}
                             />
                             <Table.Column
-                                dataIndex="createdAt"
+                                dataIndex="created_on"
                                 title="Created At"
                                 render={(value) => <DateField format="LLL" value={value} />}
                             />

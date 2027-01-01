@@ -20,7 +20,7 @@ export const RedemptionList = (props: any) => {
                     }}
                 ></Table.Column>
                 <Table.Column
-                    dataIndex="redeemed_on"
+                    dataIndex="redemption_date"
                     title="Redeemed On"
                     render={(value) => <DateField format="LLL" value={value} />}
                 ></Table.Column>

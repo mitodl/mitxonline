@@ -2451,6 +2451,7 @@ def generate_discount_code(**kwargs):  # noqa: C901
     * payment_type - one of the valid payment types
     * redemption_type - one of the valid redemption types (overrules use of the flags)
     * amount - the value of the discount
+    * max_redemptions - how many times each code can be redeemed; defaults to 0 (no limit)
     * one_time - boolean; discount can only be redeemed once
     * once_per_user - boolean; discount can only be redeemed once per user
     * activates - date to activate
@@ -2528,19 +2529,22 @@ def generate_discount_code(**kwargs):  # noqa: C901
 
     generated_codes = []
 
-    for code_to_generate in codes_to_generate:
-        discount = Discount.objects.create(
-            discount_type=discount_type,
-            redemption_type=redemption_type,
-            payment_type=payment_type,
-            expiration_date=expiration_date,
-            activation_date=activation_date,
-            discount_code=code_to_generate,
-            amount=amount,
-            is_bulk=True,
-        )
+    # All or nothing: an expiration can pass while the batch is being saved.
+    with transaction.atomic():
+        for code_to_generate in codes_to_generate:
+            discount = Discount.objects.create(
+                discount_type=discount_type,
+                redemption_type=redemption_type,
+                payment_type=payment_type,
+                expiration_date=expiration_date,
+                activation_date=activation_date,
+                discount_code=code_to_generate,
+                amount=amount,
+                max_redemptions=kwargs.get("max_redemptions") or 0,
+                is_bulk=True,
+            )
 
-        generated_codes.append(discount)
+            generated_codes.append(discount)
 
     return generated_codes
 

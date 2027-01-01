@@ -27,7 +27,6 @@ from mitol.common.utils import now_in_utc
 from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.exceptions import ParseError
 from rest_framework.generics import CreateAPIView, RetrieveAPIView
 from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
@@ -57,7 +56,6 @@ from ecommerce.api import (
     establish_basket,
     establish_basket_for_request,
     generate_checkout_payload,
-    generate_discount_code,
     get_auto_apply_discounts_for_basket,
     lock_basket,
     quote_user_price,
@@ -104,7 +102,10 @@ from ecommerce.serializers.v0 import (
     requests,
 )
 from ecommerce.tasks import process_refund_request
-from ecommerce.views.utils import AttachDiscountProductMixin
+from ecommerce.views.utils import (
+    AttachDiscountProductMixin,
+    create_discount_batch,
+)
 from flexiblepricing.models import FlexiblePriceTier
 from flexiblepricing.serializers import FlexiblePriceTierSerializer
 from hubspot_sync.task_helpers import sync_hubspot_cart_add
@@ -917,16 +918,12 @@ class DiscountViewSet(ModelViewSet):
         POST arguments are the same as in generate_discount_code - look there
         for details.
         """
-        otherSerializer = BulkDiscountSerializer(data=request.data)
+        discounts = create_discount_batch(request.data)
 
-        if otherSerializer.is_valid():
-            generated_codes = generate_discount_code(**otherSerializer.validated_data)
-
-            discounts = V0DiscountSerializer(generated_codes, many=True)
-
-            return Response(discounts.data, status=status.HTTP_201_CREATED)
-
-        raise ParseError(f"Batch creation failed: {otherSerializer.errors}")  # noqa: EM102
+        return Response(
+            V0DiscountSerializer(discounts, many=True).data,
+            status=status.HTTP_201_CREATED,
+        )
 
 
 @extend_schema(

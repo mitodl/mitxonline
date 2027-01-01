@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import freezegun
 import pytest
 import reversion
+from django.core.exceptions import ValidationError
 from django.db import connection
 from django.forms.models import model_to_dict
 from django.test import Client, override_settings
@@ -39,6 +40,7 @@ from courses.factories import (
 from courses.models import PaidCourseRun, PaidProgram, ProgramEnrollment
 from ecommerce.api import fulfill_completed_order
 from ecommerce.constants import (
+    DISCOUNT_TYPE_DOLLARS_OFF,
     DISCOUNT_TYPE_FIXED_PRICE,
     DISCOUNT_TYPE_PAID_AMOUNT_OFF,
     DISCOUNT_TYPE_PERCENT_OFF,
@@ -1550,6 +1552,206 @@ def test_discount_rest_api(admin_drf_client, user_drf_client):
     assert Discount.objects.filter(pk=discount_payload["id"]).count() == 0
 
 
+# The legacy API, which the staff dashboard uses, and v0 validate alike.
+both_discount_apis = pytest.mark.parametrize("prefix", ["", "v0:"])
+
+
+def _discount_payload(**overrides):
+    return {
+        "discount_type": DISCOUNT_TYPE_PERCENT_OFF,
+        "redemption_type": REDEMPTION_TYPE_UNLIMITED,
+        "payment_type": PAYMENT_TYPE_CUSTOMER_SUPPORT,
+        "discount_code": "NEW-CODE",
+        "amount": 10,
+        **overrides,
+    }
+
+
+def _expired_discount():
+    """An expired discount; saving one with a new past date is refused."""
+    discount = DiscountFactory.create()
+    Discount.objects.filter(pk=discount.pk).update(
+        expiration_date=now_in_utc() - timedelta(days=2)
+    )
+    discount.refresh_from_db()
+    return discount
+
+
+@both_discount_apis
+@pytest.mark.parametrize(
+    ("activates_in", "expires_in", "message"),
+    [
+        pytest.param(None, -1, "Expiration date must be in the future.", id="expired"),
+        pytest.param(
+            3,
+            2,
+            "Expiration date must be after the activation date.",
+            id="expires-before-activation",
+        ),
+    ],
+)
+def test_discount_api_rejects_invalid_dates(
+    admin_drf_client, prefix, activates_in, expires_in, message
+):
+    """Dates the model refuses are a 400 with the reason, not a 500."""
+    payload = _discount_payload(
+        expiration_date=now_in_utc() + timedelta(days=expires_in)
+    )
+    if activates_in is not None:
+        payload["activation_date"] = now_in_utc() + timedelta(days=activates_in)
+
+    resp = admin_drf_client.post(reverse(f"{prefix}discounts_api-list"), payload)
+
+    assert resp.status_code == 400
+    assert resp.json()["errors"] == {"non_field_errors": [message]}
+    assert not Discount.objects.exists()
+
+
+@both_discount_apis
+@pytest.mark.parametrize("send_date", [True, False])
+def test_discount_api_edits_an_expired_discount(admin_drf_client, prefix, send_date):
+    """An expired discount can be edited while its expiration stays the same."""
+    discount = _expired_discount()
+    url = reverse(f"{prefix}discounts_api-detail", args=[discount.id])
+    payload = {"amount": 5}
+    if send_date:
+        payload["expiration_date"] = admin_drf_client.get(url).json()["expiration_date"]
+
+    resp = admin_drf_client.patch(url, payload)
+
+    assert resp.status_code == 200
+    expiration_date = discount.expiration_date
+    discount.refresh_from_db()
+    assert discount.amount == 5
+    assert discount.expiration_date == expiration_date
+
+
+@both_discount_apis
+def test_discount_api_rejects_moving_expiration_to_another_past_date(
+    admin_drf_client, prefix
+):
+    """An expired discount's expiration can't move to another past date."""
+    discount = _expired_discount()
+
+    resp = admin_drf_client.patch(
+        reverse(f"{prefix}discounts_api-detail", args=[discount.id]),
+        {"expiration_date": discount.expiration_date + timedelta(days=1)},
+    )
+
+    assert resp.status_code == 400
+    expiration_date = discount.expiration_date
+    discount.refresh_from_db()
+    assert discount.expiration_date == expiration_date
+
+
+@both_discount_apis
+@pytest.mark.parametrize(
+    ("discount_type", "amount", "message"),
+    [
+        (DISCOUNT_TYPE_PERCENT_OFF, 150, "A percent-off discount cannot exceed 100%."),
+        (DISCOUNT_TYPE_PERCENT_OFF, -5, "Amount cannot be negative."),
+        (DISCOUNT_TYPE_DOLLARS_OFF, -5, "Amount cannot be negative."),
+        (DISCOUNT_TYPE_PERCENT_OFF, 100, None),
+        (DISCOUNT_TYPE_DOLLARS_OFF, 150, None),
+    ],
+)
+def test_discount_api_validates_the_amount(
+    admin_drf_client, prefix, discount_type, amount, message
+):
+    """Negative amounts and more than 100% off are refused."""
+    resp = admin_drf_client.post(
+        reverse(f"{prefix}discounts_api-list"),
+        _discount_payload(discount_type=discount_type, amount=amount),
+    )
+
+    if message is None:
+        assert resp.status_code == 201
+    else:
+        assert resp.status_code == 400
+        assert resp.json()["errors"] == {"amount": [message]}
+        assert not Discount.objects.exists()
+
+
+@both_discount_apis
+@pytest.mark.parametrize("max_redemptions", [-5, 2147483648])
+def test_discount_api_rejects_an_invalid_redemption_limit(
+    admin_drf_client, prefix, max_redemptions
+):
+    """A limit the column can't hold is refused."""
+    resp = admin_drf_client.post(
+        reverse(f"{prefix}discounts_api-list"),
+        _discount_payload(max_redemptions=max_redemptions),
+    )
+
+    assert resp.status_code == 400
+    assert list(resp.json()["errors"]) == ["max_redemptions"]
+
+
+@both_discount_apis
+@pytest.mark.parametrize(
+    ("discount_type", "amount", "change"),
+    [
+        pytest.param(
+            DISCOUNT_TYPE_DOLLARS_OFF,
+            150,
+            {"discount_type": DISCOUNT_TYPE_PERCENT_OFF},
+            id="type-only",
+        ),
+        pytest.param(DISCOUNT_TYPE_PERCENT_OFF, 10, {"amount": 150}, id="amount-only"),
+    ],
+)
+def test_discount_api_checks_a_partial_change_against_the_stored_values(
+    admin_drf_client, prefix, discount_type, amount, change
+):
+    """The amount and the type have to fit when only one of them is sent."""
+    discount = DiscountFactory.create(discount_type=discount_type, amount=amount)
+
+    resp = admin_drf_client.patch(
+        reverse(f"{prefix}discounts_api-detail", args=[discount.id]), change
+    )
+
+    assert resp.status_code == 400
+    assert resp.json()["errors"] == {
+        "amount": ["A percent-off discount cannot exceed 100%."]
+    }
+
+
+@both_discount_apis
+@pytest.mark.parametrize("code", ["TAKEN", " TAKEN "])
+@pytest.mark.parametrize("method", ["post", "patch"])
+def test_discount_api_rejects_a_duplicate_code(admin_drf_client, prefix, code, method):
+    """A discount can't be created with, or changed to, a code already in use."""
+    DiscountFactory.create(discount_code="TAKEN")
+    if method == "post":
+        url = reverse(f"{prefix}discounts_api-list")
+        payload = _discount_payload(discount_code=code)
+    else:
+        other = DiscountFactory.create()
+        url = reverse(f"{prefix}discounts_api-detail", args=[other.id])
+        payload = {"discount_code": code}
+
+    resp = getattr(admin_drf_client, method)(url, payload)
+
+    assert resp.status_code == 400
+    assert resp.json()["errors"] == {
+        "discount_code": ["A discount with this code already exists."]
+    }
+    assert Discount.objects.filter(discount_code="TAKEN").count() == 1
+
+
+@both_discount_apis
+def test_discount_api_edits_an_existing_duplicate(admin_drf_client, prefix):
+    """A discount that already shares its code can be edited if it keeps the code."""
+    discount, _ = DiscountFactory.create_batch(2, discount_code="SHARED")
+
+    resp = admin_drf_client.patch(
+        reverse(f"{prefix}discounts_api-detail", args=[discount.id]),
+        {"discount_code": "SHARED", "amount": 5},
+    )
+
+    assert resp.status_code == 200
+
+
 def test_discount_rest_api_refuses_to_retype_an_internal_discount(admin_drf_client):
     """Staff can edit discounts over the API, but re-typing an internal one would make its code live."""
     discount = InternalDiscountFactory.create()
@@ -1936,6 +2138,137 @@ def test_bulk_discount_create_rejects_the_new_discount_and_redemption_types(
     assert not Discount.objects.filter(
         discount_code__startswith="Generated-Code-"
     ).exists()
+
+
+def _bulk_payload(**overrides):
+    payload = {
+        "discount_type": DISCOUNT_TYPE_PERCENT_OFF,
+        "redemption_type": REDEMPTION_TYPE_UNLIMITED,
+        "payment_type": PAYMENT_TYPE_CUSTOMER_SUPPORT,
+        "amount": 50,
+        **overrides,
+    }
+    if "codes" not in payload:
+        payload |= {"prefix": "Generated-Code-", "count": 2}
+    return payload
+
+
+@both_discount_apis
+@pytest.mark.parametrize(
+    ("extra", "saved"),
+    [
+        pytest.param({"max_redemptions": 4}, 4, id="limit"),
+        pytest.param({"max_redemptions": None}, 0, id="emptied"),
+        pytest.param({}, 0, id="omitted"),
+    ],
+)
+def test_bulk_discount_create_saves_max_redemptions(
+    admin_drf_client, prefix, extra, saved
+):
+    """Every generated code gets the redemption limit; 0 means no limit."""
+    resp = admin_drf_client.post(
+        reverse(f"{prefix}discounts_api-create_batch"),
+        _bulk_payload(**extra),
+        format="json",
+    )
+
+    assert resp.status_code == 201
+    assert list(Discount.objects.values_list("max_redemptions", flat=True)) == [
+        saved,
+        saved,
+    ]
+
+
+@both_discount_apis
+@pytest.mark.parametrize(
+    ("extra", "errors"),
+    [
+        pytest.param(
+            {"amount": -5}, {"amount": ["Amount cannot be negative."]}, id="negative"
+        ),
+        pytest.param(
+            {"expires": "2020-01-01T00:00:00Z"},
+            {"non_field_errors": ["Expiration date must be in the future."]},
+            id="expired",
+        ),
+        pytest.param(
+            {"activates": "2100-01-02T00:00:00Z", "expires": "2100-01-01T00:00:00Z"},
+            {
+                "non_field_errors": [
+                    "Expiration date must be after the activation date."
+                ]
+            },
+            id="expires-before-activation",
+        ),
+        pytest.param(
+            {"max_redemptions": -1},
+            {"max_redemptions": ["Ensure this value is greater than or equal to 0."]},
+            id="negative-limit",
+        ),
+        pytest.param(
+            {"max_redemptions": 2147483648},
+            {
+                "max_redemptions": [
+                    "Ensure this value is less than or equal to 2147483647."
+                ]
+            },
+            id="limit-too-large",
+        ),
+        pytest.param(
+            {"codes": ["NEW", "NEW"]},
+            {"codes": ["The same code is listed more than once."]},
+            id="repeated-code",
+        ),
+    ],
+)
+def test_bulk_discount_create_rejects_invalid_values(
+    admin_drf_client, prefix, extra, errors
+):
+    """Bulk creation answers with the reason and creates nothing."""
+    resp = admin_drf_client.post(
+        reverse(f"{prefix}discounts_api-create_batch"),
+        _bulk_payload(**extra),
+        format="json",
+    )
+
+    assert resp.status_code == 400
+    assert resp.json()["errors"] == errors
+    assert not Discount.objects.exists()
+
+
+@both_discount_apis
+def test_bulk_discount_create_rejects_an_existing_code(admin_drf_client, prefix):
+    """Bulk creation can't reuse a code, and creates none of the others either."""
+    DiscountFactory.create(discount_code="TAKEN")
+
+    resp = admin_drf_client.post(
+        reverse(f"{prefix}discounts_api-create_batch"),
+        _bulk_payload(codes=["NEW", "TAKEN"]),
+        format="json",
+    )
+
+    assert resp.status_code == 400
+    assert resp.json()["errors"] == {
+        "codes": ["A discount with this code already exists."]
+    }
+    assert Discount.objects.count() == 1
+
+
+@both_discount_apis
+def test_bulk_discount_create_is_all_or_nothing(admin_drf_client, mocker, prefix):
+    """A batch that expires while it is being created is a 400 and saves no codes."""
+    message = "Expiration date must be in the future."
+    mocker.patch.object(
+        Discount, "check_date_validity", side_effect=[True, ValidationError(message)]
+    )
+
+    resp = admin_drf_client.post(
+        reverse(f"{prefix}discounts_api-create_batch"), _bulk_payload()
+    )
+
+    assert resp.status_code == 400
+    assert resp.json()["errors"] == {"non_field_errors": [message]}
+    assert not Discount.objects.exists()
 
 
 # Checkout tests

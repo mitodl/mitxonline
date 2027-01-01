@@ -4944,6 +4944,12 @@ components:
           type: string
           format: decimal
           pattern: ^-?\d{0,7}(?:\.\d{0,2})?$
+        max_redemptions:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          nullable: true
+          description: How many times each code can be redeemed. 0 means no limit.
         one_time:
           type: boolean
           default: false
@@ -6031,8 +6037,13 @@ components:
           nullable: true
           description: If set, this discount code will not be redeemable after this
             date.
+        created_on:
+          type: string
+          format: date-time
+          readOnly: true
       required:
       - amount
+      - created_on
       - discount_code
       - discount_type
       - id
@@ -10286,8 +10297,13 @@ components:
           nullable: true
           description: If set, this discount code will not be redeemable after this
             date.
+        created_on:
+          type: string
+          format: date-time
+          readOnly: true
       required:
       - amount
+      - created_on
       - discount_code
       - discount_type
       - id

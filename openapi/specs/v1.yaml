@@ -751,8 +751,13 @@ components:
           nullable: true
           description: If set, this discount code will not be redeemable after this
             date.
+        created_on:
+          type: string
+          format: date-time
+          readOnly: true
       required:
       - amount
+      - created_on
       - discount_code
       - discount_type
       - id

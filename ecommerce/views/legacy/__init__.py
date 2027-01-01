@@ -32,7 +32,6 @@ from mitol.payment_gateway.constants import MITOL_PAYMENT_GATEWAY_STRIPE
 from rest_framework import mixins, serializers, status
 from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.decorators import action
-from rest_framework.exceptions import ParseError
 from rest_framework.generics import ListCreateAPIView
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
@@ -91,7 +90,6 @@ from ecommerce.serializers import (
     BasketItemSerializer,
     BasketSerializer,
     BasketWithProductSerializer,
-    BulkDiscountSerializer,
     DiscountProductSerializer,
     DiscountRedemptionSerializer,
     DiscountSerializer,
@@ -100,7 +98,11 @@ from ecommerce.serializers import (
     UserDiscountSerializer,
 )
 from ecommerce.tasks import expire_cancelled_stripe_checkout
-from ecommerce.views.utils import AddBasketItemMixin, AttachDiscountProductMixin
+from ecommerce.views.utils import (
+    AddBasketItemMixin,
+    AttachDiscountProductMixin,
+    create_discount_batch,
+)
 from flexiblepricing.api import determine_courseware_flexible_price_discount
 from flexiblepricing.models import FlexiblePriceTier
 from flexiblepricing.serializers import FlexiblePriceTierSerializer
@@ -415,18 +417,12 @@ class DiscountViewSet(ModelViewSet):
         POST arguments are the same as in generate_discount_code - look there
         for details.
         """
-        otherSerializer = BulkDiscountSerializer(data=request.data)
+        discounts = create_discount_batch(request.data)
 
-        if otherSerializer.is_valid():
-            generated_codes = api.generate_discount_code(
-                **otherSerializer.validated_data
-            )
-
-            discounts = DiscountSerializer(generated_codes, many=True)
-
-            return Response(discounts.data, status=status.HTTP_201_CREATED)
-
-        raise ParseError(f"Batch creation failed: {otherSerializer.errors}")  # noqa: EM102
+        return Response(
+            DiscountSerializer(discounts, many=True).data,
+            status=status.HTTP_201_CREATED,
+        )
 
 
 @extend_schema(
