@@ -12,10 +12,11 @@ from rest_framework.response import Response
 
 from courses.api import deactivate_run_enrollment
 from courses.constants import ENROLL_CHANGE_STATUS_UNENROLLED
+from courses.models import Program, ProgramEnrollment
 from main import features
 from main.pagination import Pagination
 
-__all__ = ["Pagination", "ReadableIdLookupMixin"]
+__all__ = ["Pagination", "ProgramEnrollmentActionsMixin", "ReadableIdLookupMixin"]
 
 
 class ReadableIdLookupMixin:
@@ -61,3 +62,51 @@ def unenroll_run_enrollment(enrollment):
     if deactivated_enrollment is None:
         return Response(status=status.HTTP_400_BAD_REQUEST)
     return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class ProgramEnrollmentActionsMixin:
+    """
+    Shared ``retrieve`` and ``destroy`` bodies for the program enrollment
+    viewsets.
+
+    The viewsets keep their own decorated ``retrieve``/``destroy`` methods (so
+    each API version keeps its own OpenAPI metadata) and delegate to these.
+    Subclasses set ``detail_serializer_class`` and implement ``list``.
+    """
+
+    detail_serializer_class = None
+
+    def retrieve_program_enrollment(self, request, pk=None):
+        """
+        Retrieve a specific program enrollment.
+
+        Unlike ``destroy_program_enrollment``, this uses a bare ``.get()``, so an
+        unknown program pk or a user with no enrollment in the program raises
+        ``DoesNotExist`` and surfaces as a 500 rather than a 404. That behavior
+        predates the move to this mixin and is kept so the refactor doesn't
+        change API responses.
+        """
+        program = Program.objects.get(pk=pk)
+        enrollment = ProgramEnrollment.objects.get(user=request.user, program=program)
+        serializer = self.detail_serializer_class(
+            enrollment, context={"request": request}
+        )
+        return Response(serializer.data)
+
+    def destroy_program_enrollment(self, request, pk=None):
+        """Unenroll the user from a program, then return their enrollments."""
+        program = get_object_or_404(Program, pk=pk)
+        enrollment = ProgramEnrollment.objects.filter(
+            user=request.user, program=program
+        ).first()
+        if enrollment:
+            if not enrollment.can_unenroll:
+                return Response(
+                    {
+                        "message": "Cannot unenroll from a purchased program, contact support."
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            enrollment.deactivate_and_save(ENROLL_CHANGE_STATUS_UNENROLLED)
+
+        return self.list(request)
