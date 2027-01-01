@@ -86,6 +86,7 @@ from courses.requirement_tree import (
     RequirementResult,
     explain_requirement_tree,
     is_requirement_tree_satisfied,
+    program_ids_requiring,
     programs_requiring,
 )
 from courses.serializers.base import get_thumbnail_url
@@ -2598,6 +2599,26 @@ class ProgramCompletionEnrollmentStatus(StrEnum):
     CERTIFICATES_DISABLED = "certificates are disabled for this program"
 
 
+def get_program_completion_enrollment_block(program):
+    """
+    Return why no learner gets a completion enrollment in the program (it isn't
+    live, is B2B only, or has certificates disabled), or None if learners can.
+
+    Args:
+        program (courses.models.Program): the program to check.
+
+    Returns:
+        ProgramCompletionEnrollmentStatus | None
+    """
+    if not program.live:
+        return ProgramCompletionEnrollmentStatus.PROGRAM_NOT_LIVE
+    if program.b2b_only:
+        return ProgramCompletionEnrollmentStatus.PROGRAM_B2B_ONLY
+    if program.certificates_disabled:
+        return ProgramCompletionEnrollmentStatus.CERTIFICATES_DISABLED
+    return None
+
+
 def get_program_completion_enrollment_status(user, program):
     """
     Say whether the learner should get an audit enrollment in the program
@@ -2616,12 +2637,9 @@ def get_program_completion_enrollment_status(user, program):
     Returns:
         ProgramCompletionEnrollmentStatus: ELIGIBLE, or why not.
     """
-    if not program.live:
-        return ProgramCompletionEnrollmentStatus.PROGRAM_NOT_LIVE
-    if program.b2b_only:
-        return ProgramCompletionEnrollmentStatus.PROGRAM_B2B_ONLY
-    if program.certificates_disabled:
-        return ProgramCompletionEnrollmentStatus.CERTIFICATES_DISABLED
+    program_status = get_program_completion_enrollment_block(program)
+    if program_status is not None:
+        return program_status
     if ProgramEnrollment.all_objects.filter(user=user, program=program).exists():
         return ProgramCompletionEnrollmentStatus.ENROLLMENT_EXISTS
     if not _has_earned_program_cert(user, program):
@@ -2646,9 +2664,14 @@ def enroll_in_completed_program(user, program):
         ProgramCompletionEnrollmentStatus: ELIGIBLE when the enrollment was
         created, or why it wasn't.
     """
+    # Most calls end here (the learner is already enrolled, or hasn't completed
+    # the program), so they take no lock.
+    status = get_program_completion_enrollment_status(user, program)
+    if status != ProgramCompletionEnrollmentStatus.ELIGIBLE:
+        return status
     # The lock serializes this with certificate issuance and revocation for the
     # learner, so two grade sync workers can't both see no enrollment and both
-    # try to create one.
+    # try to create one. Check again now that it is held.
     with transaction.atomic():
         _lock_user_for_program_certificates(user)
         status = get_program_completion_enrollment_status(user, program)
@@ -2725,16 +2748,10 @@ def get_live_programs_requiring(programs):
         list of courses.models.Program
     """
     program_ids = {program.id for program in programs}
-    ancestor_ids = set(
-        itertools.chain.from_iterable(
-            programs_requiring(program_id) for program_id in program_ids
-        )
-    )
-    return list(
-        Program.objects.filter(id__in=ancestor_ids - program_ids, live=True).order_by(
-            "id"
-        )
-    )
+    ancestor_ids = program_ids_requiring(program_ids) - program_ids
+    if not ancestor_ids:
+        return []
+    return list(Program.objects.filter(id__in=ancestor_ids, live=True).order_by("id"))
 
 
 def get_eligible_program_certificate_candidates():

@@ -7495,6 +7495,26 @@ def test_enroll_in_completed_program_keeps_concurrently_created_enrollment(
     assert enrollment.enrollment_mode == PROGRAM_ENROLLMENT_UPGRADE_MODE
 
 
+def test_enroll_in_completed_program_rechecks_under_the_lock(user, mocker):
+    """
+    A learner who stops qualifying while the call waits for the lock (e.g. a
+    course certificate is revoked) isn't enrolled.
+    """
+    program = _completed_program(user)
+    mocker.patch(
+        "courses.api._lock_user_for_program_certificates",
+        side_effect=lambda user_: CourseRunCertificate.objects.filter(
+            user=user_
+        ).update(is_revoked=True),
+    )
+
+    assert (
+        enroll_in_completed_program(user, program)
+        == ProgramCompletionEnrollmentStatus.NOT_COMPLETE
+    )
+    assert not ProgramEnrollment.all_objects.filter(user=user).exists()
+
+
 def test_generate_program_certificates_on_completion_isolates_failures(
     user, mocker, settings
 ):
@@ -7523,6 +7543,28 @@ def test_generate_program_certificates_on_completion_isolates_failures(
         user=user, program=failing_program
     ).exists()
     log_mock.exception.assert_called_once()
+
+
+def test_generate_program_certificates_on_completion_keeps_enrollment_without_certificate(
+    user, mocker, settings
+):
+    """
+    An enrollment whose certificate fails to save is kept: the nightly
+    certificate job only finds enrolled learners, so it can issue it later.
+    """
+    settings.FEATURES[features.PROGRAM_COMPLETION_ENROLLMENT] = True
+    program = _completed_program(user)
+    mocker.patch(
+        "courses.api.ProgramCertificate.all_objects.get_or_create",
+        side_effect=IntegrityError,
+    )
+    mocker.patch("courses.api.log")
+
+    assert generate_program_certificates_on_completion(user, [program]) == [
+        (None, False)
+    ]
+    assert ProgramEnrollment.objects.filter(user=user, program=program).exists()
+    assert get_eligible_program_certificate_candidates().filter(user=user).exists()
 
 
 def test_completion_enrollment_is_kept_when_the_certificate_fails(
