@@ -1,5 +1,6 @@
-import { Form, Input, InputNumber, Select, DatePicker } from "antd";
-import dayjs from 'dayjs';
+import { Form, Input, InputNumber, Select } from "antd";
+
+import { DateFormItem, toApiDate } from "./dates";
 
 interface IBulkDiscountFormProps {
   formProps: any;
@@ -9,7 +10,15 @@ export const BulkDiscountForm = (props: IBulkDiscountFormProps) => {
   const { formProps } = props;
 
   return (<>
-    <Form {...formProps} layout="vertical">
+    <Form
+        {...formProps}
+        onFinish={(values: any) => formProps.onFinish({
+            ...values,
+            activates: toApiDate(values.activates),
+            expires: toApiDate(values.expires),
+        })}
+        layout="vertical"
+    >
         <Form.Item label="Prefix" name="prefix" rules={[{required: true, message: "Please enter a prefix."}]}>
             <Input />
         </Form.Item>
@@ -64,12 +73,8 @@ export const BulkDiscountForm = (props: IBulkDiscountFormProps) => {
 
         <p>Specify both date and time if you wish to specify an activation or expiry date.</p>
 
-        <Form.Item label="Activation Date" name="activates">
-            <Input type="datetime-local" />
-        </Form.Item>
-        <Form.Item label="Expiration Date" name="expires">
-            <Input type="datetime-local" />
-        </Form.Item>
+        <DateFormItem label="Activation Date" name="activates" />
+        <DateFormItem label="Expiration Date" name="expires" />
     </Form>
   </>);
 };

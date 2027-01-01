@@ -1,4 +1,4 @@
-import { Show } from "@refinedev/antd";
+import { DateField } from "@refinedev/antd";
 import { Row, Col, Table, Button, Card } from "antd";
 
 import fileDownload from 'js-file-download';
@@ -20,6 +20,8 @@ export const BulkDiscountResults = (props: IBulkDiscountResultsProps) => {
     fileDownload(toCSV, "MITx Online Generated Codes.csv");
   }
 
+  const renderDate = (value: string | null) => value ? <DateField format="LLL" value={value} /> : <em>---</em>;
+
   const columns = [
     { title: "Code", dataIndex: "discount_code", key: "discount_code" },
     { title: "Amount", render: (text: any, record: IDiscount, index: any) => {
@@ -27,8 +29,8 @@ export const BulkDiscountResults = (props: IBulkDiscountResultsProps) => {
       }, key: "discount_value" },
     { title: "Redemption", dataIndex: "redemption_type", key: "redemption_type" },
     { title: "Purpose", dataIndex: "payment_type", key: "payment_type" },
-    { title: "Activates", dataIndex: "activation_date", key: "activation_date" },
-    { title: "Expires", dataIndex: "expiration_date", key: "expiration_date" }
+    { title: "Activates", dataIndex: "activation_date", key: "activation_date", render: renderDate },
+    { title: "Expires", dataIndex: "expiration_date", key: "expiration_date", render: renderDate }
   ];
 
   return (<>
