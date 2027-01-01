@@ -39,8 +39,9 @@ learner and program pair that raises is rolled back, reported as failed, and
 makes the command exit with an error once the rest have been processed. Run it
 again to retry. A learner left out of a requiring program outside --program,
 because that check failed, is reported as failed too: retry that one with
---program for the requiring program. If the learner was already enrolled in it
-and only the certificate failed, the nightly certificate job retries it.
+--program for the requiring program, and --commit. If the learner was already
+enrolled in it and only the certificate failed, the nightly certificate job
+retries it.
 """
 
 import logging
