@@ -289,6 +289,7 @@ class ProgramPageItemSerializer(serializers.ModelSerializer):
             "testimonials",
             "certificate_page",
             "program_details",
+            "ingest_content_files_for_ai",
             "how_youll_learn",
         ]
 

@@ -90,30 +90,32 @@ class WagtailPagesAPIViewSet(PagesAPIViewSet):
         return super().get_serializer_class()
 
     @cached_property
-    def _is_keyed_course_request(self):
+    def _is_keyed_test_mode_request(self):
         """
-        True for a course page request carrying a valid API key (MIT Learn's
-        ETL key). HasAPIKey doesn't authenticate a user, so request.user is
-        still anonymous here.
+        True for a course or program page request carrying a valid API key
+        (MIT Learn's ETL key). HasAPIKey doesn't authenticate a user, so
+        request.user is still anonymous here.
         """
-        return self.request.GET.get(
-            "type", ""
-        ).lower() == PageType.COURSE.value and HasAPIKey().has_permission(
-            self.request, self
-        )
+        return self.request.GET.get("type", "").lower() in (
+            PageType.COURSE.value,
+            PageType.PROGRAM.value,
+        ) and HasAPIKey().has_permission(self.request, self)
 
     def get_base_queryset(self):
         """
-        Wagtail only exposes live pages. For keyed course requests, also expose
-        unpublished pages in Learn "test mode" (ingest_content_files_for_ai on).
+        Wagtail only exposes live pages. For keyed course and program requests,
+        also expose unpublished pages in Learn "test mode"
+        (ingest_content_files_for_ai on).
         """
         queryset = super().get_base_queryset()
-        if self._is_keyed_course_request:
+        if self._is_keyed_test_mode_request:
             # Deliberately not limited to live pages: Learn needs the pages of
-            # unpublished test-mode courses. Live pages are already in `queryset`.
+            # unpublished test-mode courses and programs. Live pages are already
+            # in `queryset`. The type filter later keeps only the requested type.
             return Page.objects.filter(
                 Q(pk__in=queryset.values("pk"))
                 | Q(coursepage__ingest_content_files_for_ai=True)
+                | Q(programpage__ingest_content_files_for_ai=True)
             )
         return queryset
 
@@ -147,13 +149,14 @@ class WagtailPagesAPIViewSet(PagesAPIViewSet):
 
         if model_type and not self.request.user.is_authenticated:
             if model_type == PageType.PROGRAM.value:
-                queryset = queryset.filter(
-                    program__b2b_only=False,
-                    include_in_learn_catalog=True,
-                )
+                catalog = Q(program__b2b_only=False, include_in_learn_catalog=True)
+                if self._is_keyed_test_mode_request:
+                    # test-mode programs are returned even if hidden from the catalog
+                    catalog |= Q(ingest_content_files_for_ai=True)
+                queryset = queryset.filter(catalog)
             elif model_type == PageType.COURSE.value:
                 catalog = Q(include_in_learn_catalog=True)
-                if self._is_keyed_course_request:
+                if self._is_keyed_test_mode_request:
                     # test-mode courses are returned even if hidden from the catalog
                     catalog |= Q(ingest_content_files_for_ai=True)
                 queryset = queryset.filter(catalog)
