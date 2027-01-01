@@ -300,6 +300,26 @@ def discount_is_price_neutral(discount) -> bool:
     )
 
 
+MAX_PERCENT_OFF = Decimal(100)
+DUPLICATE_CODE_ERROR = "A discount with this code already exists."
+
+
+def validate_discount_amount(discount_type, amount):
+    """
+    Refuse an amount the discount type can't have.
+
+    The model doesn't check this, so a discount already stored with a bad amount
+    doesn't fail every unrelated save.
+    """
+    if amount < 0:
+        msg = "Amount cannot be negative."
+        raise serializers.ValidationError({"amount": msg})
+
+    if discount_type == DISCOUNT_TYPE_PERCENT_OFF and amount > MAX_PERCENT_OFF:
+        msg = f"A percent-off discount cannot exceed {MAX_PERCENT_OFF}%."
+        raise serializers.ValidationError({"amount": msg})
+
+
 class DiscountShapeMixin:
     """
     Runs the Discount shape and date rules over the merged field values, so a
@@ -307,8 +327,21 @@ class DiscountShapeMixin:
     unconverted ValidationError out of Model.save(). Also enforces the one rule
     those row-local checks cannot see: an internal discount may not be re-typed.
 
+    The amount and duplicate-code rules are only enforced here, not in save().
+
     Mix into any serializer that writes a Discount.
     """
+
+    def validate_discount_code(self, value):
+        """
+        Refuse a code another discount has. One that is already shared may stay,
+        so those discounts can still be edited.
+        """
+        if (
+            self.instance is None or value != self.instance.discount_code
+        ) and models.Discount.objects.filter(discount_code=value).exists():
+            raise serializers.ValidationError(DUPLICATE_CODE_ERROR)
+        return value
 
     def validate(self, attrs):
         def _merged(name, default=None):
@@ -336,6 +369,7 @@ class DiscountShapeMixin:
             automatic=_merged("automatic", default=False),
             discount=self.instance,
         )
+        validate_discount_amount(_merged("discount_type"), _merged("amount"))
         validate_discount_dates(
             activation_date=_merged("activation_date"),
             expiration_date=_merged("expiration_date"),
@@ -640,9 +674,6 @@ class DiscountProductSerializer(serializers.ModelSerializer):
         ]
 
 
-MAX_PERCENT_OFF = Decimal(100)
-
-
 class BulkDiscountSerializer(serializers.Serializer):
     """For validating bulk discount requests."""
 
@@ -656,6 +687,13 @@ class BulkDiscountSerializer(serializers.Serializer):
     )
     payment_type = serializers.ChoiceField(choices=PAYMENT_TYPES)
     amount = serializers.DecimalField(max_digits=9, decimal_places=2)
+    max_redemptions = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=0,
+        max_value=2147483647,
+        help_text="How many times each code can be redeemed. 0 means no limit.",
+    )
     one_time = serializers.BooleanField(default=False)
     once_per_user = serializers.BooleanField(default=False)
     activates = serializers.DateTimeField(
@@ -680,14 +718,22 @@ class BulkDiscountSerializer(serializers.Serializer):
         help_text="The exact codes to create, instead of generating from a prefix.",
     )
 
+    def validate_codes(self, value):
+        """Refuse codes that are repeated or already in use."""
+        if len(set(value)) != len(value):
+            msg = "The same code is listed more than once."
+            raise serializers.ValidationError(msg)
+        if models.Discount.objects.filter(discount_code__in=value).exists():
+            raise serializers.ValidationError(DUPLICATE_CODE_ERROR)
+        return value
+
     def validate(self, attrs):
-        """Reject the input shapes generate_discount_code raises a bare Exception on."""
-        if (
-            attrs["discount_type"] == DISCOUNT_TYPE_PERCENT_OFF
-            and attrs["amount"] > MAX_PERCENT_OFF
-        ):
-            msg = f"A percent-off discount cannot exceed {MAX_PERCENT_OFF}%."
-            raise serializers.ValidationError({"amount": msg})
+        """Reject the input that generate_discount_code would raise on."""
+        validate_discount_amount(attrs["discount_type"], attrs["amount"])
+        validate_discount_dates(
+            activation_date=attrs.get("activates"),
+            expiration_date=attrs.get("expires"),
+        )
 
         if bool(attrs.get("codes")) == bool(attrs.get("prefix")):
             msg = "Supply either codes, or a prefix to generate them from."
