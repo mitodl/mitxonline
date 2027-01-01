@@ -91,7 +91,7 @@ const generateFilter = (filters?: CrudFilters) => {
 };
 
 const generatePagination = (pagination?: Pagination) => {
-    const current = pagination?.current || 1;
+    const current = pagination?.currentPage || 1;
     const pageSize = pagination?.pageSize || 3;
 
     return {

@@ -48,8 +48,8 @@ export const ContractCodes: React.FC<IContractCodesProps> = ({ contractUrl, cont
     const [assigning, setAssigning] = useState(false);
     const [assignErrors, setAssignErrors] = useState<IBulkAssignResult["errors"]>([]);
     const [form] = Form.useForm<{ recipients: string }>();
-    const { mutate, isLoading } = useCustomMutation();
-    const { data, isFetching, refetch } = useCustom<IPage<IContractEnrollmentCode>>({
+    const { mutate, mutation: { isPending: isLoading } } = useCustomMutation();
+    const { query: { data, isFetching, refetch } } = useCustom<IPage<IContractEnrollmentCode>>({
         url: `${contractUrl}/codes/`,
         method: "get",
         config: { query: { page, page_size: PAGE_SIZE } },

@@ -74,17 +74,17 @@ export const IdentityProviderEdit: React.FC = () => {
     const [form] = Form.useForm<IIdentityProviderEditForm>();
     const metadataChange = Form.useWatch("metadata_change", form);
     const url = `${apiUrl}/${PROVISIONING_RESOURCE}/${orgKey}/identity-providers/${alias}/`;
-    const { data, isLoading } = useCustom<IOrganizationIdentityProviderDetail>({
+    const { query: { data, isLoading } } = useCustom<IOrganizationIdentityProviderDetail>({
         url,
         method: "get",
         // The form's initial values are read once, so a cached copy from before
         // the last save would be edited as if it were current.
         // A retry only delays the error for an unknown alias or a Keycloak failure.
-        queryOptions: { cacheTime: 0, retry: false },
+        queryOptions: { gcTime: 0, retry: false },
         errorNotification: { type: "error", message: `Could not read ${alias} and its attribute mappers from Keycloak` },
     });
     const idp = data?.data;
-    const { mutate: update, isLoading: updating } = useCustomMutation();
+    const { mutate: update, mutation: { isPending: updating } } = useCustomMutation();
 
     const showOrganization = () => go({ to: { resource: B2B_ORGANIZATIONS, action: "show", id: orgKey } });
 

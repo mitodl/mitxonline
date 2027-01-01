@@ -1,4 +1,4 @@
-import { CrudFilters, HttpError, useInvalidate, useList } from "@refinedev/core";
+import { CrudFilters, HttpError, useList } from "@refinedev/core";
 import React from "react"
 const { useState } = React;
 import { List, DateField, useTable } from "@refinedev/antd";
@@ -45,7 +45,7 @@ const FlexiblePricingSelectCoursewareText = "Select Course/Program";
 const FlexiblePricingFilterForm: React.FC<{ formProps: FormProps }> = ({ formProps }) => {
 
     const FlexiblePricingCoursewareList: any[] | undefined = [];
-    const CoursewareList = useList({
+    const { query: CoursewareList } = useList({
         resource: "flexible_pricing/coursewares",
     });
     if (CoursewareList.data) {
@@ -109,7 +109,6 @@ const RefreshTableButton: React.FC<RefreshTableButtonProps> = (props) => {
 }
 
 export const FlexiblePricingList: React.FC = () => {
-    const invalidate = useInvalidate()
     const {tableQuery, tableProps, searchFormProps} = useTable<
         IFlexiblePriceRequest,
         HttpError,

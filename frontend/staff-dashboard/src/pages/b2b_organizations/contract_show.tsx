@@ -35,7 +35,7 @@ export const ContractShow: React.FC = () => {
     const go = useGo();
     const contractUrl = `${contractsUrl(apiUrl, orgKey)}/${contractId}`;
 
-    const contractQuery = useCustom<IProvisionedContract>({
+    const { query: contractQuery } = useCustom<IProvisionedContract>({
         url: `${contractUrl}/`,
         method: "get",
         queryOptions: { retry: false },
@@ -51,12 +51,12 @@ export const ContractShow: React.FC = () => {
     }, [codesDeadline]);
     // edX clones and enrollment codes finish in Celery, so keep asking while
     // either is outstanding.
-    const setupQuery = useCustom<IContractSetupStatus>({
+    const { query: setupQuery } = useCustom<IContractSetupStatus>({
         url: `${contractUrl}/setup-status/`,
         method: "get",
         queryOptions: {
             retry: false,
-            refetchInterval: (response) => (shouldPoll(response?.data, waitingForCodes) ? SETUP_POLL_INTERVAL_MS : false),
+            refetchInterval: (query) => (shouldPoll(query.state.data?.data, waitingForCodes) ? SETUP_POLL_INTERVAL_MS : false),
         },
     });
     const contract = contractQuery.data?.data;

@@ -13,7 +13,7 @@ export const ContractCreate: React.FC = () => {
     const apiUrl = useApiUrl();
     const go = useGo();
     const [form] = Form.useForm<IContractForm>();
-    const { mutate, isLoading } = useCustomMutation<IProvisionedContract>();
+    const { mutate, mutation: { isPending: isLoading } } = useCustomMutation<IProvisionedContract>();
 
     const onFinish = (values: IContractForm) =>
         mutate(

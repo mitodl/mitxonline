@@ -66,7 +66,7 @@ const ServiceProviderDetails: React.FC<{ idp: IOrganizationIdentityProvider }> =
 export const IdentityProviders: React.FC<{ organization: IProvisionedOrganization }> = ({ organization }) => {
     const apiUrl = useApiUrl();
     const go = useGo();
-    const { mutate, isLoading } = useCustomMutation();
+    const { mutate, mutation: { isPending: isLoading } } = useCustomMutation();
     const base = `${apiUrl}/${PROVISIONING_RESOURCE}/${organization.org_key}/identity-providers`;
 
     const refresh = useRefreshOrganization(organization.org_key);

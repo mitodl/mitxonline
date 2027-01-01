@@ -13,7 +13,7 @@ export const Contracts: React.FC<{ organization: IProvisionedOrganization }> = (
     const apiUrl = useApiUrl();
     const go = useGo();
     const [page, setPage] = useState(1);
-    const { data, isFetching } = useCustom<IPage<IProvisionedContract>>({
+    const { query: { data, isFetching } } = useCustom<IPage<IProvisionedContract>>({
         url: `${contractsUrl(apiUrl, organization.org_key)}/`,
         method: "get",
         config: { query: { page, page_size: PAGE_SIZE } },

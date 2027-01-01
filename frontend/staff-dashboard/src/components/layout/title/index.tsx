@@ -1,6 +1,6 @@
 import React from "react";
 import { TitleProps } from "@refinedev/core";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import logoImg from "../../../images/MIT-logo-black-red-72x38.svg";
 

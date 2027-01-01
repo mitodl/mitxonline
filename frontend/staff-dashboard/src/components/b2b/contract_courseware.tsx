@@ -79,7 +79,7 @@ const isCourseRunId = (courseware_id: string) => /^course-v1:[^+]+\+[^+]+\+[^+]+
 // the enrollment codes follow in Celery, so this shows how far they have got.
 export const ContractCourseware: React.FC<IContractCoursewareProps> = ({ contractUrl, contract, setupStatus, waitingForCodes, refresh }) => {
     const [form] = Form.useForm<ICoursewareForm>();
-    const { mutate, isLoading } = useCustomMutation();
+    const { mutate, mutation: { isPending: isLoading } } = useCustomMutation();
     const status = setupStatus && CONTRACT_SETUP_STATUSES[setupStatus.status];
     const codes = setupStatus?.enrollment_codes;
     const codesShort = !!codes && codes.existing < codes.expected;
