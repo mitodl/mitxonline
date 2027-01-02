@@ -10,6 +10,7 @@
   "dependencies": {
     "@sentry/browser": "10.38.0",
     "bootstrap": "5.3.8",
+    "core-js": "3.52.0",
     "css-loader": "3.6.0",
     "expose-loader": "3.1.0",
     "focus-formik-error": "^1.1.0",

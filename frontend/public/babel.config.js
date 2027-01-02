@@ -6,7 +6,7 @@ module.exports = function(api) {
             "@babel/env",
             "@babel/preset-react"
         ] : [
-          ["@babel/preset-env", { modules: false }],
+          ["@babel/preset-env", { modules: false, useBuiltIns: "entry", corejs: "3.52" }],
           "@babel/preset-react",
           "@babel/preset-flow"
         ],
