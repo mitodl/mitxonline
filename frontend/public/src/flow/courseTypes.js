@@ -32,11 +32,6 @@ export type BaseCourseRun = {
   departments: ?Array<Department>
 }
 
-export type EnrollmentFlaggedCourseRun = BaseCourseRun & {
-  expiration_date: ?string,
-  is_enrolled: boolean
-}
-
 export type CourseRunDetail = BaseCourseRun & {
   course: CourseDetail
 }
@@ -44,19 +39,6 @@ export type CourseRunDetail = BaseCourseRun & {
 export type Certificate = {
   link: string,
   uuid: string
-}
-
-export type RunEnrollment = {
-  run: CourseRunDetail,
-  id: number,
-  edx_emails_subscription: ?string,
-  enrollment_mode: string,
-  certificate: ?Certificate,
-  grades: Array<LearnerRecordGrade>,
-}
-
-export type CourseDetailWithRuns = CourseDetail & {
-  courseruns: Array<BaseCourseRun>
 }
 
 export type ProgramEnrollments = {
@@ -81,12 +63,6 @@ export type Program = {
   page: ?Page,
   departments: ?Array<string>,
   live: boolean,
-}
-
-export type ProgramEnrollment = {
-  program: Program,
-  enrollments: Array<RunEnrollment>,
-  certificate: ?Certificate,
 }
 
 export type PartnerSchool = {
